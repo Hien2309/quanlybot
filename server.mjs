@@ -66,8 +66,12 @@ function broadcastSync(reason = 'update') {
 }
 
 async function getFullState() {
-  const regions = await db.all('SELECT * FROM regions ORDER BY row ASC, col ASC');
-  const membersRaw = await db.all('SELECT * FROM members ORDER BY name ASC');
+  const [regions, membersRaw, supplies, logs] = await Promise.all([
+    db.all('SELECT * FROM regions ORDER BY row ASC, col ASC'),
+    db.all('SELECT * FROM members ORDER BY name ASC'),
+    db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100'),
+    db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50'),
+  ]);
   const members = membersRaw.map((m) => {
     let parsedTelemetry = {};
     try {
@@ -77,8 +81,6 @@ async function getFullState() {
     }
     return { ...m, telemetry: parsedTelemetry };
   });
-  const supplies = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
-  const logs = await db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50');
 
   let totalBlocks = 0;
   let placedBlocks = 0;
@@ -170,6 +172,8 @@ function serveStatic(req, res, pathname) {
   fs.createReadStream(fullPath).pipe(res);
 }
 
+let lastDbPingAt = 0;
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
@@ -185,8 +189,24 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/health' && (method === 'GET' || method === 'HEAD')) {
-    const payload = JSON.stringify({ ok: true, uptime: Math.floor(process.uptime()) });
-    res.writeHead(200, {
+    const now = Date.now();
+    let dbOk = true;
+    if (now - lastDbPingAt >= 3600_000 || url.searchParams.get('db') === '1') {
+      try {
+        await db.get('SELECT 1 AS ok');
+        lastDbPingAt = now;
+      } catch (e) {
+        dbOk = false;
+        console.error('Health DB ping error:', e?.message || e);
+      }
+    }
+    const payload = JSON.stringify({
+      ok: dbOk,
+      db: db.mode,
+      uptime: Math.floor(process.uptime()),
+      lastDbPingAt: lastDbPingAt ? new Date(lastDbPingAt).toISOString() : null,
+    });
+    res.writeHead(dbOk ? 200 : 503, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
     });
