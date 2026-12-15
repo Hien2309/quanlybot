@@ -2,137 +2,55 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { createDb } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3080);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DB_PATH = path.join(DATA_DIR, 'teambuild.db');
-const SEED_PATH = path.join(DATA_DIR, 'regions_seed.json');
+const SEED_PATH = path.join(__dirname, 'data', 'regions_seed.json');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const db = new DatabaseSync(DB_PATH);
-
-db.exec(`
-  PRAGMA journal_mode = WAL;
-
-  CREATE TABLE IF NOT EXISTS regions (
-    id TEXT PRIMARY KEY,
-    row INTEGER NOT NULL,
-    col INTEGER NOT NULL,
-    width INTEGER NOT NULL,
-    height INTEGER NOT NULL,
-    min_x INTEGER NOT NULL,
-    max_x INTEGER NOT NULL,
-    min_z INTEGER NOT NULL,
-    max_z INTEGER NOT NULL,
-    center_x INTEGER NOT NULL,
-    center_z INTEGER NOT NULL,
-    y INTEGER NOT NULL,
-    obsidian INTEGER NOT NULL,
-    crying_obsidian INTEGER NOT NULL,
-    other_blocks INTEGER NOT NULL,
-    total_blocks INTEGER NOT NULL,
-    placed_blocks INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'todo',
-    assignee TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS members (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL,
-    role TEXT NOT NULL DEFAULT 'Builder',
-    status TEXT NOT NULL DEFAULT 'offline',
-    current_region TEXT NOT NULL DEFAULT '',
-    pos_x INTEGER,
-    pos_y INTEGER,
-    pos_z INTEGER,
-    detail TEXT NOT NULL DEFAULT '',
-    telemetry TEXT NOT NULL DEFAULT '{}',
-    total_built INTEGER NOT NULL DEFAULT 0,
-    last_seen TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS supply_requests (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    region_id TEXT NOT NULL,
-    requester TEXT NOT NULL,
-    item_type TEXT NOT NULL,
-    quantity INTEGER NOT NULL DEFAULT 1,
-    status TEXT NOT NULL DEFAULT 'pending',
-    note TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS activity_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor TEXT NOT NULL,
-    action TEXT NOT NULL,
-    region_id TEXT NOT NULL DEFAULT '',
-    detail TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS built_cells (
-    cell_key INTEGER PRIMARY KEY,
-    px INTEGER NOT NULL,
-    pz INTEGER NOT NULL
-  );
-`);
+const db = await createDb({ dataDir: DATA_DIR });
 
 function nowIso() {
   return new Date().toISOString();
 }
 
-function seedRegionsIfEmpty() {
-  const row = db.prepare('SELECT COUNT(*) AS cnt FROM regions').get();
-  if (row.cnt > 0) return;
+async function seedRegionsIfEmpty() {
+  const row = await db.get('SELECT COUNT(*) AS cnt FROM regions');
+  if (Number(row?.cnt || 0) > 0) return;
   if (!fs.existsSync(SEED_PATH)) {
     console.warn('Missing seed file:', SEED_PATH);
     return;
   }
   const seed = JSON.parse(fs.readFileSync(SEED_PATH, 'utf8'));
-  const insert = db.prepare(`
-    INSERT INTO regions (
-      id, row, col, width, height, min_x, max_x, min_z, max_z,
-      center_x, center_z, y, obsidian, crying_obsidian, other_blocks,
-      total_blocks, placed_blocks, status, assignee, note, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'todo', '', ?, ?)
-  `);
   const ts = nowIso();
   for (const r of seed) {
-    insert.run(
+    await db.run(`
+      INSERT INTO regions (
+        id, row, col, width, height, min_x, max_x, min_z, max_z,
+        center_x, center_z, y, obsidian, crying_obsidian, other_blocks,
+        total_blocks, placed_blocks, status, assignee, note, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'todo', '', ?, ?)
+    `, [
       r.id, r.row, r.col, r.width, r.height,
       r.minX, r.maxX, r.minZ, r.maxZ,
       r.centerX, r.centerZ, r.y,
       r.obsidian, r.cryingObsidian, r.otherBlocks,
       r.totalBlocks, r.note || '', ts
-    );
+    ]);
   }
-  addLog('System', 'INIT', '', `Khởi tạo ${seed.length} khu vực Logo Con Mắt (44×29 map)`);
+  await addLog('System', 'INIT', '', `Khởi tạo ${seed.length} khu vực Logo Con Mắt (44×29 map)`);
 }
 
-function addLog(actor, action, regionId, detail) {
-  db.prepare(
-    'INSERT INTO activity_logs (actor, action, region_id, detail, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(actor || 'System', action, regionId || '', detail || '', nowIso());
+async function addLog(actor, action, regionId, detail) {
+  await db.run(
+    'INSERT INTO activity_logs (actor, action, region_id, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+    [actor || 'System', action, regionId || '', detail || '', nowIso()]
+  );
 }
 
-try {
-  db.exec("ALTER TABLE members ADD COLUMN telemetry TEXT NOT NULL DEFAULT '{}'");
-} catch {
-  // Column already exists
-}
-try {
-  db.exec('ALTER TABLE members ADD COLUMN total_built INTEGER NOT NULL DEFAULT 0');
-} catch {
-  // Column already exists
-}
-
-seedRegionsIfEmpty();
+await seedRegionsIfEmpty();
 
 // SSE clients for real-time updates
 const sseClients = new Set();
@@ -147,9 +65,10 @@ function broadcastSync(reason = 'update') {
   }
 }
 
-function getFullState() {
-  const regions = db.prepare('SELECT * FROM regions ORDER BY row ASC, col ASC').all();
-  const members = db.prepare('SELECT * FROM members ORDER BY name ASC').all().map((m) => {
+async function getFullState() {
+  const regions = await db.all('SELECT * FROM regions ORDER BY row ASC, col ASC');
+  const membersRaw = await db.all('SELECT * FROM members ORDER BY name ASC');
+  const members = membersRaw.map((m) => {
     let parsedTelemetry = {};
     try {
       parsedTelemetry = m.telemetry ? JSON.parse(m.telemetry) : {};
@@ -158,8 +77,8 @@ function getFullState() {
     }
     return { ...m, telemetry: parsedTelemetry };
   });
-  const supplies = db.prepare('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100').all();
-  const logs = db.prepare('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50').all();
+  const supplies = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
+  const logs = await db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50');
 
   let totalBlocks = 0;
   let placedBlocks = 0;
@@ -294,17 +213,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/state') {
-      return sendJson(res, 200, getFullState());
+      return sendJson(res, 200, await getFullState());
     }
 
     if (method === 'GET' && pathname === '/api/built-cells') {
-      const rows = db.prepare('SELECT px, pz FROM built_cells').all();
+      const rows = await db.all('SELECT px, pz FROM built_cells');
       return sendJson(res, 200, { cells: rows.map((r) => [r.px, r.pz]) });
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
       const id = decodeURIComponent(pathname.slice('/api/regions/'.length)).toUpperCase();
-      const existing = db.prepare('SELECT * FROM regions WHERE id = ?').get(id);
+      const existing = await db.get('SELECT * FROM regions WHERE id = ?', [id]);
       if (!existing) return sendJson(res, 404, { error: 'Region not found' });
 
       const body = await readJsonBody(req);
@@ -319,11 +238,11 @@ const server = http.createServer(async (req, res) => {
       }
       const nextNote = body.note !== undefined ? String(body.note) : existing.note;
 
-      db.prepare(`
+      await db.run(`
         UPDATE regions
         SET status = ?, assignee = ?, placed_blocks = ?, note = ?, updated_at = ?
         WHERE id = ?
-      `).run(nextStatus, nextAssignee, nextPlaced, nextNote, nowIso(), id);
+      `, [nextStatus, nextAssignee, nextPlaced, nextNote, nowIso(), id]);
 
       const actor = String(body.actor || nextAssignee || 'Manager').trim();
       const changes = [];
@@ -332,11 +251,11 @@ const server = http.createServer(async (req, res) => {
       if (nextPlaced !== existing.placed_blocks) changes.push(`tiến độ → ${nextPlaced.toLocaleString()}/${existing.total_blocks.toLocaleString()}`);
       if (nextNote !== existing.note) changes.push('cập nhật ghi chú');
       if (changes.length > 0) {
-        addLog(actor, 'REGION_UPDATE', id, changes.join(', '));
+        await addLog(actor, 'REGION_UPDATE', id, changes.join(', '));
       }
 
       broadcastSync('region');
-      return sendJson(res, 200, { ok: true, region: db.prepare('SELECT * FROM regions WHERE id = ?').get(id) });
+      return sendJson(res, 200, { ok: true, region: await db.get('SELECT * FROM regions WHERE id = ?', [id]) });
     }
 
     if (method === 'POST' && pathname === '/api/members') {
@@ -347,7 +266,7 @@ const server = http.createServer(async (req, res) => {
       const status = String(body.status || 'online').trim();
       const currentRegion = String(body.current_region || '').trim();
 
-      db.prepare(`
+      await db.run(`
         INSERT INTO members (name, role, status, current_region, last_seen)
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET
@@ -355,19 +274,19 @@ const server = http.createServer(async (req, res) => {
           status = excluded.status,
           current_region = excluded.current_region,
           last_seen = excluded.last_seen
-      `).run(name, role, status, currentRegion, nowIso());
+      `, [name, role, status, currentRegion, nowIso()]);
 
-      addLog(name, 'MEMBER_JOIN', currentRegion, `Vai trò: ${role}`);
+      await addLog(name, 'MEMBER_JOIN', currentRegion, `Vai trò: ${role}`);
       broadcastSync('member');
       return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'DELETE' && pathname.startsWith('/api/members/')) {
       const id = Number(pathname.slice('/api/members/'.length));
-      const existing = db.prepare('SELECT * FROM members WHERE id = ?').get(id);
+      const existing = await db.get('SELECT * FROM members WHERE id = ?', [id]);
       if (existing) {
-        db.prepare('DELETE FROM members WHERE id = ?').run(id);
-        addLog('Manager', 'MEMBER_REMOVE', '', `Xóa thành viên ${existing.name}`);
+        await db.run('DELETE FROM members WHERE id = ?', [id]);
+        await addLog('Manager', 'MEMBER_REMOVE', '', `Xóa thành viên ${existing.name}`);
         broadcastSync('member');
       }
       return sendJson(res, 200, { ok: true });
@@ -382,12 +301,12 @@ const server = http.createServer(async (req, res) => {
       const note = String(body.note || '').trim();
       if (!regionId || !requester) return sendJson(res, 400, { error: 'region_id and requester are required' });
 
-      db.prepare(`
+      await db.run(`
         INSERT INTO supply_requests (region_id, requester, item_type, quantity, status, note, created_at)
         VALUES (?, ?, ?, ?, 'pending', ?, ?)
-      `).run(regionId, requester, itemType, quantity, note, nowIso());
+      `, [regionId, requester, itemType, quantity, note, nowIso()]);
 
-      addLog(requester, 'SUPPLY_REQ', regionId, `Yêu cầu ${quantity}× ${itemType}${note ? ` (${note})` : ''}`);
+      await addLog(requester, 'SUPPLY_REQ', regionId, `Yêu cầu ${quantity}× ${itemType}${note ? ` (${note})` : ''}`);
       broadcastSync('supply');
       return sendJson(res, 200, { ok: true });
     }
@@ -396,18 +315,18 @@ const server = http.createServer(async (req, res) => {
       const id = Number(pathname.slice('/api/supplies/'.length));
       const body = await readJsonBody(req);
       const status = body.status === 'fulfilled' ? 'fulfilled' : 'pending';
-      const existing = db.prepare('SELECT * FROM supply_requests WHERE id = ?').get(id);
+      const existing = await db.get('SELECT * FROM supply_requests WHERE id = ?', [id]);
       if (!existing) return sendJson(res, 404, { error: 'Supply request not found' });
 
-      db.prepare('UPDATE supply_requests SET status = ? WHERE id = ?').run(status, id);
-      addLog(String(body.actor || 'Logistics'), 'SUPPLY_STATUS', existing.region_id, `${existing.item_type} → ${status}`);
+      await db.run('UPDATE supply_requests SET status = ? WHERE id = ?', [status, id]);
+      await addLog(String(body.actor || 'Logistics'), 'SUPPLY_STATUS', existing.region_id, `${existing.item_type} → ${status}`);
       broadcastSync('supply');
       return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'DELETE' && pathname.startsWith('/api/supplies/')) {
       const id = Number(pathname.slice('/api/supplies/'.length));
-      db.prepare('DELETE FROM supply_requests WHERE id = ?').run(id);
+      await db.run('DELETE FROM supply_requests WHERE id = ?', [id]);
       broadcastSync('supply');
       return sendJson(res, 200, { ok: true });
     }
@@ -424,9 +343,10 @@ const server = http.createServer(async (req, res) => {
       let regionId = String(body.region_id || '').trim().toUpperCase();
 
       if (!regionId && x !== null && z !== null) {
-        const match = db.prepare(
-          'SELECT id FROM regions WHERE ? BETWEEN min_x AND max_x AND ? BETWEEN min_z AND max_z LIMIT 1'
-        ).get(x, z);
+        const match = await db.get(
+          'SELECT id FROM regions WHERE ? BETWEEN min_x AND max_x AND ? BETWEEN min_z AND max_z LIMIT 1',
+          [x, z]
+        );
         if (match) regionId = match.id;
       }
 
@@ -436,7 +356,7 @@ const server = http.createServer(async (req, res) => {
       const telemetryJson = body.telemetry && typeof body.telemetry === 'object'
         ? JSON.stringify(body.telemetry)
         : '{}';
-      db.prepare(`
+      await db.run(`
         INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
         VALUES (?, 'Builder', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET
@@ -449,10 +369,10 @@ const server = http.createServer(async (req, res) => {
           telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
           total_built = members.total_built + excluded.total_built,
           last_seen = excluded.last_seen
-      `).run(name, botStatus, regionId, x, y, z, detail, telemetryJson, delta, nowIso());
+      `, [name, botStatus, regionId, x, y, z, detail, telemetryJson, delta, nowIso()]);
 
       if (regionId) {
-        const existing = db.prepare('SELECT total_blocks, placed_blocks, status, assignee FROM regions WHERE id = ?').get(regionId);
+        const existing = await db.get('SELECT total_blocks, placed_blocks, status, assignee FROM regions WHERE id = ?', [regionId]);
         if (existing) {
           let nextPlaced = existing.placed_blocks;
           if (body.placed_blocks !== undefined) {
@@ -464,20 +384,23 @@ const server = http.createServer(async (req, res) => {
             ? 'done'
             : ((botStatus === 'building' && existing.status === 'todo') ? 'in_progress' : existing.status);
           const nextAssignee = (!existing.assignee && botStatus === 'building') ? name : existing.assignee;
-          db.prepare('UPDATE regions SET placed_blocks = ?, status = ?, assignee = ?, updated_at = ? WHERE id = ?')
-            .run(nextPlaced, nextStatus, nextAssignee, nowIso(), regionId);
+          await db.run('UPDATE regions SET placed_blocks = ?, status = ?, assignee = ?, updated_at = ? WHERE id = ?',
+            [nextPlaced, nextStatus, nextAssignee, nowIso(), regionId]);
         }
       }
 
       if (Array.isArray(body.cells) && body.cells.length > 0) {
-        const insertCell = db.prepare('INSERT OR IGNORE INTO built_cells (cell_key, px, pz) VALUES (?, ?, ?)');
+        const validPairs = [];
         for (const pair of body.cells) {
           if (!Array.isArray(pair) || pair.length < 2) continue;
           const px = Number(pair[0]);
           const pz = Number(pair[1]);
           if (Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < 704 && pz >= 0 && pz < 464) {
-            insertCell.run((px << 10) | pz, px, pz);
+            validPairs.push([px, pz]);
           }
+        }
+        if (validPairs.length > 0) {
+          await db.insertBuiltCells(validPairs);
         }
       }
 

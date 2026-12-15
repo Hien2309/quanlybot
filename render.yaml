@@ -3,9 +3,11 @@ services:
     name: eye-logo-team-build-manager
     runtime: node
     plan: free
-    buildCommand: "node -v"
+    buildCommand: "npm install"
     startCommand: "node server.mjs"
     healthCheckPath: /health
     envVars:
       - key: NODE_VERSION
         value: "22.14.0"
+      - key: DATABASE_URL
+        sync: false
