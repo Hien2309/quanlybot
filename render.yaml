@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: eye-logo-team-build-manager
+    runtime: node
+    plan: free
+    buildCommand: "node -v"
+    startCommand: "node server.mjs"
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22.14.0"

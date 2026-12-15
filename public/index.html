@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Eye Logo Team Build Manager — 2y2c.org (44×29)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>Eye Logo Team Build Manager</h1>
+        <p class="subtitle">2y2c.org • 44×29 map (5632×3712) • Y=319 • Tâm (0, 0)</p>
+      </div>
+    </div>
+    <div class="live-badge" id="liveBadge">
+      <span class="pulse"></span>
+      <span id="liveText">Đang kết nối...</span>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Tiến độ toàn dự án</div>
+      <div class="kpi-value" id="kpiProgress">0 / 0</div>
+      <div class="progress-track"><div class="progress-fill" id="kpiBar" style="width:0%"></div></div>
+      <div class="kpi-sub" id="kpiPercent">0% hoàn thành</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Khu vực (4×4 lưới)</div>
+      <div class="kpi-value" id="kpiRegions">0 / 16</div>
+      <div class="kpi-sub" id="kpiRegionsSub">0 đang build</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Obsidian cần</div>
+      <div class="kpi-value obs-text" id="kpiObs">0</div>
+      <div class="kpi-sub" id="kpiObsShulkers">0 Shulker</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Crying Obsidian cần</div>
+      <div class="kpi-value cry-text" id="kpiCry">0</div>
+      <div class="kpi-sub" id="kpiCryShulkers">0 Shulker</div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="map-panel card">
+      <div class="panel-header">
+        <h2>Bản đồ lưới R1C1 → R4C4</h2>
+        <div class="legend">
+          <span class="leg todo">Chưa làm</span>
+          <span class="leg in_progress">Đang build</span>
+          <span class="leg review">Chờ duyệt</span>
+          <span class="leg done">Hoàn thành</span>
+        </div>
+      </div>
+
+      <div class="map-stage" id="mapStage">
+        <img src="/logo-preview.png" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" />
+        <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
+        <div class="grid-overlay" id="gridOverlay"></div>
+        <div class="markers-layer" id="markersLayer"></div>
+      </div>
+    </section>
+
+    <aside class="side-panel">
+      <div class="card inspector" id="inspectorCard">
+        <div class="panel-header">
+          <h2 id="inspTitle">Chọn 1 khu vực</h2>
+          <span class="status-pill" id="inspStatusBadge">-</span>
+        </div>
+
+        <div id="inspBody" class="insp-body hidden">
+          <div class="coord-box" id="inspCoords"></div>
+          <div class="mat-row" id="inspMats"></div>
+          <div class="coord-box" id="inspProgressBox"></div>
+          <div class="warn-box hidden" id="inspNoteBanner"></div>
+        </div>
+      </div>
+
+      <div class="card tabs-card">
+        <div class="tabs-bar">
+          <button class="tab-btn active" data-tab="team">Team (<span id="cntMembers">0</span>)</button>
+          <button class="tab-btn" data-tab="supplies">Tiếp tế (<span id="cntSupplies">0</span>)</button>
+          <button class="tab-btn" data-tab="logs">Nhật ký</button>
+        </div>
+
+        <div class="tab-pane active" id="tab-team">
+          <div class="list-box" id="membersList"></div>
+        </div>
+
+        <div class="tab-pane" id="tab-supplies">
+          <form id="supplyForm" class="supply-form">
+            <select id="sRegion"></select>
+            <input type="text" id="sRequester" placeholder="Người cần" required />
+            <select id="sItem">
+              <option value="obsidian_shulker">Shulker Obsidian</option>
+              <option value="crying_shulker">Shulker Crying Obs</option>
+              <option value="fireworks">Firework Rockets</option>
+              <option value="egaps">Enchanted Golden Apple</option>
+              <option value="other">Khác</option>
+            </select>
+            <input type="number" id="sQty" min="1" value="4" title="Số lượng" />
+            <input type="text" id="sNote" placeholder="Ghi chú (VD: thiếu tại X/Z...)" />
+            <button type="submit" class="btn-primary">Gửi yêu cầu</button>
+          </form>
+          <div class="list-box" id="suppliesList"></div>
+        </div>
+
+        <div class="tab-pane" id="tab-logs">
+          <div class="list-box" id="logsList"></div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

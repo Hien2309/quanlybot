@@ -1,0 +1,12 @@
+{
+  "name": "eye-logo-team-build-manager",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Team Build Management System for 2y2c.org Eye Logo (44x29, ~5M blocks)",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

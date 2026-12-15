@@ -1,0 +1,5 @@
+node_modules/
+data/teambuild.db
+data/teambuild.db-shm
+data/teambuild.db-wal
+.DS_Store
