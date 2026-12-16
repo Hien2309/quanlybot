@@ -56,31 +56,35 @@ async function api(path, options = {}) {
   return res.json();
 }
 
-async function loadState() {
+async function loadState(includeCells = true) {
   if (reloadInFlight) {
     reloadQueued = true;
     return;
   }
   reloadInFlight = true;
   try {
-    const [st, bc] = await Promise.all([api('/api/state'), api('/api/built-cells')]);
-    state = st;
-    builtCells = bc.cells || [];
+    if (includeCells) {
+      const [st, bc] = await Promise.all([api('/api/state'), api('/api/built-cells')]);
+      state = st;
+      builtCells = bc.cells || [];
+    } else {
+      state = await api('/api/state');
+    }
     renderAll();
   } finally {
     reloadInFlight = false;
     if (reloadQueued) {
       reloadQueued = false;
-      scheduleReload(250);
+      scheduleReload(250, false);
     }
   }
 }
 
-function scheduleReload(delayMs = 900) {
+function scheduleReload(delayMs = 900, includeCells = false) {
   if (reloadTimer) return;
   reloadTimer = setTimeout(() => {
     reloadTimer = null;
-    loadState().catch(() => {});
+    loadState(includeCells).catch(() => {});
   }, delayMs);
 }
 
@@ -567,7 +571,12 @@ function connectSSE() {
   };
   es.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === 'sync') scheduleReload(900);
+    if (msg.type === 'sync') {
+      if (Array.isArray(msg.cells) && msg.cells.length > 0) {
+        builtCells.push(...msg.cells);
+      }
+      scheduleReload(900, msg.reason === 'region');
+    }
   };
   es.onerror = () => {
     el('liveBadge').classList.remove('ok');

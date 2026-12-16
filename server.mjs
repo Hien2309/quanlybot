@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { createDb } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -52,10 +53,38 @@ async function addLog(actor, action, regionId, detail) {
 
 await seedRegionsIfEmpty();
 
+// In-memory caches to minimize Supabase roundtrips under 16-bot load
+const regionBoundsCache = (await db.all('SELECT id, min_x, max_x, min_z, max_z FROM regions')).map((r) => ({
+  id: r.id,
+  minX: Number(r.min_x),
+  maxX: Number(r.max_x),
+  minZ: Number(r.min_z),
+  maxZ: Number(r.max_z),
+}));
+const builtCellMap = new Map();
+for (const r of await db.all('SELECT cell_key, px, pz FROM built_cells')) {
+  builtCellMap.set(Number(r.cell_key), [Number(r.px), Number(r.pz)]);
+}
+
+let stateCache = null;
+let stateCacheTs = 0;
+function invalidateStateCache() {
+  stateCache = null;
+  stateCacheTs = 0;
+}
+
+function detectRegionFast(x, z) {
+  for (const b of regionBoundsCache) {
+    if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) return b.id;
+  }
+  return '';
+}
+
 // SSE clients for real-time updates
 const sseClients = new Set();
-function broadcastSync(reason = 'update') {
-  const payload = `data: ${JSON.stringify({ type: 'sync', reason, ts: nowIso() })}\n\n`;
+function broadcastSync(reason = 'update', extra = null) {
+  invalidateStateCache();
+  const payload = `data: ${JSON.stringify({ type: 'sync', reason, ts: nowIso(), ...(extra || {}) })}\n\n`;
   for (const res of sseClients) {
     try {
       res.write(payload);
@@ -118,8 +147,20 @@ async function getFullState() {
   };
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, req = null) {
   const body = JSON.stringify(data);
+  const acceptGzip = req && String(req.headers['accept-encoding'] || '').includes('gzip');
+  if (acceptGzip && body.length > 512) {
+    const gz = gzipSync(body);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      'Vary': 'Accept-Encoding',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(gz);
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
@@ -233,12 +274,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/state') {
-      return sendJson(res, 200, await getFullState());
+      const now = Date.now();
+      if (!stateCache || now - stateCacheTs > 1000) {
+        stateCache = await getFullState();
+        stateCacheTs = now;
+      }
+      return sendJson(res, 200, stateCache, req);
     }
 
     if (method === 'GET' && pathname === '/api/built-cells') {
-      const rows = await db.all('SELECT px, pz FROM built_cells');
-      return sendJson(res, 200, { cells: rows.map((r) => [r.px, r.pz]) });
+      return sendJson(res, 200, { cells: Array.from(builtCellMap.values()) }, req);
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
@@ -363,11 +408,7 @@ const server = http.createServer(async (req, res) => {
       let regionId = String(body.region_id || '').trim().toUpperCase();
 
       if (!regionId && x !== null && z !== null) {
-        const match = await db.get(
-          'SELECT id FROM regions WHERE ? BETWEEN min_x AND max_x AND ? BETWEEN min_z AND max_z LIMIT 1',
-          [x, z]
-        );
-        if (match) regionId = match.id;
+        regionId = detectRegionFast(x, z);
       }
 
       const botStatus = String(body.status || 'building').trim();
@@ -376,48 +417,58 @@ const server = http.createServer(async (req, res) => {
       const telemetryJson = body.telemetry && typeof body.telemetry === 'object'
         ? JSON.stringify(body.telemetry)
         : '{}';
-      await db.run(`
-        INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
-        VALUES (?, 'Builder', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(name) DO UPDATE SET
-          status = excluded.status,
-          current_region = CASE WHEN excluded.current_region != '' THEN excluded.current_region ELSE members.current_region END,
-          pos_x = COALESCE(excluded.pos_x, members.pos_x),
-          pos_y = COALESCE(excluded.pos_y, members.pos_y),
-          pos_z = COALESCE(excluded.pos_z, members.pos_z),
-          detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE members.detail END,
-          telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
-          total_built = members.total_built + excluded.total_built,
-          last_seen = excluded.last_seen
-      `, [name, botStatus, regionId, x, y, z, detail, telemetryJson, delta, nowIso()]);
+      const ts = nowIso();
 
-      if (regionId) {
-        await db.updateRegionHeartbeat({
-          regionId,
-          delta,
-          placedBlocks: body.placed_blocks,
-          botStatus,
-          botName: name,
-          updatedAt: nowIso(),
-        });
-      }
-
+      const newPairs = [];
       if (Array.isArray(body.cells) && body.cells.length > 0) {
-        const validPairs = [];
         for (const pair of body.cells) {
           if (!Array.isArray(pair) || pair.length < 2) continue;
           const px = Number(pair[0]);
           const pz = Number(pair[1]);
           if (Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < 704 && pz >= 0 && pz < 464) {
-            validPairs.push([px, pz]);
+            const key = (px << 10) | pz;
+            if (!builtCellMap.has(key)) {
+              const pt = [px, pz];
+              builtCellMap.set(key, pt);
+              newPairs.push(pt);
+            }
           }
-        }
-        if (validPairs.length > 0) {
-          await db.insertBuiltCells(validPairs);
         }
       }
 
-      broadcastSync('heartbeat');
+      const dbOps = [
+        db.run(`
+          INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
+          VALUES (?, 'Builder', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(name) DO UPDATE SET
+            status = excluded.status,
+            current_region = CASE WHEN excluded.current_region != '' THEN excluded.current_region ELSE members.current_region END,
+            pos_x = COALESCE(excluded.pos_x, members.pos_x),
+            pos_y = COALESCE(excluded.pos_y, members.pos_y),
+            pos_z = COALESCE(excluded.pos_z, members.pos_z),
+            detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE members.detail END,
+            telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
+            total_built = members.total_built + excluded.total_built,
+            last_seen = excluded.last_seen
+        `, [name, botStatus, regionId, x, y, z, detail, telemetryJson, delta, ts]),
+      ];
+
+      if (regionId) {
+        dbOps.push(db.updateRegionHeartbeat({
+          regionId,
+          delta,
+          placedBlocks: body.placed_blocks,
+          botStatus,
+          botName: name,
+          updatedAt: ts,
+        }));
+      }
+      if (newPairs.length > 0) {
+        dbOps.push(db.insertBuiltCells(newPairs));
+      }
+
+      await Promise.all(dbOps);
+      broadcastSync('heartbeat', newPairs.length > 0 ? { cells: newPairs } : null);
       return sendJson(res, 200, { ok: true, detected_region: regionId });
     }
 
