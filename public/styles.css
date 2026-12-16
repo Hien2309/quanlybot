@@ -1,10 +1,10 @@
 :root {
-  --bg: #0b0d14;
-  --card: #131722;
-  --card-2: #191f2e;
-  --border: #252c3f;
-  --text: #e6eaf5;
-  --muted: #8b95b0;
+  --bg: #070910;
+  --card: rgba(17, 22, 35, 0.88);
+  --card-2: rgba(24, 31, 49, 0.92);
+  --border: rgba(148, 163, 184, 0.16);
+  --text: #eef2ff;
+  --muted: #94a3b8;
   --accent: #a855f7;
   --obs: #818cf8;
   --cry: #c084fc;
@@ -19,9 +19,13 @@
 body {
   margin: 0;
   font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-  background: var(--bg);
+  background:
+    radial-gradient(900px 420px at 18% -8%, rgba(168, 85, 247, 0.16), transparent 70%),
+    radial-gradient(760px 380px at 84% -6%, rgba(56, 189, 248, 0.12), transparent 70%),
+    var(--bg);
   color: var(--text);
   line-height: 1.45;
+  font-variant-numeric: tabular-nums;
 }
 
 .topbar {
@@ -30,7 +34,11 @@ body {
   align-items: center;
   padding: 14px 22px;
   border-bottom: 1px solid var(--border);
-  background: #0f131d;
+  background: rgba(11, 15, 25, 0.86);
+  backdrop-filter: blur(10px);
+  position: sticky;
+  top: 0;
+  z-index: 30;
 }
 .brand { display: flex; align-items: center; gap: 12px; }
 .brand-dot {
@@ -82,9 +90,21 @@ body {
 .kpi-card, .card {
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 14px 16px;
   contain: layout style;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+.kpi-card {
+  position: relative;
+  overflow: hidden;
+}
+.kpi-card::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0; height: 2px;
+  background: linear-gradient(90deg, rgba(168, 85, 247, 0.75), rgba(56, 189, 248, 0.75));
+  opacity: 0.75;
 }
 .kpi-label { font-size: 12px; color: var(--muted); }
 .kpi-value { font-size: 22px; font-weight: 700; margin: 4px 0; }
@@ -155,7 +175,7 @@ body {
 }
 .map-bg {
   position: absolute; inset: 0; width: 100%; height: 100%;
-  object-fit: cover; opacity: 0.45; filter: grayscale(0.45) brightness(0.9);
+  object-fit: cover; opacity: 0.68; filter: contrast(1.08) brightness(0.96);
   image-rendering: auto;
 }
 .built-canvas {
@@ -190,7 +210,7 @@ body {
 }
 
 .cell {
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   padding: 6px 8px;
   cursor: pointer;
   display: flex;
@@ -199,9 +219,9 @@ body {
   background: transparent;
   transition: background 0.15s, box-shadow 0.15s;
 }
-.cell:hover { background: rgba(56, 189, 248, 0.12); }
+.cell:hover { background: rgba(56, 189, 248, 0.14); }
 .cell.selected {
-  box-shadow: inset 0 0 0 2px #38bdf8;
+  box-shadow: inset 0 0 0 2px #38bdf8, inset 0 0 18px rgba(56, 189, 248, 0.22);
   background: rgba(56, 189, 248, 0.08);
 }
 .cell.status-in_progress { background: rgba(245, 158, 11, 0.18); }

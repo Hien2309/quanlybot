@@ -137,7 +137,7 @@ def main():
     TOTAL_H = 3712
     CELL_W = TOTAL_W // 4
     CELL_H = TOTAL_H // 4
-    SCALE = 4  # 1408 x 928 detailed preview
+    SCALE = 2  # 2816 x 1856 ultra-detailed preview (2x2 blocks per pixel)
     IMG_W = TOTAL_W // SCALE
     IMG_H = TOTAL_H // SCALE
     obs_grid = [0] * (IMG_W * IMG_H)
@@ -229,15 +229,15 @@ def main():
         if tot == 0:
             continue
         if c >= o and c >= ot:
-            color = (168, 56, 255)
+            color = (176, 72, 255)
         elif o > c and c > 0:
             # Obsidian cell containing a crying_obsidian light point
-            color = (128, 64, 210)
+            color = (118, 68, 198)
         elif o >= c and o >= ot:
-            color = (42, 26, 66)
+            color = (38, 28, 60)
         else:
             color = (120, 130, 150)
-        alpha = 255 if tot >= 12 else max(45, int(255 * tot / 12))
+        alpha = 255 if tot >= 3 else max(75, int(255 * tot / 4))
         idx = cell_i * 4
         img[idx] = color[0]
         img[idx + 1] = color[1]
