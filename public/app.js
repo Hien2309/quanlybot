@@ -69,12 +69,17 @@ async function loadState(includeCells = true) {
   reloadInFlight = true;
   try {
     if (includeCells) {
-      const [st, bc] = await Promise.all([api('/api/state'), api('/api/built-cells')]);
-      state = st;
-      builtCells = bc.cells || [];
+      const boot = await api('/api/bootstrap');
+      builtCells = boot.cells || [];
+      delete boot.cells;
+      state = boot;
+      builtCanvasDirty = true;
     } else {
       state = await api('/api/state');
     }
+    try {
+      localStorage.setItem('eye_logo_state_v1', JSON.stringify(state));
+    } catch {}
     renderAll();
   } finally {
     reloadInFlight = false;
@@ -83,6 +88,19 @@ async function loadState(includeCells = true) {
       scheduleReload(250, false);
     }
   }
+}
+
+function hydrateFromCache() {
+  try {
+    const raw = localStorage.getItem('eye_logo_state_v1');
+    if (!raw) return;
+    const cached = JSON.parse(raw);
+    if (cached && Array.isArray(cached.regions) && cached.regions.length > 0) {
+      state = cached;
+      builtCanvasDirty = true;
+      renderAll();
+    }
+  } catch {}
 }
 
 function scheduleReload(delayMs = 900, includeCells = false) {
@@ -204,41 +222,79 @@ function renderRegionsBreakdown() {
   }
 }
 
+let maskCanvas = null;
+let brightImgCanvas = null;
+let builtCanvasDirty = true;
+let renderedCellCount = 0;
+let lastDoneSig = '';
+
+function ensureBrightImg(img, w, h) {
+  if (brightImgCanvas) return brightImgCanvas;
+  brightImgCanvas = document.createElement('canvas');
+  brightImgCanvas.width = w;
+  brightImgCanvas.height = h;
+  const bctx = brightImgCanvas.getContext('2d');
+  bctx.filter = 'brightness(2.1) saturate(1.6)';
+  bctx.drawImage(img, 0, 0, w, h);
+  return brightImgCanvas;
+}
+
 function renderBuiltCanvas() {
   const canvas = el('builtCanvas');
   const img = el('mapBgImg');
   if (!canvas || !img || !img.complete || img.naturalWidth === 0) return;
 
-  const ctx = canvas.getContext('2d');
   const w = canvas.width;
   const h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
+  const doneSig = state.regions.filter((r) => r.status === 'done').map((r) => r.id).join(',');
+  if (doneSig !== lastDoneSig) {
+    builtCanvasDirty = true;
+    lastDoneSig = doneSig;
+  }
 
-  // Build mask of built pixels (from bot cells + completed regions)
-  const maskCanvas = document.createElement('canvas');
-  maskCanvas.width = w;
-  maskCanvas.height = h;
+  if (!builtCanvasDirty && renderedCellCount === builtCells.length) return;
+
+  if (!maskCanvas) {
+    maskCanvas = document.createElement('canvas');
+    maskCanvas.width = w;
+    maskCanvas.height = h;
+    builtCanvasDirty = true;
+  }
+
   const mctx = maskCanvas.getContext('2d');
   mctx.fillStyle = '#ffffff';
 
-  for (const r of state.regions) {
-    if (r.status === 'done') {
-      const x0 = Math.floor(((r.min_x + 2816) / 5632) * w);
-      const z0 = Math.floor(((r.min_z + 1856) / 3712) * h);
-      const rw = Math.ceil((r.width / 5632) * w);
-      const rh = Math.ceil((r.height / 3712) * h);
-      mctx.fillRect(x0, z0, rw, rh);
+  if (builtCanvasDirty) {
+    mctx.clearRect(0, 0, w, h);
+    for (const r of state.regions) {
+      if (r.status === 'done') {
+        const x0 = Math.floor(((r.min_x + 2816) / 5632) * w);
+        const z0 = Math.floor(((r.min_z + 1856) / 3712) * h);
+        const rw = Math.ceil((r.width / 5632) * w);
+        const rh = Math.ceil((r.height / 3712) * h);
+        mctx.fillRect(x0, z0, rw, rh);
+      }
+    }
+    for (let i = 0; i < builtCells.length; i++) {
+      const c = builtCells[i];
+      mctx.fillRect(c[0], c[1], 1, 1);
+    }
+    builtCanvasDirty = false;
+  } else {
+    for (let i = renderedCellCount; i < builtCells.length; i++) {
+      const c = builtCells[i];
+      mctx.fillRect(c[0], c[1], 1, 1);
     }
   }
-  for (const [px, pz] of builtCells) {
-    mctx.fillRect(px, pz, 1, 1);
-  }
+  renderedCellCount = builtCells.length;
 
+  const bright = ensureBrightImg(img, w, h);
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
   ctx.save();
   ctx.drawImage(maskCanvas, 0, 0);
   ctx.globalCompositeOperation = 'source-in';
-  ctx.filter = 'brightness(2.1) saturate(1.6) drop-shadow(0 0 2px #c084fc)';
-  ctx.drawImage(img, 0, 0, w, h);
+  ctx.drawImage(bright, 0, 0);
   ctx.restore();
 }
 
@@ -666,10 +722,16 @@ function setupMapInteractions() {
     mapPanY = Math.min(0, Math.max(minY, mapPanY));
   }
 
+  let rafPending = false;
   function applyTransform() {
     clampPan();
-    viewport.style.transform = `translate(${mapPanX}px, ${mapPanY}px) scale(${mapZoom})`;
-    if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      viewport.style.transform = `translate3d(${mapPanX}px, ${mapPanY}px, 0) scale(${mapZoom})`;
+      if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
+    });
   }
 
   function zoomAt(nextZoom, clientX, clientY) {
@@ -749,7 +811,11 @@ function setupMapInteractions() {
   });
 }
 
-el('mapBgImg')?.addEventListener('load', () => renderBuiltCanvas());
+el('mapBgImg')?.addEventListener('load', () => {
+  brightImgCanvas = null;
+  builtCanvasDirty = true;
+  renderBuiltCanvas();
+});
 
 el('soundToggleBtn')?.addEventListener('click', () => {
   soundEnabled = !soundEnabled;
@@ -775,6 +841,7 @@ el('botSearchInput')?.addEventListener('input', (e) => {
 });
 
 setupMapInteractions();
+hydrateFromCache();
 loadState();
 connectSSE();
 setInterval(() => {

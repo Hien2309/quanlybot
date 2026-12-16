@@ -84,6 +84,7 @@ body {
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 14px 16px;
+  contain: layout style;
 }
 .kpi-label { font-size: 12px; color: var(--muted); }
 .kpi-value { font-size: 22px; font-weight: 700; margin: 4px 0; }

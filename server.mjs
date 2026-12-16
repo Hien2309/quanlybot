@@ -73,6 +73,9 @@ function invalidateStateCache() {
   stateCacheTs = 0;
 }
 
+stateCache = await getFullState();
+stateCacheTs = Date.now();
+
 function detectRegionFast(x, z) {
   for (const b of regionBoundsCache) {
     if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) return b.id;
@@ -199,6 +202,30 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
 };
 
+const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.json']);
+const staticCache = new Map();
+
+function getStaticEntry(fullPath, ext) {
+  const cached = staticCache.get(fullPath);
+  if (cached) return cached;
+  const stat = fs.statSync(fullPath);
+  const body = fs.readFileSync(fullPath);
+  const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+  const gz = COMPRESSIBLE_EXTS.has(ext) && body.length > 512 ? gzipSync(body) : null;
+  const cacheControl = (ext === '.png' || ext === '.jpg')
+    ? 'public, max-age=86400, stale-while-revalidate=604800'
+    : 'public, max-age=30, must-revalidate';
+  const entry = {
+    body,
+    gz,
+    mime: MIME_TYPES[ext] || 'application/octet-stream',
+    etag,
+    cacheControl,
+  };
+  staticCache.set(fullPath, entry);
+  return entry;
+}
+
 function serveStatic(req, res, pathname) {
   let relPath = pathname === '/' ? '/index.html' : pathname;
   const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
@@ -209,8 +236,31 @@ function serveStatic(req, res, pathname) {
     return;
   }
   const ext = path.extname(fullPath).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-  fs.createReadStream(fullPath).pipe(res);
+  const entry = getStaticEntry(fullPath, ext);
+  if (req.headers['if-none-match'] === entry.etag) {
+    res.writeHead(304, {
+      'ETag': entry.etag,
+      'Cache-Control': entry.cacheControl,
+    });
+    return res.end();
+  }
+  const acceptGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+  if (acceptGzip && entry.gz) {
+    res.writeHead(200, {
+      'Content-Type': entry.mime,
+      'Content-Encoding': 'gzip',
+      'Vary': 'Accept-Encoding',
+      'ETag': entry.etag,
+      'Cache-Control': entry.cacheControl,
+    });
+    return res.end(entry.gz);
+  }
+  res.writeHead(200, {
+    'Content-Type': entry.mime,
+    'ETag': entry.etag,
+    'Cache-Control': entry.cacheControl,
+  });
+  res.end(entry.body);
 }
 
 let lastDbPingAt = 0;
@@ -271,6 +321,18 @@ const server = http.createServer(async (req, res) => {
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
       return;
+    }
+
+    if (method === 'GET' && pathname === '/api/bootstrap') {
+      const now = Date.now();
+      if (!stateCache || now - stateCacheTs > 1000) {
+        stateCache = await getFullState();
+        stateCacheTs = now;
+      }
+      return sendJson(res, 200, {
+        ...stateCache,
+        cells: Array.from(builtCellMap.values()),
+      }, req);
     }
 
     if (method === 'GET' && pathname === '/api/state') {

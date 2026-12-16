@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Eye Logo Team Build Manager — 2y2c.org (44×29)</title>
+  <link rel="preload" as="image" href="/logo-preview.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -81,7 +82,7 @@
 
       <div class="map-stage" id="mapStage">
         <div class="map-viewport" id="mapViewport">
-          <img src="/logo-preview.png" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" />
+          <img src="/logo-preview.png" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
           <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
           <canvas id="trailCanvas" width="704" height="464" class="built-canvas"></canvas>
           <div class="grid-overlay" id="gridOverlay"></div>
@@ -150,6 +151,6 @@
     </aside>
   </main>
 
-  <script src="/app.js"></script>
+  <script src="/app.js" defer></script>
 </body>
 </html>
