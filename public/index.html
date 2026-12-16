@@ -29,6 +29,11 @@
       <div class="kpi-sub" id="kpiPercent">0% hoàn thành</div>
     </div>
     <div class="kpi-card">
+      <div class="kpi-label">Tốc độ &amp; Dự kiến (ETA)</div>
+      <div class="kpi-value" id="kpiSpeed">0 b/phút</div>
+      <div class="kpi-sub" id="kpiEta">Chưa có bot chạy</div>
+    </div>
+    <div class="kpi-card">
       <div class="kpi-label">Khu vực (4×4 lưới)</div>
       <div class="kpi-value" id="kpiRegions">0 / 16</div>
       <div class="kpi-sub" id="kpiRegionsSub">0 đang build</div>
@@ -45,23 +50,38 @@
     </div>
   </section>
 
+  <div class="alert-strip hidden" id="alertStrip"></div>
+
   <main class="workspace">
     <section class="map-panel card">
       <div class="panel-header">
-        <h2>Bản đồ lưới R1C1 → R4C4</h2>
-        <div class="legend">
-          <span class="leg todo">Chưa làm</span>
-          <span class="leg in_progress">Đang build</span>
-          <span class="leg review">Chờ duyệt</span>
-          <span class="leg done">Hoàn thành</span>
+        <div>
+          <h2>Bản đồ lưới R1C1 → R4C4</h2>
+          <div class="map-hud" id="mapHud">Rê chuột lên bản đồ để xem tọa độ X/Z • Cuộn để zoom</div>
+        </div>
+        <div class="map-tools">
+          <div class="zoom-controls">
+            <button type="button" class="btn-ghost" id="zoomOutBtn" title="Thu nhỏ">−</button>
+            <span class="zoom-label" id="zoomLabel">1.0×</span>
+            <button type="button" class="btn-ghost" id="zoomInBtn" title="Phóng to">+</button>
+            <button type="button" class="btn-ghost" id="zoomResetBtn" title="Đặt lại">Reset</button>
+          </div>
+          <div class="legend">
+            <span class="leg todo">Chưa làm</span>
+            <span class="leg in_progress">Đang build</span>
+            <span class="leg review">Chờ duyệt</span>
+            <span class="leg done">Hoàn thành</span>
+          </div>
         </div>
       </div>
 
       <div class="map-stage" id="mapStage">
-        <img src="/logo-preview.png" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" />
-        <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
-        <div class="grid-overlay" id="gridOverlay"></div>
-        <div class="markers-layer" id="markersLayer"></div>
+        <div class="map-viewport" id="mapViewport">
+          <img src="/logo-preview.png" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" />
+          <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
+          <div class="grid-overlay" id="gridOverlay"></div>
+          <div class="markers-layer" id="markersLayer"></div>
+        </div>
       </div>
     </section>
 

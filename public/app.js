@@ -16,6 +16,13 @@ const ITEM_LABEL = {
 let state = { regions: [], members: [], supplies: [], logs: [], summary: {} };
 let builtCells = [];
 let selectedId = 'R1C1';
+let focusedBotName = '';
+let mapZoom = 1;
+let mapPanX = 0;
+let mapPanY = 0;
+let reloadTimer = null;
+let reloadInFlight = false;
+let reloadQueued = false;
 
 const el = (id) => document.getElementById(id);
 
@@ -48,14 +55,66 @@ async function api(path, options = {}) {
 }
 
 async function loadState() {
-  const [st, bc] = await Promise.all([api('/api/state'), api('/api/built-cells')]);
-  state = st;
-  builtCells = bc.cells || [];
-  renderAll();
+  if (reloadInFlight) {
+    reloadQueued = true;
+    return;
+  }
+  reloadInFlight = true;
+  try {
+    const [st, bc] = await Promise.all([api('/api/state'), api('/api/built-cells')]);
+    state = st;
+    builtCells = bc.cells || [];
+    renderAll();
+  } finally {
+    reloadInFlight = false;
+    if (reloadQueued) {
+      reloadQueued = false;
+      scheduleReload(250);
+    }
+  }
+}
+
+function scheduleReload(delayMs = 900) {
+  if (reloadTimer) return;
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    loadState().catch(() => {});
+  }, delayMs);
+}
+
+function isBotOnline(m) {
+  if (!m || m.status === 'offline' || !m.last_seen) return false;
+  const ts = Date.parse(m.last_seen);
+  return !Number.isNaN(ts) && (Date.now() - ts) < 25000;
+}
+
+function getTele(m) {
+  const t = m?.telemetry || {};
+  return {
+    bpm: Number(t.bpm ?? t.speedBpm ?? 0) || 0,
+    session_placed: t.session_placed,
+    obs: t.obs,
+    cry: t.cry,
+    shulkers: t.shulkers,
+    fireworks: t.fireworks ?? t.fw,
+    egaps: t.egaps ?? t.egap,
+    elytra: t.elytra ?? t.elytraPct,
+    state_text: t.state_text ?? t.refillState,
+    target: t.target,
+  };
+}
+
+function formatDurationMinutes(totalMinutes) {
+  if (!Number.isFinite(totalMinutes) || totalMinutes <= 0) return '-';
+  if (totalMinutes < 60) return `~${Math.ceil(totalMinutes)} phút`;
+  const h = Math.floor(totalMinutes / 60);
+  const m = Math.round(totalMinutes % 60);
+  return m > 0 ? `~${h}g ${m}p` : `~${h} giờ`;
 }
 
 function renderAll() {
   renderSummary();
+  renderAlerts();
   renderGrid();
   renderBuiltCanvas();
   renderMarkers();
@@ -109,6 +168,18 @@ function renderSummary() {
   el('kpiBar').style.width = `${s.percent || 0}%`;
   el('kpiPercent').textContent = `${s.percent || 0}% hoàn thành`;
 
+  const onlineBots = state.members.filter(isBotOnline);
+  const totalBpm = onlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
+  const remaining = Math.max(0, (s.totalBlocks || 0) - (s.placedBlocks || 0));
+  el('kpiSpeed').textContent = `${fmt(Math.round(totalBpm))} b/phút`;
+  if (onlineBots.length === 0) {
+    el('kpiEta').textContent = `${state.members.length} bot offline`;
+  } else if (totalBpm > 0 && remaining > 0) {
+    el('kpiEta').textContent = `${onlineBots.length} bot online • ETA ${formatDurationMinutes(remaining / totalBpm)}`;
+  } else {
+    el('kpiEta').textContent = `${onlineBots.length} bot online • ${fmt(Math.round(totalBpm * 60))} b/giờ`;
+  }
+
   el('kpiRegions').textContent = `${s.doneRegions || 0} / ${s.totalRegions || 16}`;
   el('kpiRegionsSub').textContent = `${s.activeRegions || 0} khu đang build / chờ duyệt`;
 
@@ -117,6 +188,36 @@ function renderSummary() {
 
   el('kpiCry').textContent = fmt(s.totalCry);
   el('kpiCryShulkers').textContent = `~${fmt(s.cryShulkersTotal)} Shulker (1.728/box)`;
+}
+
+function renderAlerts() {
+  const strip = el('alertStrip');
+  if (!strip) return;
+  const alerts = [];
+  for (const m of state.members) {
+    const t = getTele(m);
+    const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    const staleSec = Number.isNaN(ts) ? 0 : Math.floor((Date.now() - ts) / 1000);
+    if (m.status !== 'offline' && staleSec >= 25 && staleSec < 600) {
+      alerts.push(`⚠️ <strong>${m.name}</strong> mất tín hiệu ${staleSec}s (${m.current_region || '?'})`);
+    }
+    if (t.elytra !== undefined && t.elytra >= 0 && t.elytra <= 20) {
+      alerts.push(`🪽 <strong>${m.name}</strong> Elytra thấp (${t.elytra}%)`);
+    }
+    if (t.shulkers !== undefined && t.shulkers <= 1) {
+      alerts.push(`📦 <strong>${m.name}</strong> sắp hết Shulker (${t.shulkers})`);
+    }
+    if (t.fireworks !== undefined && t.fireworks < 16) {
+      alerts.push(`🎆 <strong>${m.name}</strong> thiếu pháo (${t.fireworks})`);
+    }
+  }
+  if (alerts.length === 0) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+  } else {
+    strip.classList.remove('hidden');
+    strip.innerHTML = alerts.slice(0, 6).join(' <span>•</span> ');
+  }
 }
 
 function renderGrid() {
@@ -169,7 +270,8 @@ function renderMarkers() {
     if (leftPct < 0 || leftPct > 100 || topPct < 0 || topPct > 100) continue;
 
     const dot = document.createElement('div');
-    dot.className = `bot-marker${m.status === 'offline' ? ' offline' : ''}`;
+    const online = isBotOnline(m);
+    dot.className = `bot-marker${online ? '' : ' offline'}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
     dot.style.left = `${leftPct}%`;
     dot.style.top = `${topPct}%`;
     const posStr = `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}`;
@@ -216,11 +318,13 @@ function renderInspector() {
   }
 
   const pct = r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(1) : '0.0';
-  const activeBots = state.members
-    .filter((m) => m.current_region === r.id && m.status !== 'offline')
-    .map((m) => m.name);
+  const regionOnlineBots = state.members.filter((m) => m.current_region === r.id && isBotOnline(m));
+  const regionBpm = regionOnlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
+  const regionRemaining = Math.max(0, r.total_blocks - r.placed_blocks);
+  const regionEta = regionBpm > 0 && regionRemaining > 0 ? ` • ETA ${formatDurationMinutes(regionRemaining / regionBpm)}` : '';
+  const activeBots = regionOnlineBots.map((m) => m.name);
   el('inspProgressBox').innerHTML = `
-    ${activeBots.length > 0 ? `<div><strong>Bot đang ở khu:</strong> ${activeBots.join(', ')}</div>` : ''}
+    ${activeBots.length > 0 ? `<div><strong>Bot đang ở khu:</strong> ${activeBots.join(', ')} (${fmt(Math.round(regionBpm))} b/phút${regionEta})</div>` : ''}
     <div><strong>Tiến độ:</strong> ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)</div>
     <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
   `;
@@ -231,16 +335,23 @@ function renderMembers() {
   const list = el('membersList');
   list.innerHTML = '';
 
-  for (const m of state.members) {
+  const sorted = [...state.members].sort((a, b) => {
+    const oa = isBotOnline(a) ? 1 : 0;
+    const ob = isBotOnline(b) ? 1 : 0;
+    if (ob !== oa) return ob - oa;
+    return (b.total_built || 0) - (a.total_built || 0);
+  });
 
-    const t = m.telemetry || {};
+  sorted.forEach((m, idx) => {
+    const t = getTele(m);
+    const online = isBotOnline(m);
     const posText = m.pos_x != null ? `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}` : 'Chưa có tọa độ';
     const item = document.createElement('div');
     item.className = 'bot-card';
 
     const chips = [];
     chips.push(`<span class="stat-chip">🏆 Tổng build: ${fmt(m.total_built)}</span>`);
-    if (t.bpm !== undefined) chips.push(`<span class="stat-chip">⚡ ${fmt(t.bpm)} b/phút</span>`);
+    if (t.bpm > 0) chips.push(`<span class="stat-chip">⚡ ${fmt(t.bpm)} b/phút</span>`);
     if (t.session_placed !== undefined) chips.push(`<span class="stat-chip">🧱 Phiên: ${fmt(t.session_placed)}</span>`);
     if (t.obs !== undefined) chips.push(`<span class="stat-chip obs-text">Obs: ${fmt(t.obs)}</span>`);
     if (t.cry !== undefined) chips.push(`<span class="stat-chip cry-text">Cry: ${fmt(t.cry)}</span>`);
@@ -252,11 +363,16 @@ function renderMembers() {
       chips.push(`<span class="stat-chip${cls}">🪽 Elytra: ${t.elytra}%</span>`);
     }
 
+    const rankCls = idx === 0 ? ' top1' : (idx === 1 ? ' top2' : (idx === 2 ? ' top3' : ''));
+    const pillCls = !online ? 'todo' : (m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'todo'));
+    const statusLabel = !online ? 'offline' : (t.state_text || m.status);
+
     item.innerHTML = `
       <div class="bot-head">
         <div>
+          <span class="rank-badge${rankCls}">#${idx + 1}</span>
           <strong>${m.name}</strong>
-          <span class="status-pill ${m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'todo')}">${t.state_text || m.status}</span>
+          <span class="status-pill ${pillCls}">${statusLabel}</span>
         </div>
         <button class="btn-danger" data-del-member="${m.id}">Xóa</button>
       </div>
@@ -264,8 +380,16 @@ function renderMembers() {
       ${t.target ? `<div class="item-sub">🎯 Mục tiêu hiện tại: ${t.target}</div>` : ''}
       <div class="bot-stats">${chips.join('')}</div>
     `;
+    item.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) return;
+      focusedBotName = m.name;
+      if (m.current_region) selectedId = m.current_region;
+      renderGrid();
+      renderMarkers();
+      renderInspector();
+    });
     list.appendChild(item);
-  }
+  });
 }
 
 function renderSupplies() {
@@ -360,7 +484,7 @@ function connectSSE() {
   };
   es.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === 'sync') loadState();
+    if (msg.type === 'sync') scheduleReload(900);
   };
   es.onerror = () => {
     el('liveBadge').classList.remove('ok');
@@ -368,7 +492,112 @@ function connectSSE() {
   };
 }
 
+function setupMapInteractions() {
+  const stage = el('mapStage');
+  const viewport = el('mapViewport');
+  const hud = el('mapHud');
+  const zoomLabel = el('zoomLabel');
+  if (!stage || !viewport) return;
+
+  function clampPan() {
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    const minX = sw - sw * mapZoom;
+    const minY = sh - sh * mapZoom;
+    mapPanX = Math.min(0, Math.max(minX, mapPanX));
+    mapPanY = Math.min(0, Math.max(minY, mapPanY));
+  }
+
+  function applyTransform() {
+    clampPan();
+    viewport.style.transform = `translate(${mapPanX}px, ${mapPanY}px) scale(${mapZoom})`;
+    if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
+  }
+
+  function zoomAt(nextZoom, clientX, clientY) {
+    const rect = stage.getBoundingClientRect();
+    const ox = clientX - rect.left;
+    const oy = clientY - rect.top;
+    const clamped = Math.max(1, Math.min(6, nextZoom));
+    const ratio = clamped / mapZoom;
+    mapPanX = ox - (ox - mapPanX) * ratio;
+    mapPanY = oy - (oy - mapPanY) * ratio;
+    mapZoom = clamped;
+    applyTransform();
+  }
+
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    zoomAt(mapZoom * factor, e.clientX, e.clientY);
+  }, { passive: false });
+
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let panStartX = 0;
+  let panStartY = 0;
+
+  stage.addEventListener('mousedown', (e) => {
+    if (mapZoom <= 1) return;
+    dragging = true;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    panStartX = mapPanX;
+    panStartY = mapPanY;
+    stage.classList.add('dragging');
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (dragging) {
+      mapPanX = panStartX + (e.clientX - dragStartX);
+      mapPanY = panStartY + (e.clientY - dragStartY);
+      applyTransform();
+    }
+    const rect = stage.getBoundingClientRect();
+    if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+      const u = (e.clientX - rect.left - mapPanX) / (rect.width * mapZoom);
+      const v = (e.clientY - rect.top - mapPanY) / (rect.height * mapZoom);
+      if (u >= 0 && u <= 1 && v >= 0 && v <= 1 && hud) {
+        const wx = Math.round(-2816 + u * 5631);
+        const wz = Math.round(-1856 + v * 3711);
+        const col = Math.min(4, Math.max(1, Math.floor(u * 4) + 1));
+        const row = Math.min(4, Math.max(1, Math.floor(v * 4) + 1));
+        hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} • Khu: R${row}C${col}`;
+      }
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (dragging) {
+      dragging = false;
+      stage.classList.remove('dragging');
+    }
+  });
+
+  el('zoomInBtn')?.addEventListener('click', () => {
+    const r = stage.getBoundingClientRect();
+    zoomAt(mapZoom * 1.4, r.left + r.width / 2, r.top + r.height / 2);
+  });
+  el('zoomOutBtn')?.addEventListener('click', () => {
+    const r = stage.getBoundingClientRect();
+    zoomAt(mapZoom / 1.4, r.left + r.width / 2, r.top + r.height / 2);
+  });
+  el('zoomResetBtn')?.addEventListener('click', () => {
+    mapZoom = 1;
+    mapPanX = 0;
+    mapPanY = 0;
+    applyTransform();
+  });
+}
+
 el('mapBgImg')?.addEventListener('load', () => renderBuiltCanvas());
 
+setupMapInteractions();
 loadState();
 connectSSE();
+setInterval(() => {
+  renderSummary();
+  renderAlerts();
+  renderMembers();
+}, 5000);
