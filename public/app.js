@@ -25,6 +25,11 @@ let mapPanY = 0;
 let reloadTimer = null;
 let reloadInFlight = false;
 let reloadQueued = false;
+const speedHistory = [];
+let soundEnabled = false;
+let lastAlertSig = '';
+let lastDoneCount = -1;
+let botSearchQuery = '';
 
 const el = (id) => document.getElementById(id);
 
@@ -247,6 +252,9 @@ function renderSummary() {
   const totalBpm = onlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
   const remaining = Math.max(0, (s.totalBlocks || 0) - (s.placedBlocks || 0));
   el('kpiSpeed').textContent = `${fmt(Math.round(totalBpm))} b/phút`;
+  speedHistory.push(Math.round(totalBpm));
+  if (speedHistory.length > 30) speedHistory.shift();
+  renderSpeedSparkline();
   if (onlineBots.length === 0) {
     el('kpiEta').textContent = `${state.members.length} bot offline`;
   } else if (totalBpm > 0 && remaining > 0) {
@@ -254,6 +262,11 @@ function renderSummary() {
   } else {
     el('kpiEta').textContent = `${onlineBots.length} bot online • ${fmt(Math.round(totalBpm * 60))} b/giờ`;
   }
+
+  if (lastDoneCount >= 0 && (s.doneRegions || 0) > lastDoneCount) {
+    playBeep('done');
+  }
+  lastDoneCount = s.doneRegions || 0;
 
   el('kpiRegions').textContent = `${s.doneRegions || 0} / ${s.totalRegions || 16}`;
   el('kpiRegionsSub').textContent = `${s.activeRegions || 0} khu đang build / chờ duyệt`;
@@ -289,10 +302,55 @@ function renderAlerts() {
   if (alerts.length === 0) {
     strip.classList.add('hidden');
     strip.innerHTML = '';
+    lastAlertSig = '';
   } else {
     strip.classList.remove('hidden');
     strip.innerHTML = alerts.slice(0, 6).join(' <span>•</span> ');
+    const sig = alerts.join('|');
+    if (sig !== lastAlertSig) {
+      lastAlertSig = sig;
+      playBeep('warn');
+    }
   }
+}
+
+function renderSpeedSparkline() {
+  const canvas = el('speedSparkline');
+  if (!canvas || speedHistory.length < 2) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const maxVal = Math.max(10, ...speedHistory);
+  ctx.beginPath();
+  for (let i = 0; i < speedHistory.length; i++) {
+    const x = (i / (speedHistory.length - 1)) * (w - 4) + 2;
+    const y = h - 3 - (speedHistory[i] / maxVal) * (h - 6);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+}
+
+function playBeep(kind = 'warn') {
+  if (!soundEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = kind === 'done' ? 'triangle' : 'sine';
+    osc.frequency.value = kind === 'done' ? 784 : 440;
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.23);
+  } catch {}
 }
 
 function renderGrid() {
@@ -362,10 +420,12 @@ function renderInspector() {
   if (!r) {
     el('inspTitle').textContent = 'Chọn 1 khu vực';
     el('inspBody').classList.add('hidden');
+    el('copyCoordBtn')?.classList.add('hidden');
     return;
   }
 
   el('inspBody').classList.remove('hidden');
+  el('copyCoordBtn')?.classList.remove('hidden');
   el('inspTitle').textContent = `Khu vực ${r.id} (${r.width}×${r.height})`;
 
   const badge = el('inspStatusBadge');
@@ -411,7 +471,13 @@ function renderMembers() {
   const list = el('membersList');
   list.innerHTML = '';
 
-  const sorted = [...state.members].sort((a, b) => {
+  const sorted = [...state.members]
+    .filter((m) => {
+      if (!botSearchQuery) return true;
+      const q = botSearchQuery.toLowerCase();
+      return (m.name || '').toLowerCase().includes(q) || (m.current_region || '').toLowerCase().includes(q);
+    })
+    .sort((a, b) => {
     const oa = isBotOnline(a) ? 1 : 0;
     const ob = isBotOnline(b) ? 1 : 0;
     if (ob !== oa) return ob - oa;
@@ -684,6 +750,29 @@ function setupMapInteractions() {
 }
 
 el('mapBgImg')?.addEventListener('load', () => renderBuiltCanvas());
+
+el('soundToggleBtn')?.addEventListener('click', () => {
+  soundEnabled = !soundEnabled;
+  el('soundToggleBtn').textContent = soundEnabled ? '🔔 Âm báo: Bật' : '🔇 Âm báo: Tắt';
+  if (soundEnabled) playBeep('done');
+});
+
+el('copyCoordBtn')?.addEventListener('click', async () => {
+  const r = state.regions.find((x) => x.id === selectedId);
+  if (!r) return;
+  const text = `${r.center_x} ${r.y} ${r.center_z}`;
+  try {
+    await navigator.clipboard.writeText(text);
+    const btn = el('copyCoordBtn');
+    btn.textContent = '✅ Đã copy!';
+    setTimeout(() => { btn.textContent = '📋 Copy tọa độ'; }, 1200);
+  } catch {}
+});
+
+el('botSearchInput')?.addEventListener('input', (e) => {
+  botSearchQuery = (e.target.value || '').trim();
+  renderMembers();
+});
 
 setupMapInteractions();
 loadState();

@@ -15,9 +15,12 @@
         <p class="subtitle">2y2c.org • 44×29 map (5632×3712) • Y=319 • Tâm (0, 0)</p>
       </div>
     </div>
-    <div class="live-badge" id="liveBadge">
-      <span class="pulse"></span>
-      <span id="liveText">Đang kết nối...</span>
+    <div class="top-actions">
+      <button type="button" class="btn-ghost" id="soundToggleBtn" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">🔇 Âm báo: Tắt</button>
+      <div class="live-badge" id="liveBadge">
+        <span class="pulse"></span>
+        <span id="liveText">Đang kết nối...</span>
+      </div>
     </div>
   </header>
 
@@ -31,6 +34,7 @@
     <div class="kpi-card">
       <div class="kpi-label">Tốc độ &amp; Dự kiến (ETA)</div>
       <div class="kpi-value" id="kpiSpeed">0 b/phút</div>
+      <canvas id="speedSparkline" width="220" height="24" class="sparkline-canvas"></canvas>
       <div class="kpi-sub" id="kpiEta">Chưa có bot chạy</div>
     </div>
     <div class="kpi-card">
@@ -90,7 +94,10 @@
       <div class="card inspector" id="inspectorCard">
         <div class="panel-header">
           <h2 id="inspTitle">Chọn 1 khu vực</h2>
-          <span class="status-pill" id="inspStatusBadge">-</span>
+          <div style="display:flex;align-items:center;gap:6px">
+            <button type="button" class="btn-ghost hidden" id="copyCoordBtn" title="Copy tọa độ tâm X Y Z">📋 Copy tọa độ</button>
+            <span class="status-pill" id="inspStatusBadge">-</span>
+          </div>
         </div>
 
         <div id="inspBody" class="insp-body hidden">
@@ -110,6 +117,7 @@
         </div>
 
         <div class="tab-pane active" id="tab-team">
+          <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc khu (VD: R1C3)..." />
           <div class="list-box" id="membersList"></div>
         </div>
 
