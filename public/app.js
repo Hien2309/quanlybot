@@ -17,6 +17,8 @@ let state = { regions: [], members: [], supplies: [], logs: [], summary: {} };
 let builtCells = [];
 let selectedId = 'R1C1';
 let focusedBotName = '';
+let filterStatus = '';
+const botTrails = new Map();
 let mapZoom = 1;
 let mapPanX = 0;
 let mapPanY = 0;
@@ -117,11 +119,80 @@ function renderAll() {
   renderAlerts();
   renderGrid();
   renderBuiltCanvas();
+  renderTrailCanvas();
   renderMarkers();
   renderInspector();
   renderMembers();
+  renderRegionsBreakdown();
   renderSupplies();
   renderLogs();
+}
+
+function renderTrailCanvas() {
+  const canvas = el('trailCanvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  for (const m of state.members) {
+    if (m.pos_x == null || m.pos_z == null) continue;
+    const px = ((m.pos_x + 2816) / 5632) * w;
+    const pz = ((m.pos_z + 1856) / 3712) * h;
+    let pts = botTrails.get(m.name);
+    if (!pts) {
+      pts = [];
+      botTrails.set(m.name, pts);
+    }
+    const last = pts[pts.length - 1];
+    if (!last || Math.hypot(last[0] - px, last[1] - pz) >= 1.5) {
+      pts.push([px, pz]);
+      if (pts.length > 24) pts.shift();
+    }
+    if (pts.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.strokeStyle = isBotOnline(m) ? 'rgba(34, 211, 238, 0.7)' : 'rgba(148, 163, 184, 0.35)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+function renderRegionsBreakdown() {
+  const list = el('regionsBreakdownList');
+  if (!list) return;
+  list.innerHTML = '';
+  const sorted = [...state.regions].sort((a, b) => {
+    const pa = a.total_blocks > 0 ? a.placed_blocks / a.total_blocks : 0;
+    const pb = b.total_blocks > 0 ? b.placed_blocks / b.total_blocks : 0;
+    return pb - pa;
+  });
+  for (const r of sorted) {
+    const pct = r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(1) : '0.0';
+    const rem = Math.max(0, r.total_blocks - r.placed_blocks);
+    const remBoxes = Math.ceil(rem / 1728);
+    const row = document.createElement('div');
+    row.className = 'region-bar-row';
+    row.innerHTML = `
+      <div class="region-bar-head">
+        <span><strong>${r.id}</strong> <span class="status-pill ${r.status}">${STATUS_LABEL[r.status] || r.status}</span></span>
+        <span><strong>${pct}%</strong> (${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)})</span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
+      <div class="item-sub">Còn lại: ${fmt(rem)} block (~${fmt(remBoxes)} Shulker)</div>
+    `;
+    row.addEventListener('click', () => {
+      selectedId = r.id;
+      renderGrid();
+      renderInspector();
+    });
+    list.appendChild(row);
+  }
 }
 
 function renderBuiltCanvas() {
@@ -240,7 +311,8 @@ function renderGrid() {
 
     const pct = r.total_blocks > 0 ? Math.round((r.placed_blocks / r.total_blocks) * 100) : 0;
     const cell = document.createElement('div');
-    cell.className = `cell status-${r.status}${r.id === selectedId ? ' selected' : ''}`;
+    const dimCls = filterStatus && r.status !== filterStatus ? ' dimmed' : '';
+    cell.className = `cell status-${r.status}${r.id === selectedId ? ' selected' : ''}${dimCls}`;
     cell.innerHTML = `
       <div class="cell-top">
         <span class="cell-id">${r.id}</span>
@@ -473,6 +545,17 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
     document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
     btn.classList.add('active');
     el(`tab-${btn.dataset.tab}`).classList.add('active');
+  });
+});
+
+document.querySelectorAll('#legendFilter .filter-pill').forEach((pill) => {
+  pill.addEventListener('click', () => {
+    const st = pill.dataset.filter || '';
+    filterStatus = filterStatus === st ? '' : st;
+    document.querySelectorAll('#legendFilter .filter-pill').forEach((p) => {
+      p.classList.toggle('active', p.dataset.filter === filterStatus);
+    });
+    renderGrid();
   });
 });
 

@@ -66,11 +66,11 @@
             <button type="button" class="btn-ghost" id="zoomInBtn" title="Phóng to">+</button>
             <button type="button" class="btn-ghost" id="zoomResetBtn" title="Đặt lại">Reset</button>
           </div>
-          <div class="legend">
-            <span class="leg todo">Chưa làm</span>
-            <span class="leg in_progress">Đang build</span>
-            <span class="leg review">Chờ duyệt</span>
-            <span class="leg done">Hoàn thành</span>
+          <div class="legend" id="legendFilter">
+            <span class="leg todo filter-pill" data-filter="todo" title="Lọc khu chưa làm">Chưa làm</span>
+            <span class="leg in_progress filter-pill" data-filter="in_progress" title="Lọc khu đang build">Đang build</span>
+            <span class="leg review filter-pill" data-filter="review" title="Lọc khu chờ duyệt">Chờ duyệt</span>
+            <span class="leg done filter-pill" data-filter="done" title="Lọc khu hoàn thành">Hoàn thành</span>
           </div>
         </div>
       </div>
@@ -79,6 +79,7 @@
         <div class="map-viewport" id="mapViewport">
           <img src="/logo-preview.png" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" />
           <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
+          <canvas id="trailCanvas" width="704" height="464" class="built-canvas"></canvas>
           <div class="grid-overlay" id="gridOverlay"></div>
           <div class="markers-layer" id="markersLayer"></div>
         </div>
@@ -103,12 +104,17 @@
       <div class="card tabs-card">
         <div class="tabs-bar">
           <button class="tab-btn active" data-tab="team">Team (<span id="cntMembers">0</span>)</button>
+          <button class="tab-btn" data-tab="regions">16 Khu</button>
           <button class="tab-btn" data-tab="supplies">Tiếp tế (<span id="cntSupplies">0</span>)</button>
           <button class="tab-btn" data-tab="logs">Nhật ký</button>
         </div>
 
         <div class="tab-pane active" id="tab-team">
           <div class="list-box" id="membersList"></div>
+        </div>
+
+        <div class="tab-pane" id="tab-regions">
+          <div class="list-box" id="regionsBreakdownList"></div>
         </div>
 
         <div class="tab-pane" id="tab-supplies">

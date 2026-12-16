@@ -111,6 +111,17 @@ body {
 
 .legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
 .leg { display: inline-flex; align-items: center; gap: 5px; }
+.leg.filter-pill { cursor: pointer; padding: 2px 6px; border-radius: 5px; border: 1px solid transparent; transition: all 0.15s; }
+.leg.filter-pill:hover { background: rgba(255,255,255,0.06); }
+.leg.filter-pill.active { border-color: #38bdf8; color: #fff; background: rgba(56, 189, 248, 0.14); }
+.cell.dimmed { opacity: 0.25; }
+.region-bar-row {
+  display: flex; flex-direction: column; gap: 4px;
+  background: var(--card-2); border: 1px solid var(--border);
+  border-radius: 7px; padding: 7px 10px; font-size: 12px; cursor: pointer;
+}
+.region-bar-row:hover { border-color: #38bdf8; }
+.region-bar-head { display: flex; justify-content: space-between; align-items: center; }
 .leg::before {
   content: ''; width: 9px; height: 9px; border-radius: 2px; display: inline-block;
 }

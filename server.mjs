@@ -392,21 +392,14 @@ const server = http.createServer(async (req, res) => {
       `, [name, botStatus, regionId, x, y, z, detail, telemetryJson, delta, nowIso()]);
 
       if (regionId) {
-        const existing = await db.get('SELECT total_blocks, placed_blocks, status, assignee FROM regions WHERE id = ?', [regionId]);
-        if (existing) {
-          let nextPlaced = existing.placed_blocks;
-          if (body.placed_blocks !== undefined) {
-            nextPlaced = Math.max(0, Math.min(existing.total_blocks, Number(body.placed_blocks) || 0));
-          } else if (delta > 0) {
-            nextPlaced = Math.min(existing.total_blocks, existing.placed_blocks + delta);
-          }
-          const nextStatus = nextPlaced >= existing.total_blocks
-            ? 'done'
-            : ((botStatus === 'building' && existing.status === 'todo') ? 'in_progress' : existing.status);
-          const nextAssignee = (!existing.assignee && botStatus === 'building') ? name : existing.assignee;
-          await db.run('UPDATE regions SET placed_blocks = ?, status = ?, assignee = ?, updated_at = ? WHERE id = ?',
-            [nextPlaced, nextStatus, nextAssignee, nowIso(), regionId]);
-        }
+        await db.updateRegionHeartbeat({
+          regionId,
+          delta,
+          placedBlocks: body.placed_blocks,
+          botStatus,
+          botName: name,
+          updatedAt: nowIso(),
+        });
       }
 
       if (Array.isArray(body.cells) && body.cells.length > 0) {

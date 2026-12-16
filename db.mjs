@@ -115,6 +115,35 @@ export async function createDb({ dataDir }) {
           values
         );
       },
+      async updateRegionHeartbeat({ regionId, delta, placedBlocks, botStatus, botName, updatedAt }) {
+        if (placedBlocks !== undefined) {
+          const clamped = Math.max(0, Number(placedBlocks) || 0);
+          await pool.query(
+            `UPDATE regions
+             SET placed_blocks = LEAST(total_blocks, $1),
+                 status = CASE WHEN LEAST(total_blocks, $1) >= total_blocks THEN 'done'
+                               WHEN $2 = 'building' AND status = 'todo' THEN 'in_progress'
+                               ELSE status END,
+                 assignee = CASE WHEN assignee = '' AND $2 = 'building' THEN $3 ELSE assignee END,
+                 updated_at = $4
+             WHERE id = $5`,
+            [clamped, botStatus, botName, updatedAt, regionId]
+          );
+        } else {
+          const d = Math.max(0, Number(delta) || 0);
+          await pool.query(
+            `UPDATE regions
+             SET placed_blocks = LEAST(total_blocks, placed_blocks + $1),
+                 status = CASE WHEN LEAST(total_blocks, placed_blocks + $1) >= total_blocks THEN 'done'
+                               WHEN $2 = 'building' AND status = 'todo' THEN 'in_progress'
+                               ELSE status END,
+                 assignee = CASE WHEN assignee = '' AND $2 = 'building' THEN $3 ELSE assignee END,
+                 updated_at = $4
+             WHERE id = $5`,
+            [d, botStatus, botName, updatedAt, regionId]
+          );
+        }
+      },
     };
   }
 
@@ -210,6 +239,33 @@ export async function createDb({ dataDir }) {
       const stmt = sqlite.prepare('INSERT OR IGNORE INTO built_cells (cell_key, px, pz) VALUES (?, ?, ?)');
       for (const [px, pz] of pairs) {
         stmt.run((px << 10) | pz, px, pz);
+      }
+    },
+    async updateRegionHeartbeat({ regionId, delta, placedBlocks, botStatus, botName, updatedAt }) {
+      if (placedBlocks !== undefined) {
+        const clamped = Math.max(0, Number(placedBlocks) || 0);
+        sqlite.prepare(
+          `UPDATE regions
+           SET placed_blocks = MIN(total_blocks, ?),
+               status = CASE WHEN MIN(total_blocks, ?) >= total_blocks THEN 'done'
+                             WHEN ? = 'building' AND status = 'todo' THEN 'in_progress'
+                             ELSE status END,
+               assignee = CASE WHEN assignee = '' AND ? = 'building' THEN ? ELSE assignee END,
+               updated_at = ?
+           WHERE id = ?`
+        ).run(clamped, clamped, botStatus, botStatus, botName, updatedAt, regionId);
+      } else {
+        const d = Math.max(0, Number(delta) || 0);
+        sqlite.prepare(
+          `UPDATE regions
+           SET placed_blocks = MIN(total_blocks, placed_blocks + ?),
+               status = CASE WHEN MIN(total_blocks, placed_blocks + ?) >= total_blocks THEN 'done'
+                             WHEN ? = 'building' AND status = 'todo' THEN 'in_progress'
+                             ELSE status END,
+               assignee = CASE WHEN assignee = '' AND ? = 'building' THEN ? ELSE assignee END,
+               updated_at = ?
+           WHERE id = ?`
+        ).run(d, d, botStatus, botStatus, botName, updatedAt, regionId);
       }
     },
   };
