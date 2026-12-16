@@ -33,6 +33,16 @@ let botSearchQuery = '';
 
 const el = (id) => document.getElementById(id);
 
+let toastTimer = null;
+function showToast(msg) {
+  const t = el('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), 2200);
+}
+
 function fmt(n) {
   return Number(n || 0).toLocaleString('vi-VN');
 }
@@ -186,6 +196,23 @@ function renderTrailCanvas() {
       ctx.lineWidth = 1.6;
       ctx.stroke();
       ctx.restore();
+    }
+    const tele = getTele(m);
+    if (isBotOnline(m) && tele.target) {
+      const parts = String(tele.target).split(',').map(Number);
+      if (parts.length >= 3 && Number.isFinite(parts[0]) && Number.isFinite(parts[2])) {
+        const tx = ((parts[0] + 2816) / 5632) * w;
+        const tz = ((parts[2] + 1856) / 3712) * h;
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(px, pz);
+        ctx.lineTo(tx, tz);
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+      }
     }
   }
 }
@@ -467,6 +494,14 @@ function renderMarkers() {
     const posStr = `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}`;
     dot.title = `${m.name} | ${posStr} | Khu: ${m.current_region || '-'} | Tổng build: ${fmt(m.total_built)} block | Lần cuối: ${formatLastSeen(m.last_seen)}`;
     dot.innerHTML = `<span>${m.name} • ${fmt(m.total_built)}b</span>`;
+    dot.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      focusedBotName = m.name;
+      if (m.current_region) selectedId = m.current_region;
+      renderGrid();
+      renderMarkers();
+      renderInspector();
+    });
     layer.appendChild(dot);
   }
 }
@@ -520,6 +555,10 @@ function renderInspector() {
     <div><strong>Tiến độ:</strong> ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)</div>
     <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
   `;
+
+  document.querySelectorAll('#inspStatusActions [data-set-status]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.setStatus === r.status);
+  });
 }
 
 function renderMembers() {
@@ -560,6 +599,9 @@ function renderMembers() {
       const cls = t.elytra <= 20 ? ' bad' : (t.elytra <= 50 ? ' warn' : '');
       chips.push(`<span class="stat-chip${cls}">🪽 Elytra: ${t.elytra}%</span>`);
     }
+    if (online && m.status === 'building' && t.bpm === 0) {
+      chips.push(`<span class="stat-chip warn">⏸ Đang đứng yên</span>`);
+    }
 
     const rankCls = idx === 0 ? ' top1' : (idx === 1 ? ' top2' : (idx === 2 ? ' top3' : ''));
     const pillCls = !online ? 'todo' : (m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'todo'));
@@ -585,6 +627,14 @@ function renderMembers() {
       renderGrid();
       renderMarkers();
       renderInspector();
+      if (focusMapOnPos && mapZoom > 1 && m.pos_x != null && m.pos_z != null) {
+        focusMapOnPos(m.pos_x, m.pos_z, mapZoom);
+      }
+    });
+    item.addEventListener('dblclick', () => {
+      if (focusMapOnPos && m.pos_x != null && m.pos_z != null) {
+        focusMapOnPos(m.pos_x, m.pos_z, 2.8);
+      }
     });
     list.appendChild(item);
   });
@@ -706,6 +756,7 @@ function connectSSE() {
   };
 }
 
+let focusMapOnPos = null;
 function setupMapInteractions() {
   const stage = el('mapStage');
   const viewport = el('mapViewport');
@@ -809,6 +860,17 @@ function setupMapInteractions() {
     mapPanY = 0;
     applyTransform();
   });
+
+  focusMapOnPos = (wx, wz, targetZoom = 2.6) => {
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const u = Math.min(1, Math.max(0, (wx + 2816) / 5632));
+    const v = Math.min(1, Math.max(0, (wz + 1856) / 3712));
+    mapZoom = Math.max(mapZoom, targetZoom);
+    mapPanX = rect.width * 0.5 - u * rect.width * mapZoom;
+    mapPanY = rect.height * 0.5 - v * rect.height * mapZoom;
+    applyTransform();
+  };
 }
 
 el('mapBgImg')?.addEventListener('load', () => {
@@ -831,9 +893,51 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
     await navigator.clipboard.writeText(text);
     const btn = el('copyCoordBtn');
     btn.textContent = '✅ Đã copy!';
+    showToast(`Đã copy tọa độ tâm ${r.id}: ${text}`);
     setTimeout(() => { btn.textContent = '📋 Copy tọa độ'; }, 1200);
   } catch {}
 });
+
+el('inspStatusActions')?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-set-status]');
+  if (!btn || !selectedId) return;
+  const nextStatus = btn.dataset.setStatus;
+  try {
+    await api(`/api/regions/${encodeURIComponent(selectedId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus, actor: 'Web' }),
+    });
+    showToast(`Đã chuyển ${selectedId} → ${STATUS_LABEL[nextStatus] || nextStatus}`);
+    await loadState(false);
+  } catch (err) {
+    showToast(`Lỗi cập nhật ${selectedId}: ${err.message}`);
+  }
+});
+
+(function initMapToolbar() {
+  const brightRange = el('mapBrightRange');
+  const savedBright = localStorage.getItem('eye_logo_map_bright');
+  if (brightRange) {
+    if (savedBright) brightRange.value = savedBright;
+    const applyBright = (val) => {
+      const b = Number(val) || 0.72;
+      document.documentElement.style.setProperty('--map-bg-bright', String(b));
+      document.documentElement.style.setProperty('--map-bg-opacity', String(Math.min(0.85, Math.max(0.22, b * 0.72))));
+    };
+    applyBright(brightRange.value);
+    brightRange.addEventListener('input', (e) => {
+      applyBright(e.target.value);
+      try { localStorage.setItem('eye_logo_map_bright', e.target.value); } catch {}
+    });
+  }
+
+  let gridHidden = false;
+  el('gridToggleBtn')?.addEventListener('click', () => {
+    gridHidden = !gridHidden;
+    el('gridOverlay')?.classList.toggle('hidden-grid', gridHidden);
+    el('gridToggleBtn').textContent = gridHidden ? '⊞ Lưới: Ẩn' : '⊞ Lưới';
+  });
+})();
 
 el('botSearchInput')?.addEventListener('input', (e) => {
   botSearchQuery = (e.target.value || '').trim();

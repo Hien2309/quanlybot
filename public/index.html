@@ -66,6 +66,10 @@
         </div>
         <div class="map-tools">
           <div class="zoom-controls">
+            <label class="bright-control" title="Độ sáng bản đồ nền">
+              ☀ <input type="range" id="mapBrightRange" min="0.25" max="1.15" step="0.05" value="0.72" />
+            </label>
+            <button type="button" class="btn-ghost" id="gridToggleBtn" title="Ẩn/hiện lưới R1C1-R4C4">⊞ Lưới</button>
             <button type="button" class="btn-ghost" id="zoomOutBtn" title="Thu nhỏ">−</button>
             <span class="zoom-label" id="zoomLabel">1.0×</span>
             <button type="button" class="btn-ghost" id="zoomInBtn" title="Phóng to">+</button>
@@ -105,6 +109,12 @@
           <div class="coord-box" id="inspCoords"></div>
           <div class="mat-row" id="inspMats"></div>
           <div class="coord-box" id="inspProgressBox"></div>
+          <div class="insp-actions" id="inspStatusActions">
+            <button type="button" class="btn-mini" data-set-status="todo">Chưa làm</button>
+            <button type="button" class="btn-mini" data-set-status="in_progress">Đang build</button>
+            <button type="button" class="btn-mini" data-set-status="review">Chờ duyệt</button>
+            <button type="button" class="btn-mini" data-set-status="done">Hoàn thành</button>
+          </div>
           <div class="warn-box hidden" id="inspNoteBanner"></div>
         </div>
       </div>
@@ -151,6 +161,7 @@
     </aside>
   </main>
 
+  <div id="toast" class="toast hidden"></div>
   <script src="/app.js" defer></script>
 </body>
 </html>
