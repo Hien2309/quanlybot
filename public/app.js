@@ -5,14 +5,6 @@ const STATUS_LABEL = {
   done: 'Hoàn thành',
 };
 
-const ITEM_LABEL = {
-  obsidian_shulker: 'Shulker Obsidian',
-  crying_shulker: 'Shulker Crying Obs',
-  fireworks: 'Firework Rockets',
-  egaps: 'Egap',
-  other: 'Khác',
-};
-
 let state = { regions: [], members: [], supplies: [], logs: [], summary: {} };
 let builtCells = [];
 let selectedId = 'R1C1';
@@ -161,7 +153,6 @@ function renderAll() {
   renderInspector();
   renderMembers();
   renderRegionsBreakdown();
-  renderSupplies();
   renderLogs();
 }
 
@@ -440,16 +431,7 @@ function renderGrid() {
   const container = el('gridOverlay');
   container.innerHTML = '';
 
-  const sRegion = el('sRegion');
-  const prevSupplyRegion = sRegion.value;
-  sRegion.innerHTML = '';
-
   for (const r of state.regions) {
-    const opt = document.createElement('option');
-    opt.value = r.id;
-    opt.textContent = r.id;
-    sRegion.appendChild(opt);
-
     const activeBots = state.members
       .filter((m) => m.current_region === r.id && m.status !== 'offline')
       .map((m) => m.name);
@@ -474,7 +456,6 @@ function renderGrid() {
     });
     container.appendChild(cell);
   }
-  if (prevSupplyRegion) sRegion.value = prevSupplyRegion;
 }
 
 function renderMarkers() {
@@ -555,10 +536,6 @@ function renderInspector() {
     <div><strong>Tiến độ:</strong> ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)</div>
     <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
   `;
-
-  document.querySelectorAll('#inspStatusActions [data-set-status]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.setStatus === r.status);
-  });
 }
 
 function renderMembers() {
@@ -640,29 +617,6 @@ function renderMembers() {
   });
 }
 
-function renderSupplies() {
-  const pendingCount = state.supplies.filter((s) => s.status === 'pending').length;
-  el('cntSupplies').textContent = pendingCount;
-  const list = el('suppliesList');
-  list.innerHTML = '';
-
-  for (const s of state.supplies) {
-    const item = document.createElement('div');
-    item.className = 'list-item';
-    item.innerHTML = `
-      <div>
-        <strong>[${s.region_id}] ${s.quantity}× ${ITEM_LABEL[s.item_type] || s.item_type}</strong>
-        <div class="item-sub">Người cần: ${s.requester}${s.note ? ` • ${s.note}` : ''} • ${s.status === 'fulfilled' ? 'Đã giao' : 'Đang chờ'}</div>
-      </div>
-      <div style="display:flex;gap:4px">
-        ${s.status === 'pending' ? `<button class="btn-ok" data-fulfill="${s.id}">Đã giao</button>` : ''}
-        <button class="btn-danger" data-del-supply="${s.id}">×</button>
-      </div>
-    `;
-    list.appendChild(item);
-  }
-}
-
 function renderLogs() {
   const list = el('logsList');
   list.innerHTML = '';
@@ -680,37 +634,10 @@ function renderLogs() {
   }
 }
 
-// Form handlers
-el('supplyForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  await api('/api/supplies', {
-    method: 'POST',
-    body: JSON.stringify({
-      region_id: el('sRegion').value,
-      requester: el('sRequester').value,
-      item_type: el('sItem').value,
-      quantity: Number(el('sQty').value),
-      note: el('sNote').value,
-    }),
-  });
-  el('sNote').value = '';
-  await loadState();
-});
-
 document.addEventListener('click', async (e) => {
   const delM = e.target.getAttribute('data-del-member');
   if (delM) {
     await api(`/api/members/${delM}`, { method: 'DELETE' });
-    await loadState();
-  }
-  const fulfill = e.target.getAttribute('data-fulfill');
-  if (fulfill) {
-    await api(`/api/supplies/${fulfill}`, { method: 'PATCH', body: JSON.stringify({ status: 'fulfilled' }) });
-    await loadState();
-  }
-  const delS = e.target.getAttribute('data-del-supply');
-  if (delS) {
-    await api(`/api/supplies/${delS}`, { method: 'DELETE' });
     await loadState();
   }
 });
@@ -896,22 +823,6 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
     showToast(`Đã copy tọa độ tâm ${r.id}: ${text}`);
     setTimeout(() => { btn.textContent = '📋 Copy tọa độ'; }, 1200);
   } catch {}
-});
-
-el('inspStatusActions')?.addEventListener('click', async (e) => {
-  const btn = e.target.closest('[data-set-status]');
-  if (!btn || !selectedId) return;
-  const nextStatus = btn.dataset.setStatus;
-  try {
-    await api(`/api/regions/${encodeURIComponent(selectedId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status: nextStatus, actor: 'Web' }),
-    });
-    showToast(`Đã chuyển ${selectedId} → ${STATUS_LABEL[nextStatus] || nextStatus}`);
-    await loadState(false);
-  } catch (err) {
-    showToast(`Lỗi cập nhật ${selectedId}: ${err.message}`);
-  }
 });
 
 (function initMapToolbar() {

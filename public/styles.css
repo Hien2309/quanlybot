@@ -187,16 +187,6 @@ body {
   width: 58px; height: 4px; padding: 0; accent-color: #a855f7; cursor: pointer;
 }
 .grid-overlay.hidden-grid { opacity: 0; pointer-events: none; }
-.insp-actions {
-  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;
-}
-.btn-mini {
-  background: var(--card-2); color: var(--muted);
-  border: 1px solid var(--border); border-radius: 6px;
-  padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
-}
-.btn-mini:hover { color: var(--text); border-color: #38bdf8; }
-.btn-mini.active { color: #fff; background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; }
 .toast {
   position: fixed; right: 18px; bottom: 18px; z-index: 999;
   background: rgba(15, 23, 42, 0.94); color: #e2e8f0;

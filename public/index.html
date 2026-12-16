@@ -109,12 +109,6 @@
           <div class="coord-box" id="inspCoords"></div>
           <div class="mat-row" id="inspMats"></div>
           <div class="coord-box" id="inspProgressBox"></div>
-          <div class="insp-actions" id="inspStatusActions">
-            <button type="button" class="btn-mini" data-set-status="todo">Chưa làm</button>
-            <button type="button" class="btn-mini" data-set-status="in_progress">Đang build</button>
-            <button type="button" class="btn-mini" data-set-status="review">Chờ duyệt</button>
-            <button type="button" class="btn-mini" data-set-status="done">Hoàn thành</button>
-          </div>
           <div class="warn-box hidden" id="inspNoteBanner"></div>
         </div>
       </div>
@@ -123,7 +117,6 @@
         <div class="tabs-bar">
           <button class="tab-btn active" data-tab="team">Team (<span id="cntMembers">0</span>)</button>
           <button class="tab-btn" data-tab="regions">16 Khu</button>
-          <button class="tab-btn" data-tab="supplies">Tiếp tế (<span id="cntSupplies">0</span>)</button>
           <button class="tab-btn" data-tab="logs">Nhật ký</button>
         </div>
 
@@ -134,24 +127,6 @@
 
         <div class="tab-pane" id="tab-regions">
           <div class="list-box" id="regionsBreakdownList"></div>
-        </div>
-
-        <div class="tab-pane" id="tab-supplies">
-          <form id="supplyForm" class="supply-form">
-            <select id="sRegion"></select>
-            <input type="text" id="sRequester" placeholder="Người cần" required />
-            <select id="sItem">
-              <option value="obsidian_shulker">Shulker Obsidian</option>
-              <option value="crying_shulker">Shulker Crying Obs</option>
-              <option value="fireworks">Firework Rockets</option>
-              <option value="egaps">Enchanted Golden Apple</option>
-              <option value="other">Khác</option>
-            </select>
-            <input type="number" id="sQty" min="1" value="4" title="Số lượng" />
-            <input type="text" id="sNote" placeholder="Ghi chú (VD: thiếu tại X/Z...)" />
-            <button type="submit" class="btn-primary">Gửi yêu cầu</button>
-          </form>
-          <div class="list-box" id="suppliesList"></div>
         </div>
 
         <div class="tab-pane" id="tab-logs">
