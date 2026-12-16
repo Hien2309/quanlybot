@@ -234,7 +234,7 @@ function ensureBrightImg(img, w, h) {
   brightImgCanvas.width = w;
   brightImgCanvas.height = h;
   const bctx = brightImgCanvas.getContext('2d');
-  bctx.filter = 'brightness(2.1) saturate(1.6)';
+  bctx.filter = 'brightness(1.45) saturate(1.35)';
   bctx.drawImage(img, 0, 0, w, h);
   return brightImgCanvas;
 }
