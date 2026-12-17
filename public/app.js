@@ -18,12 +18,24 @@ let reloadTimer = null;
 let reloadInFlight = false;
 let reloadQueued = false;
 const speedHistory = [];
+let lastSpeedSampleTs = 0;
 let soundEnabled = false;
+let sharedAudioCtx = null;
 let lastAlertSig = '';
 let lastDoneCount = -1;
 let botSearchQuery = '';
+let mapDragMoved = false;
 
 const el = (id) => document.getElementById(id);
+
+function esc(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 let toastTimer = null;
 function showToast(msg) {
@@ -129,6 +141,11 @@ function getTele(m) {
     shulkers: t.shulkers,
     fireworks: t.fireworks ?? t.fw,
     egaps: t.egaps ?? t.egap,
+    totems: t.totems,
+    echests: t.echests,
+    hp: t.hp,
+    food: t.food,
+    ping: t.ping,
     elytra: t.elytra ?? t.elytraPct,
     state_text: t.state_text ?? t.refillState,
     target: t.target,
@@ -326,8 +343,12 @@ function renderSummary() {
   const totalBpm = onlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
   const remaining = Math.max(0, (s.totalBlocks || 0) - (s.placedBlocks || 0));
   el('kpiSpeed').textContent = `${fmt(Math.round(totalBpm))} b/phút`;
-  speedHistory.push(Math.round(totalBpm));
-  if (speedHistory.length > 30) speedHistory.shift();
+  const nowTs = Date.now();
+  if (speedHistory.length === 0 || nowTs - lastSpeedSampleTs >= 4000) {
+    lastSpeedSampleTs = nowTs;
+    speedHistory.push(Math.round(totalBpm));
+    if (speedHistory.length > 30) speedHistory.shift();
+  }
   renderSpeedSparkline();
   if (onlineBots.length === 0) {
     el('kpiEta').textContent = `${state.members.length} bot offline`;
@@ -359,18 +380,29 @@ function renderAlerts() {
   for (const m of state.members) {
     const t = getTele(m);
     const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
-    const staleSec = Number.isNaN(ts) ? 0 : Math.floor((Date.now() - ts) / 1000);
+    const staleSec = Number.isNaN(ts) ? 9999 : Math.floor((Date.now() - ts) / 1000);
+    const safeName = esc(m.name);
     if (m.status !== 'offline' && staleSec >= 25 && staleSec < 600) {
-      alerts.push(`⚠️ <strong>${m.name}</strong> mất tín hiệu ${staleSec}s (${m.current_region || '?'})`);
+      alerts.push(`⚠️ <strong>${safeName}</strong> mất tín hiệu ${staleSec}s (${esc(m.current_region || '?')})`);
+    }
+    if (!isBotOnline(m)) continue;
+    if (t.hp !== undefined && Number(t.hp) > 0 && Number(t.hp) <= 10) {
+      alerts.push(`❤️ <strong>${safeName}</strong> máu thấp (${t.hp}/20)`);
+    }
+    if (t.totems !== undefined && Number(t.totems) === 0) {
+      alerts.push(`🛡️ <strong>${safeName}</strong> hết Totem`);
+    }
+    if (t.echests !== undefined && Number(t.echests) === 0) {
+      alerts.push(`🟪 <strong>${safeName}</strong> hết EChest`);
     }
     if (t.elytra !== undefined && t.elytra >= 0 && t.elytra <= 20) {
-      alerts.push(`🪽 <strong>${m.name}</strong> Elytra thấp (${t.elytra}%)`);
+      alerts.push(`🪽 <strong>${safeName}</strong> Elytra thấp (${t.elytra}%)`);
     }
     if (t.shulkers !== undefined && t.shulkers <= 1) {
-      alerts.push(`📦 <strong>${m.name}</strong> sắp hết Shulker (${t.shulkers})`);
+      alerts.push(`📦 <strong>${safeName}</strong> sắp hết Shulker (${t.shulkers})`);
     }
     if (t.fireworks !== undefined && t.fireworks < 16) {
-      alerts.push(`🎆 <strong>${m.name}</strong> thiếu pháo (${t.fireworks})`);
+      alerts.push(`🎆 <strong>${safeName}</strong> thiếu pháo (${t.fireworks})`);
     }
   }
   if (alerts.length === 0) {
@@ -413,7 +445,9 @@ function playBeep(kind = 'warn') {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+    if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {});
+    const ctx = sharedAudioCtx;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = kind === 'done' ? 'triangle' : 'sine';
@@ -442,14 +476,15 @@ function renderGrid() {
     cell.className = `cell status-${r.status}${r.id === selectedId ? ' selected' : ''}${dimCls}`;
     cell.innerHTML = `
       <div class="cell-top">
-        <span class="cell-id">${r.id}</span>
+        <span class="cell-id">${esc(r.id)}</span>
         <span class="cell-pct">${pct}%</span>
       </div>
       <div class="cell-bottom">
-        ${activeBots.length > 0 ? `<div class="cell-assignee">${activeBots.join(', ')}</div>` : ''}
+        ${activeBots.length > 0 ? `<div class="cell-assignee">${activeBots.map(esc).join(', ')}</div>` : ''}
       </div>
     `;
     cell.addEventListener('click', () => {
+      if (mapDragMoved) return;
       selectedId = r.id;
       renderGrid();
       renderInspector();
@@ -469,12 +504,13 @@ function renderMarkers() {
 
     const dot = document.createElement('div');
     const online = isBotOnline(m);
-    dot.className = `bot-marker${online ? '' : ' offline'}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
+    const stateCls = !online ? ' offline' : (m.status === 'refilling' ? ' refilling' : '');
+    dot.className = `bot-marker${stateCls}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
     dot.style.left = `${leftPct}%`;
     dot.style.top = `${topPct}%`;
     const posStr = `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}`;
     dot.title = `${m.name} | ${posStr} | Khu: ${m.current_region || '-'} | Tổng build: ${fmt(m.total_built)} block | Lần cuối: ${formatLastSeen(m.last_seen)}`;
-    dot.innerHTML = `<span>${m.name} • ${fmt(m.total_built)}b</span>`;
+    dot.innerHTML = `<span>${esc(m.name)} • ${fmt(m.total_built)}b</span>`;
     dot.addEventListener('click', (ev) => {
       ev.stopPropagation();
       focusedBotName = m.name;
@@ -530,12 +566,17 @@ function renderInspector() {
   const regionBpm = regionOnlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
   const regionRemaining = Math.max(0, r.total_blocks - r.placed_blocks);
   const regionEta = regionBpm > 0 && regionRemaining > 0 ? ` • ETA ${formatDurationMinutes(regionRemaining / regionBpm)}` : '';
-  const activeBots = regionOnlineBots.map((m) => m.name);
+  const activeBots = regionOnlineBots.map((m) => esc(m.name));
   el('inspProgressBox').innerHTML = `
     ${activeBots.length > 0 ? `<div><strong>Bot đang ở khu:</strong> ${activeBots.join(', ')} (${fmt(Math.round(regionBpm))} b/phút${regionEta})</div>` : ''}
     <div><strong>Tiến độ:</strong> ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)</div>
     <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
   `;
+
+  const statusSel = el('inspStatusSelect');
+  const noteInp = el('inspNoteInput');
+  if (statusSel && document.activeElement !== statusSel) statusSel.value = r.status || 'todo';
+  if (noteInp && document.activeElement !== noteInp) noteInp.value = r.note || '';
 }
 
 function renderMembers() {
@@ -567,6 +608,18 @@ function renderMembers() {
     chips.push(`<span class="stat-chip">🏆 Tổng build: ${fmt(m.total_built)}</span>`);
     if (t.bpm > 0) chips.push(`<span class="stat-chip">⚡ ${fmt(t.bpm)} b/phút</span>`);
     if (t.session_placed !== undefined) chips.push(`<span class="stat-chip">🧱 Phiên: ${fmt(t.session_placed)}</span>`);
+    if (t.hp !== undefined) {
+      const hpCls = Number(t.hp) <= 10 ? ' bad' : (Number(t.hp) <= 14 ? ' warn' : '');
+      chips.push(`<span class="stat-chip${hpCls}">❤️ ${t.hp}/20</span>`);
+    }
+    if (t.totems !== undefined) {
+      const totCls = Number(t.totems) === 0 ? ' bad' : (Number(t.totems) === 1 ? ' warn' : '');
+      chips.push(`<span class="stat-chip${totCls}">🛡️ Totem: ${t.totems}</span>`);
+    }
+    if (t.echests !== undefined) {
+      const ecCls = Number(t.echests) === 0 ? ' bad' : (Number(t.echests) <= 1 ? ' warn' : '');
+      chips.push(`<span class="stat-chip${ecCls}">🟪 EChest: ${t.echests}</span>`);
+    }
     if (t.obs !== undefined) chips.push(`<span class="stat-chip obs-text">Obs: ${fmt(t.obs)}</span>`);
     if (t.cry !== undefined) chips.push(`<span class="stat-chip cry-text">Cry: ${fmt(t.cry)}</span>`);
     if (t.shulkers !== undefined) chips.push(`<span class="stat-chip${t.shulkers <= 1 ? ' warn' : ''}">📦 Shulker: ${t.shulkers}</span>`);
@@ -575,6 +628,10 @@ function renderMembers() {
     if (t.elytra !== undefined && t.elytra >= 0) {
       const cls = t.elytra <= 20 ? ' bad' : (t.elytra <= 50 ? ' warn' : '');
       chips.push(`<span class="stat-chip${cls}">🪽 Elytra: ${t.elytra}%</span>`);
+    }
+    if (t.ping !== undefined && Number(t.ping) >= 0) {
+      const pCls = Number(t.ping) >= 250 ? ' warn' : '';
+      chips.push(`<span class="stat-chip${pCls}">📶 ${t.ping}ms</span>`);
     }
     if (online && m.status === 'building' && t.bpm === 0) {
       chips.push(`<span class="stat-chip warn">⏸ Đang đứng yên</span>`);
@@ -588,13 +645,13 @@ function renderMembers() {
       <div class="bot-head">
         <div>
           <span class="rank-badge${rankCls}">#${idx + 1}</span>
-          <strong>${m.name}</strong>
-          <span class="status-pill ${pillCls}">${statusLabel}</span>
+          <strong>${esc(m.name)}</strong>
+          <span class="status-pill ${pillCls}">${esc(statusLabel)}</span>
         </div>
-        <button class="btn-danger" data-del-member="${m.id}">Xóa</button>
+        <button class="btn-danger" data-del-member="${Number(m.id)}">Xóa</button>
       </div>
-      <div class="item-sub">📍 Lần cuối: ${m.current_region ? `<strong>${m.current_region}</strong>` : 'Ngoài vùng'} (${posText}) • ${formatLastSeen(m.last_seen)}</div>
-      ${t.target ? `<div class="item-sub">🎯 Mục tiêu hiện tại: ${t.target}</div>` : ''}
+      <div class="item-sub">📍 Lần cuối: ${m.current_region ? `<strong>${esc(m.current_region)}</strong>` : 'Ngoài vùng'} (${esc(posText)}) • ${esc(formatLastSeen(m.last_seen))}</div>
+      ${t.target ? `<div class="item-sub">🎯 Mục tiêu hiện tại: ${esc(t.target)}</div>` : ''}
       <div class="bot-stats">${chips.join('')}</div>
     `;
     item.addEventListener('click', (ev) => {
@@ -626,9 +683,9 @@ function renderLogs() {
     item.className = 'list-item';
     item.innerHTML = `
       <div>
-        <strong>${l.actor}</strong> ${l.region_id ? `[${l.region_id}]` : ''} <span class="item-sub">${l.detail}</span>
+        <strong>${esc(l.actor)}</strong> ${l.region_id ? `[${esc(l.region_id)}]` : ''} <span class="item-sub">${esc(l.detail)}</span>
       </div>
-      <span class="item-sub">${t}</span>
+      <span class="item-sub">${esc(t)}</span>
     `;
     list.appendChild(item);
   }
@@ -662,11 +719,16 @@ document.querySelectorAll('#legendFilter .filter-pill').forEach((pill) => {
   });
 });
 
+let hadSseDisconnect = false;
 function connectSSE() {
   const es = new EventSource('/api/events');
   es.onopen = () => {
     el('liveBadge').classList.add('ok');
     el('liveText').textContent = 'Live Sync';
+    if (hadSseDisconnect) {
+      hadSseDisconnect = false;
+      loadState(true).catch(() => {});
+    }
   };
   es.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
@@ -678,6 +740,7 @@ function connectSSE() {
     }
   };
   es.onerror = () => {
+    hadSseDisconnect = true;
     el('liveBadge').classList.remove('ok');
     el('liveText').textContent = 'Mất kết nối, đang thử lại...';
   };
@@ -737,6 +800,7 @@ function setupMapInteractions() {
   let panStartY = 0;
 
   stage.addEventListener('mousedown', (e) => {
+    mapDragMoved = false;
     if (mapZoom <= 1) return;
     dragging = true;
     dragStartX = e.clientX;
@@ -748,8 +812,11 @@ function setupMapInteractions() {
 
   window.addEventListener('mousemove', (e) => {
     if (dragging) {
-      mapPanX = panStartX + (e.clientX - dragStartX);
-      mapPanY = panStartY + (e.clientY - dragStartY);
+      const dx = e.clientX - dragStartX;
+      const dy = e.clientY - dragStartY;
+      if (Math.hypot(dx, dy) > 5) mapDragMoved = true;
+      mapPanX = panStartX + dx;
+      mapPanY = panStartY + dy;
       applyTransform();
     }
     const rect = stage.getBoundingClientRect();
@@ -853,6 +920,23 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
 el('botSearchInput')?.addEventListener('input', (e) => {
   botSearchQuery = (e.target.value || '').trim();
   renderMembers();
+});
+
+el('regionQuickForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!selectedId) return;
+  const status = el('inspStatusSelect')?.value || 'todo';
+  const note = (el('inspNoteInput')?.value || '').trim();
+  try {
+    await api(`/api/regions/${encodeURIComponent(selectedId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, note, actor: 'Manager' }),
+    });
+    showToast(`Đã cập nhật ${selectedId} → ${STATUS_LABEL[status] || status}`);
+    await loadState(true);
+  } catch (err) {
+    showToast(`Lỗi lưu ${selectedId}: ${err.message}`);
+  }
 });
 
 setupMapInteractions();

@@ -18,6 +18,10 @@ export async function createDb({ dataDir }) {
       ssl: { rejectUnauthorized: false },
       max: 10,
       idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+    });
+    pool.on('error', (err) => {
+      console.error('Postgres pool error:', err?.message || err);
     });
 
     await pool.query(`
@@ -102,23 +106,27 @@ export async function createDb({ dataDir }) {
       },
       async insertBuiltCells(pairs) {
         if (!pairs.length) return;
-        const values = [];
-        const placeholders = [];
-        let i = 0;
-        for (const [px, pz] of pairs) {
-          const key = (px << 10) | pz;
-          placeholders.push(`($${++i}, $${++i}, $${++i})`);
-          values.push(key, px, pz);
+        const CHUNK = 500;
+        for (let start = 0; start < pairs.length; start += CHUNK) {
+          const slice = pairs.slice(start, start + CHUNK);
+          const values = [];
+          const placeholders = [];
+          let i = 0;
+          for (const [px, pz] of slice) {
+            const key = (px << 10) | pz;
+            placeholders.push(`($${++i}, $${++i}, $${++i})`);
+            values.push(key, px, pz);
+          }
+          await pool.query(
+            `INSERT INTO built_cells (cell_key, px, pz) VALUES ${placeholders.join(', ')} ON CONFLICT (cell_key) DO NOTHING`,
+            values
+          );
         }
-        await pool.query(
-          `INSERT INTO built_cells (cell_key, px, pz) VALUES ${placeholders.join(', ')} ON CONFLICT (cell_key) DO NOTHING`,
-          values
-        );
       },
       async updateRegionHeartbeat({ regionId, delta, placedBlocks, botStatus, botName, updatedAt }) {
         if (placedBlocks !== undefined) {
           const clamped = Math.max(0, Number(placedBlocks) || 0);
-          await pool.query(
+          const res = await pool.query(
             `UPDATE regions
              SET placed_blocks = LEAST(total_blocks, $1),
                  status = CASE WHEN LEAST(total_blocks, $1) >= total_blocks THEN 'done'
@@ -126,12 +134,14 @@ export async function createDb({ dataDir }) {
                                ELSE status END,
                  assignee = CASE WHEN assignee = '' AND $2 = 'building' THEN $3 ELSE assignee END,
                  updated_at = $4
-             WHERE id = $5`,
+             WHERE id = $5
+             RETURNING id, placed_blocks, total_blocks, status`,
             [clamped, botStatus, botName, updatedAt, regionId]
           );
+          return res.rows[0] || null;
         } else {
           const d = Math.max(0, Number(delta) || 0);
-          await pool.query(
+          const res = await pool.query(
             `UPDATE regions
              SET placed_blocks = LEAST(total_blocks, placed_blocks + $1),
                  status = CASE WHEN LEAST(total_blocks, placed_blocks + $1) >= total_blocks THEN 'done'
@@ -139,9 +149,11 @@ export async function createDb({ dataDir }) {
                                ELSE status END,
                  assignee = CASE WHEN assignee = '' AND $2 = 'building' THEN $3 ELSE assignee END,
                  updated_at = $4
-             WHERE id = $5`,
+             WHERE id = $5
+             RETURNING id, placed_blocks, total_blocks, status`,
             [d, botStatus, botName, updatedAt, regionId]
           );
+          return res.rows[0] || null;
         }
       },
     };
@@ -236,9 +248,17 @@ export async function createDb({ dataDir }) {
       return sqlite.prepare(sql).run(...params);
     },
     async insertBuiltCells(pairs) {
+      if (!pairs.length) return;
       const stmt = sqlite.prepare('INSERT OR IGNORE INTO built_cells (cell_key, px, pz) VALUES (?, ?, ?)');
-      for (const [px, pz] of pairs) {
-        stmt.run((px << 10) | pz, px, pz);
+      sqlite.exec('BEGIN');
+      try {
+        for (const [px, pz] of pairs) {
+          stmt.run((px << 10) | pz, px, pz);
+        }
+        sqlite.exec('COMMIT');
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
       }
     },
     async updateRegionHeartbeat({ regionId, delta, placedBlocks, botStatus, botName, updatedAt }) {
@@ -267,6 +287,7 @@ export async function createDb({ dataDir }) {
            WHERE id = ?`
         ).run(d, d, botStatus, botStatus, botName, updatedAt, regionId);
       }
+      return sqlite.prepare('SELECT id, placed_blocks, total_blocks, status FROM regions WHERE id = ?').get(regionId) || null;
     },
   };
 }

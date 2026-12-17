@@ -215,6 +215,10 @@ body {
   box-shadow: 0 0 10px #22d3ee;
   pointer-events: auto;
 }
+.bot-marker.refilling {
+  background: #c084fc; border-color: #fde047;
+  box-shadow: 0 0 10px rgba(192, 132, 252, 0.9);
+}
 .bot-marker.offline {
   background: #64748b; border-color: #f59e0b;
   box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
@@ -286,6 +290,17 @@ input, select, textarea {
 }
 .inline-input { display: flex; gap: 6px; }
 .inline-input input { flex: 1; }
+.quick-region-form {
+  display: grid;
+  grid-template-columns: 112px 1fr auto;
+  gap: 6px;
+  margin-top: 2px;
+}
+.quick-region-form select,
+.quick-region-form input {
+  font-size: 12px;
+  padding: 5px 8px;
+}
 .form-actions { display: flex; gap: 8px; margin-top: 4px; }
 
 button {

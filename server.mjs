@@ -68,13 +68,47 @@ for (const r of await db.all('SELECT cell_key, px, pz FROM built_cells')) {
 
 let stateCache = null;
 let stateCacheTs = 0;
+let statePromise = null;
 function invalidateStateCache() {
   stateCache = null;
   stateCacheTs = 0;
 }
 
+async function getCachedState() {
+  const now = Date.now();
+  if (stateCache && now - stateCacheTs <= 800) {
+    return stateCache;
+  }
+  if (!statePromise) {
+    statePromise = getFullState()
+      .then((fresh) => {
+        stateCache = fresh;
+        stateCacheTs = Date.now();
+        return fresh;
+      })
+      .finally(() => {
+        statePromise = null;
+      });
+  }
+  return statePromise;
+}
+
 stateCache = await getFullState();
 stateCacheTs = Date.now();
+
+// Idempotency map: session_id -> last processed heartbeat seq (prevents duplicate delta on retries)
+const sessionLastSeq = new Map();
+function isDuplicateHeartbeat(sessionId, seq) {
+  if (!sessionId || !Number.isInteger(seq) || seq <= 0) return false;
+  const prev = sessionLastSeq.get(sessionId);
+  if (prev !== undefined && seq <= prev) return true;
+  if (sessionLastSeq.size > 500) {
+    const firstKey = sessionLastSeq.keys().next().value;
+    sessionLastSeq.delete(firstKey);
+  }
+  sessionLastSeq.set(sessionId, seq);
+  return false;
+}
 
 function detectRegionFast(x, z) {
   for (const b of regionBoundsCache) {
@@ -83,11 +117,12 @@ function detectRegionFast(x, z) {
   return '';
 }
 
-// SSE clients for real-time updates
+// SSE clients for real-time updates + coalesced heartbeat broadcast + keepalive ping
 const sseClients = new Set();
-function broadcastSync(reason = 'update', extra = null) {
-  invalidateStateCache();
-  const payload = `data: ${JSON.stringify({ type: 'sync', reason, ts: nowIso(), ...(extra || {}) })}\n\n`;
+let pendingHeartbeatTimer = null;
+let pendingHeartbeatCells = [];
+
+function writeSse(payload) {
   for (const res of sseClients) {
     try {
       res.write(payload);
@@ -96,6 +131,38 @@ function broadcastSync(reason = 'update', extra = null) {
     }
   }
 }
+
+function broadcastSync(reason = 'update', extra = null) {
+  invalidateStateCache();
+  if (reason === 'heartbeat') {
+    if (extra?.cells?.length) {
+      pendingHeartbeatCells.push(...extra.cells);
+    }
+    if (!pendingHeartbeatTimer) {
+      pendingHeartbeatTimer = setTimeout(() => {
+        pendingHeartbeatTimer = null;
+        const cells = pendingHeartbeatCells;
+        pendingHeartbeatCells = [];
+        const payload = `data: ${JSON.stringify({
+          type: 'sync',
+          reason: 'heartbeat',
+          ts: nowIso(),
+          ...(cells.length > 0 ? { cells } : {}),
+        })}\n\n`;
+        writeSse(payload);
+      }, 400);
+    }
+    return;
+  }
+  const payload = `data: ${JSON.stringify({ type: 'sync', reason, ts: nowIso(), ...(extra || {}) })}\n\n`;
+  writeSse(payload);
+}
+
+setInterval(() => {
+  if (sseClients.size > 0) {
+    writeSse(`: ping ${Date.now()}\n\n`);
+  }
+}, 25000).unref();
 
 async function getFullState() {
   const [regions, membersRaw, supplies, logs] = await Promise.all([
@@ -175,13 +242,19 @@ function sendJson(res, status, data, req = null) {
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let raw = '';
+    let settled = false;
     req.on('data', (chunk) => {
+      if (settled) return;
       raw += chunk;
       if (raw.length > 1024 * 1024) {
+        settled = true;
+        req.destroy();
         reject(new Error('Body too large'));
       }
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));
@@ -189,7 +262,11 @@ function readJsonBody(req) {
         reject(e);
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -324,24 +401,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/bootstrap') {
-      const now = Date.now();
-      if (!stateCache || now - stateCacheTs > 1000) {
-        stateCache = await getFullState();
-        stateCacheTs = now;
-      }
+      const current = await getCachedState();
       return sendJson(res, 200, {
-        ...stateCache,
+        ...current,
         cells: Array.from(builtCellMap.values()),
       }, req);
     }
 
     if (method === 'GET' && pathname === '/api/state') {
-      const now = Date.now();
-      if (!stateCache || now - stateCacheTs > 1000) {
-        stateCache = await getFullState();
-        stateCacheTs = now;
-      }
-      return sendJson(res, 200, stateCache, req);
+      const current = await getCachedState();
+      return sendJson(res, 200, current, req);
     }
 
     if (method === 'GET' && pathname === '/api/built-cells') {
@@ -410,6 +479,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'DELETE' && pathname.startsWith('/api/members/')) {
       const id = Number(pathname.slice('/api/members/'.length));
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid member id' });
       const existing = await db.get('SELECT * FROM members WHERE id = ?', [id]);
       if (existing) {
         await db.run('DELETE FROM members WHERE id = ?', [id]);
@@ -440,6 +510,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'PATCH' && pathname.startsWith('/api/supplies/')) {
       const id = Number(pathname.slice('/api/supplies/'.length));
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid supply id' });
       const body = await readJsonBody(req);
       const status = body.status === 'fulfilled' ? 'fulfilled' : 'pending';
       const existing = await db.get('SELECT * FROM supply_requests WHERE id = ?', [id]);
@@ -453,29 +524,49 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'DELETE' && pathname.startsWith('/api/supplies/')) {
       const id = Number(pathname.slice('/api/supplies/'.length));
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid supply id' });
       await db.run('DELETE FROM supply_requests WHERE id = ?', [id]);
       broadcastSync('supply');
       return sendJson(res, 200, { ok: true });
     }
 
-    // Real-time bot/account heartbeat endpoint
+    // Real-time bot/account heartbeat endpoint (idempotent + two-way progress response)
     if (method === 'POST' && pathname === '/api/bot/heartbeat') {
       const body = await readJsonBody(req);
-      const name = String(body.name || '').trim();
+      const name = String(body.name || '').trim().slice(0, 64);
       if (!name) return sendJson(res, 400, { error: 'Bot/player name required' });
 
-      const x = body.x !== undefined ? Math.round(Number(body.x)) : null;
-      const y = body.y !== undefined ? Math.round(Number(body.y)) : null;
-      const z = body.z !== undefined ? Math.round(Number(body.z)) : null;
-      let regionId = String(body.region_id || '').trim().toUpperCase();
+      const sessionId = String(body.session_id || '').trim().slice(0, 64);
+      const seq = Number.isInteger(Number(body.seq)) ? Number(body.seq) : 0;
+      const x = body.x !== undefined && Number.isFinite(Number(body.x)) ? Math.round(Number(body.x)) : null;
+      const y = body.y !== undefined && Number.isFinite(Number(body.y)) ? Math.round(Number(body.y)) : null;
+      const z = body.z !== undefined && Number.isFinite(Number(body.z)) ? Math.round(Number(body.z)) : null;
 
-      if (!regionId && x !== null && z !== null) {
-        regionId = detectRegionFast(x, z);
+      let posRegionId = String(body.region_id || '').trim().toUpperCase();
+      if (!posRegionId && x !== null && z !== null) {
+        posRegionId = detectRegionFast(x, z);
       }
 
-      const botStatus = String(body.status || 'building').trim();
-      const detail = String(body.detail || '').trim();
-      const delta = Math.max(0, Number(body.placed_delta) || 0);
+      const pxPlaced = body.placed_x !== undefined && Number.isFinite(Number(body.placed_x)) ? Math.round(Number(body.placed_x)) : null;
+      const pzPlaced = body.placed_z !== undefined && Number.isFinite(Number(body.placed_z)) ? Math.round(Number(body.placed_z)) : null;
+      const placedRegionId = (pxPlaced !== null && pzPlaced !== null)
+        ? (detectRegionFast(pxPlaced, pzPlaced) || posRegionId)
+        : posRegionId;
+
+      if (isDuplicateHeartbeat(sessionId, seq)) {
+        return sendJson(res, 200, {
+          ok: true,
+          deduped: true,
+          detected_region: placedRegionId || posRegionId,
+          server_time: nowIso(),
+        });
+      }
+
+      const validBotStatuses = new Set(['online', 'building', 'refilling', 'offline']);
+      const rawStatus = String(body.status || 'building').trim().toLowerCase();
+      const botStatus = validBotStatuses.has(rawStatus) ? rawStatus : 'online';
+      const detail = String(body.detail || '').trim().slice(0, 240);
+      const delta = Math.max(0, Math.min(50000, Math.floor(Number(body.placed_delta) || 0)));
       const telemetryJson = body.telemetry && typeof body.telemetry === 'object'
         ? JSON.stringify(body.telemetry)
         : '{}';
@@ -498,6 +589,10 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      // While flying/refilling with 0 placed blocks, keep member's previous assigned build region instead of overwriting with fly-over regions
+      const memberRegionToSave = (botStatus === 'refilling' && delta === 0) ? '' : (placedRegionId || posRegionId);
+      const regionToUpdate = delta > 0 ? placedRegionId : (botStatus === 'building' ? posRegionId : '');
+
       const dbOps = [
         db.run(`
           INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
@@ -512,26 +607,47 @@ const server = http.createServer(async (req, res) => {
             telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
             total_built = members.total_built + excluded.total_built,
             last_seen = excluded.last_seen
-        `, [name, botStatus, regionId, x, y, z, detail, telemetryJson, delta, ts]),
+        `, [name, botStatus, memberRegionToSave, x, y, z, detail, telemetryJson, delta, ts]),
       ];
 
-      if (regionId) {
-        dbOps.push(db.updateRegionHeartbeat({
-          regionId,
+      let regionUpdatePromise = null;
+      if (regionToUpdate) {
+        regionUpdatePromise = db.updateRegionHeartbeat({
+          regionId: regionToUpdate,
           delta,
           placedBlocks: body.placed_blocks,
           botStatus,
           botName: name,
           updatedAt: ts,
-        }));
+        });
+        dbOps.push(regionUpdatePromise);
       }
       if (newPairs.length > 0) {
         dbOps.push(db.insertBuiltCells(newPairs));
       }
 
       await Promise.all(dbOps);
+      const updatedRegion = regionUpdatePromise ? await regionUpdatePromise : null;
+      const regionProgress = updatedRegion
+        ? {
+            id: updatedRegion.id,
+            placed: Number(updatedRegion.placed_blocks || 0),
+            total: Number(updatedRegion.total_blocks || 0),
+            percent: Number(updatedRegion.total_blocks) > 0
+              ? Number(((Number(updatedRegion.placed_blocks) / Number(updatedRegion.total_blocks)) * 100).toFixed(2))
+              : 0,
+            status: updatedRegion.status,
+          }
+        : null;
+
       broadcastSync('heartbeat', newPairs.length > 0 ? { cells: newPairs } : null);
-      return sendJson(res, 200, { ok: true, detected_region: regionId });
+      return sendJson(res, 200, {
+        ok: true,
+        deduped: false,
+        detected_region: regionToUpdate || posRegionId,
+        region_progress: regionProgress,
+        server_time: ts,
+      });
     }
 
     if (method === 'GET') {

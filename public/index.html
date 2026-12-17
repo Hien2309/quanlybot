@@ -110,6 +110,16 @@
           <div class="mat-row" id="inspMats"></div>
           <div class="coord-box" id="inspProgressBox"></div>
           <div class="warn-box hidden" id="inspNoteBanner"></div>
+          <form id="regionQuickForm" class="quick-region-form">
+            <select id="inspStatusSelect" title="Trạng thái khu vực">
+              <option value="todo">Chưa làm</option>
+              <option value="in_progress">Đang build</option>
+              <option value="review">Chờ duyệt</option>
+              <option value="done">Hoàn thành</option>
+            </select>
+            <input type="text" id="inspNoteInput" placeholder="Ghi chú khu vực..." maxlength="160" />
+            <button type="submit" class="btn-primary">Lưu</button>
+          </form>
         </div>
       </div>
 
