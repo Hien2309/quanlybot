@@ -123,38 +123,35 @@ export async function createDb({ dataDir }) {
           );
         }
       },
-      async updateRegionHeartbeat({ regionId, delta, placedBlocks, botStatus, botName, updatedAt }) {
-        if (placedBlocks !== undefined) {
-          const clamped = Math.max(0, Number(placedBlocks) || 0);
-          const res = await pool.query(
-            `UPDATE regions
-             SET placed_blocks = LEAST(total_blocks, $1),
-                 status = CASE WHEN LEAST(total_blocks, $1) >= total_blocks THEN 'done'
-                               WHEN $2 = 'building' AND status = 'todo' THEN 'in_progress'
-                               ELSE status END,
-                 assignee = CASE WHEN assignee = '' AND $2 = 'building' THEN $3 ELSE assignee END,
-                 updated_at = $4
-             WHERE id = $5
-             RETURNING id, placed_blocks, total_blocks, status`,
-            [clamped, botStatus, botName, updatedAt, regionId]
-          );
-          return res.rows[0] || null;
-        } else {
-          const d = Math.max(0, Number(delta) || 0);
-          const res = await pool.query(
-            `UPDATE regions
-             SET placed_blocks = LEAST(total_blocks, placed_blocks + $1),
-                 status = CASE WHEN LEAST(total_blocks, placed_blocks + $1) >= total_blocks THEN 'done'
-                               WHEN $2 = 'building' AND status = 'todo' THEN 'in_progress'
-                               ELSE status END,
-                 assignee = CASE WHEN assignee = '' AND $2 = 'building' THEN $3 ELSE assignee END,
-                 updated_at = $4
-             WHERE id = $5
-             RETURNING id, placed_blocks, total_blocks, status`,
-            [d, botStatus, botName, updatedAt, regionId]
-          );
-          return res.rows[0] || null;
-        }
+      async upsertMemberHeartbeat(m) {
+        const res = await pool.query(
+          `INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
+           VALUES ($1, 'Builder', $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           ON CONFLICT(name) DO UPDATE SET
+             status = excluded.status,
+             current_region = CASE WHEN excluded.current_region != '' THEN excluded.current_region ELSE members.current_region END,
+             pos_x = COALESCE(excluded.pos_x, members.pos_x),
+             pos_y = COALESCE(excluded.pos_y, members.pos_y),
+             pos_z = COALESCE(excluded.pos_z, members.pos_z),
+             detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE members.detail END,
+             telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
+             total_built = GREATEST(members.total_built, excluded.total_built),
+             last_seen = excluded.last_seen
+           RETURNING id`,
+          [m.name, m.status, m.current_region, m.pos_x, m.pos_y, m.pos_z, m.detail, m.telemetryJson, m.total_built, m.last_seen]
+        );
+        return res.rows[0]?.id ?? m.id;
+      },
+      async syncRegionSnapshot(r) {
+        await pool.query(
+          `UPDATE regions
+           SET placed_blocks = LEAST(total_blocks, $1),
+               status = $2,
+               assignee = $3,
+               updated_at = $4
+           WHERE id = $5`,
+          [Math.max(0, Number(r.placed_blocks) || 0), r.status, r.assignee || '', r.updated_at, r.id]
+        );
       },
     };
   }
@@ -261,33 +258,33 @@ export async function createDb({ dataDir }) {
         throw err;
       }
     },
-    async updateRegionHeartbeat({ regionId, delta, placedBlocks, botStatus, botName, updatedAt }) {
-      if (placedBlocks !== undefined) {
-        const clamped = Math.max(0, Number(placedBlocks) || 0);
-        sqlite.prepare(
-          `UPDATE regions
-           SET placed_blocks = MIN(total_blocks, ?),
-               status = CASE WHEN MIN(total_blocks, ?) >= total_blocks THEN 'done'
-                             WHEN ? = 'building' AND status = 'todo' THEN 'in_progress'
-                             ELSE status END,
-               assignee = CASE WHEN assignee = '' AND ? = 'building' THEN ? ELSE assignee END,
-               updated_at = ?
-           WHERE id = ?`
-        ).run(clamped, clamped, botStatus, botStatus, botName, updatedAt, regionId);
-      } else {
-        const d = Math.max(0, Number(delta) || 0);
-        sqlite.prepare(
-          `UPDATE regions
-           SET placed_blocks = MIN(total_blocks, placed_blocks + ?),
-               status = CASE WHEN MIN(total_blocks, placed_blocks + ?) >= total_blocks THEN 'done'
-                             WHEN ? = 'building' AND status = 'todo' THEN 'in_progress'
-                             ELSE status END,
-               assignee = CASE WHEN assignee = '' AND ? = 'building' THEN ? ELSE assignee END,
-               updated_at = ?
-           WHERE id = ?`
-        ).run(d, d, botStatus, botStatus, botName, updatedAt, regionId);
-      }
-      return sqlite.prepare('SELECT id, placed_blocks, total_blocks, status FROM regions WHERE id = ?').get(regionId) || null;
+    async upsertMemberHeartbeat(m) {
+      const row = sqlite.prepare(
+        `INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
+         VALUES (?, 'Builder', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           status = excluded.status,
+           current_region = CASE WHEN excluded.current_region != '' THEN excluded.current_region ELSE members.current_region END,
+           pos_x = COALESCE(excluded.pos_x, members.pos_x),
+           pos_y = COALESCE(excluded.pos_y, members.pos_y),
+           pos_z = COALESCE(excluded.pos_z, members.pos_z),
+           detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE members.detail END,
+           telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
+           total_built = MAX(members.total_built, excluded.total_built),
+           last_seen = excluded.last_seen
+         RETURNING id`
+      ).get(m.name, m.status, m.current_region, m.pos_x, m.pos_y, m.pos_z, m.detail, m.telemetryJson, m.total_built, m.last_seen);
+      return row?.id ?? m.id;
+    },
+    async syncRegionSnapshot(r) {
+      sqlite.prepare(
+        `UPDATE regions
+         SET placed_blocks = MIN(total_blocks, ?),
+             status = ?,
+             assignee = ?,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(Math.max(0, Number(r.placed_blocks) || 0), r.status, r.assignee || '', r.updated_at, r.id);
     },
   };
 }

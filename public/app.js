@@ -76,6 +76,72 @@ async function api(path, options = {}) {
   return res.json();
 }
 
+let activeTab = 'team';
+let renderRafId = null;
+let renderFlags = { all: false, live: false, logs: false };
+
+function scheduleRender(kind = 'live') {
+  if (kind === 'all') renderFlags.all = true;
+  else if (kind === 'logs') renderFlags.logs = true;
+  else renderFlags.live = true;
+  if (renderRafId) return;
+  renderRafId = requestAnimationFrame(() => {
+    renderRafId = null;
+    const f = renderFlags;
+    renderFlags = { all: false, live: false, logs: false };
+    if (f.all) {
+      renderAll();
+      return;
+    }
+    if (f.live) {
+      renderLivePatch();
+    }
+    if (f.logs && activeTab === 'logs') {
+      renderLogs();
+    }
+  });
+}
+
+function appendFlatCells(flat) {
+  if (!Array.isArray(flat) || flat.length < 2) return;
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    builtCells.push([flat[i], flat[i + 1]]);
+  }
+}
+
+function applyLivePatch(msg) {
+  if (msg.summary) {
+    state.summary = msg.summary;
+  }
+  if (Array.isArray(msg.members) && msg.members.length > 0) {
+    const byName = new Map(state.members.map((m, idx) => [m.name, idx]));
+    for (const incoming of msg.members) {
+      const idx = byName.get(incoming.name);
+      if (idx !== undefined) {
+        state.members[idx] = incoming;
+      } else {
+        byName.set(incoming.name, state.members.length);
+        state.members.push(incoming);
+      }
+    }
+  }
+  if (Array.isArray(msg.regions) && msg.regions.length > 0) {
+    const byId = new Map(state.regions.map((r, idx) => [r.id, idx]));
+    for (const incoming of msg.regions) {
+      const idx = byId.get(incoming.id);
+      if (idx !== undefined) {
+        state.regions[idx] = incoming;
+      }
+    }
+  }
+  if (Array.isArray(msg.cells_flat) && msg.cells_flat.length > 0) {
+    appendFlatCells(msg.cells_flat);
+  } else if (Array.isArray(msg.cells) && msg.cells.length > 0) {
+    builtCells.push(...msg.cells);
+  }
+  scheduleRender('live');
+}
+
 async function loadState(includeCells = true) {
   if (reloadInFlight) {
     reloadQueued = true;
@@ -85,8 +151,14 @@ async function loadState(includeCells = true) {
   try {
     if (includeCells) {
       const boot = await api('/api/bootstrap');
-      builtCells = boot.cells || [];
-      delete boot.cells;
+      builtCells = [];
+      if (Array.isArray(boot.cells_flat)) {
+        appendFlatCells(boot.cells_flat);
+        delete boot.cells_flat;
+      } else if (Array.isArray(boot.cells)) {
+        builtCells = boot.cells;
+        delete boot.cells;
+      }
       state = boot;
       builtCanvasDirty = true;
     } else {
@@ -95,12 +167,12 @@ async function loadState(includeCells = true) {
     try {
       localStorage.setItem('eye_logo_state_v1', JSON.stringify(state));
     } catch {}
-    renderAll();
+    scheduleRender('all');
   } finally {
     reloadInFlight = false;
     if (reloadQueued) {
       reloadQueued = false;
-      scheduleReload(250, false);
+      scheduleReload(200, false);
     }
   }
 }
@@ -161,6 +233,18 @@ function formatDurationMinutes(totalMinutes) {
   return m > 0 ? `~${h}g ${m}p` : `~${h} giờ`;
 }
 
+function renderLivePatch() {
+  renderSummary();
+  renderAlerts();
+  renderGrid();
+  renderBuiltCanvas();
+  renderTrailCanvas();
+  renderMarkers();
+  renderInspector();
+  if (activeTab === 'team') renderMembers();
+  else if (activeTab === 'regions') renderRegionsBreakdown();
+}
+
 function renderAll() {
   renderSummary();
   renderAlerts();
@@ -170,8 +254,8 @@ function renderAll() {
   renderMarkers();
   renderInspector();
   renderMembers();
-  renderRegionsBreakdown();
-  renderLogs();
+  if (activeTab === 'regions') renderRegionsBreakdown();
+  if (activeTab === 'logs') renderLogs();
 }
 
 function renderTrailCanvas() {
@@ -715,7 +799,11 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
     document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
     btn.classList.add('active');
-    el(`tab-${btn.dataset.tab}`).classList.add('active');
+    activeTab = btn.dataset.tab || 'team';
+    el(`tab-${activeTab}`).classList.add('active');
+    if (activeTab === 'team') renderMembers();
+    else if (activeTab === 'regions') renderRegionsBreakdown();
+    else if (activeTab === 'logs') renderLogs();
   });
 });
 
@@ -743,11 +831,24 @@ function connectSSE() {
   };
   es.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
+    if (msg.type === 'patch') {
+      applyLivePatch(msg);
+      return;
+    }
     if (msg.type === 'sync') {
+      if (msg.region && msg.summary) {
+        const idx = state.regions.findIndex((r) => r.id === msg.region.id);
+        if (idx >= 0) state.regions[idx] = msg.region;
+        state.summary = msg.summary;
+        builtCanvasDirty = true;
+        scheduleRender('all');
+        scheduleReload(350, false);
+        return;
+      }
       if (Array.isArray(msg.cells) && msg.cells.length > 0) {
         builtCells.push(...msg.cells);
       }
-      scheduleReload(900, msg.reason === 'region');
+      scheduleReload(350, msg.reason === 'region');
     }
   };
   es.onerror = () => {

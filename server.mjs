@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { createDb } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,6 +15,16 @@ const db = await createDb({ dataDir: DATA_DIR });
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function safeParseTelemetry(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
 }
 
 async function seedRegionsIfEmpty() {
@@ -41,62 +51,241 @@ async function seedRegionsIfEmpty() {
       r.totalBlocks, r.note || '', ts
     ]);
   }
-  await addLog('System', 'INIT', '', `Khởi tạo ${seed.length} khu vực Logo Con Mắt (44×29 map)`);
-}
-
-async function addLog(actor, action, regionId, detail) {
   await db.run(
     'INSERT INTO activity_logs (actor, action, region_id, detail, created_at) VALUES (?, ?, ?, ?, ?)',
-    [actor || 'System', action, regionId || '', detail || '', nowIso()]
+    ['System', 'INIT', '', `Khởi tạo ${seed.length} khu vực Logo Con Mắt (44×29 map)`, nowIso()]
   );
 }
 
 await seedRegionsIfEmpty();
 
-// In-memory caches to minimize Supabase roundtrips under 16-bot load
-const regionBoundsCache = (await db.all('SELECT id, min_x, max_x, min_z, max_z FROM regions')).map((r) => ({
-  id: r.id,
-  minX: Number(r.min_x),
-  maxX: Number(r.max_x),
-  minZ: Number(r.min_z),
-  maxZ: Number(r.max_z),
-}));
+// ==================== HOT IN-MEMORY STATE (ZERO-WAIT READS & INSTANT SSE PATCHES) ====================
+
+const regionsList = [];
+const regionsMap = new Map();
+const membersMap = new Map();
 const builtCellMap = new Map();
-for (const r of await db.all('SELECT cell_key, px, pz FROM built_cells')) {
-  builtCellMap.set(Number(r.cell_key), [Number(r.px), Number(r.pz)]);
-}
+let suppliesCache = [];
+let logsCache = [];
+let nextTempMemberId = -1;
 
-let stateCache = null;
-let stateCacheTs = 0;
-let statePromise = null;
-function invalidateStateCache() {
-  stateCache = null;
-  stateCacheTs = 0;
-}
+async function hydrateMemoryFromDb() {
+  const [regionsRows, membersRows, suppliesRows, logsRows, cellRows] = await Promise.all([
+    db.all('SELECT * FROM regions ORDER BY row ASC, col ASC'),
+    db.all('SELECT * FROM members ORDER BY name ASC'),
+    db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100'),
+    db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50'),
+    db.all('SELECT cell_key, px, pz FROM built_cells'),
+  ]);
 
-async function getCachedState() {
-  const now = Date.now();
-  if (stateCache && now - stateCacheTs <= 800) {
-    return stateCache;
+  regionsList.length = 0;
+  regionsMap.clear();
+  for (const r of regionsRows) {
+    const item = {
+      ...r,
+      row: Number(r.row),
+      col: Number(r.col),
+      width: Number(r.width),
+      height: Number(r.height),
+      min_x: Number(r.min_x),
+      max_x: Number(r.max_x),
+      min_z: Number(r.min_z),
+      max_z: Number(r.max_z),
+      center_x: Number(r.center_x),
+      center_z: Number(r.center_z),
+      y: Number(r.y),
+      obsidian: Number(r.obsidian),
+      crying_obsidian: Number(r.crying_obsidian),
+      other_blocks: Number(r.other_blocks),
+      total_blocks: Number(r.total_blocks),
+      placed_blocks: Number(r.placed_blocks || 0),
+    };
+    regionsList.push(item);
+    regionsMap.set(item.id, item);
   }
-  if (!statePromise) {
-    statePromise = getFullState()
-      .then((fresh) => {
-        stateCache = fresh;
-        stateCacheTs = Date.now();
-        return fresh;
-      })
-      .finally(() => {
-        statePromise = null;
-      });
+
+  membersMap.clear();
+  for (const m of membersRows) {
+    membersMap.set(m.name, {
+      id: Number(m.id),
+      name: m.name,
+      role: m.role || 'Builder',
+      status: m.status || 'offline',
+      current_region: m.current_region || '',
+      pos_x: m.pos_x != null ? Number(m.pos_x) : null,
+      pos_y: m.pos_y != null ? Number(m.pos_y) : null,
+      pos_z: m.pos_z != null ? Number(m.pos_z) : null,
+      detail: m.detail || '',
+      telemetry: safeParseTelemetry(m.telemetry),
+      total_built: Number(m.total_built || 0),
+      last_seen: m.last_seen || nowIso(),
+    });
   }
-  return statePromise;
+
+  suppliesCache = suppliesRows;
+  logsCache = logsRows;
+
+  builtCellMap.clear();
+  for (const c of cellRows) {
+    builtCellMap.set(Number(c.cell_key), [Number(c.px), Number(c.pz)]);
+  }
 }
 
-stateCache = await getFullState();
-stateCacheTs = Date.now();
+await hydrateMemoryFromDb();
 
-// Idempotency map: session_id -> last processed heartbeat seq (prevents duplicate delta on retries)
+function computeSummary() {
+  let totalBlocks = 0;
+  let placedBlocks = 0;
+  let totalObs = 0;
+  let totalCry = 0;
+  let doneRegions = 0;
+  let activeRegions = 0;
+
+  for (const r of regionsList) {
+    totalBlocks += r.total_blocks;
+    placedBlocks += Math.min(r.placed_blocks, r.total_blocks);
+    totalObs += r.obsidian;
+    totalCry += r.crying_obsidian;
+    if (r.status === 'done') doneRegions++;
+    else if (r.status === 'in_progress' || r.status === 'review') activeRegions++;
+  }
+
+  return {
+    totalBlocks,
+    placedBlocks,
+    percent: totalBlocks > 0 ? Number(((placedBlocks / totalBlocks) * 100).toFixed(2)) : 0,
+    totalObs,
+    totalCry,
+    obsShulkersTotal: Math.ceil(totalObs / 1728),
+    cryShulkersTotal: Math.ceil(totalCry / 1728),
+    doneRegions,
+    activeRegions,
+    totalRegions: regionsList.length,
+  };
+}
+
+function getMemoryState() {
+  const members = Array.from(membersMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    regions: regionsList,
+    members,
+    supplies: suppliesCache,
+    logs: logsCache,
+    summary: computeSummary(),
+  };
+}
+
+function getFlatBuiltCells() {
+  const flat = new Array(builtCellMap.size * 2);
+  let i = 0;
+  for (const [px, pz] of builtCellMap.values()) {
+    flat[i++] = px;
+    flat[i++] = pz;
+  }
+  return flat;
+}
+
+async function addLog(actor, action, regionId, detail) {
+  const ts = nowIso();
+  await db.run(
+    'INSERT INTO activity_logs (actor, action, region_id, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+    [actor || 'System', action, regionId || '', detail || '', ts]
+  );
+  logsCache.unshift({
+    id: Date.now(),
+    actor: actor || 'System',
+    action,
+    region_id: regionId || '',
+    detail: detail || '',
+    created_at: ts,
+  });
+  if (logsCache.length > 50) logsCache.length = 50;
+}
+
+function detectRegionFast(x, z) {
+  for (const r of regionsList) {
+    if (x >= r.min_x && x <= r.max_x && z >= r.min_z && z <= r.max_z) return r.id;
+  }
+  return '';
+}
+
+// ==================== ASYNC BATCHED DB FLUSHER (CUTS SUPABASE QUERIES BY ~90%) ====================
+
+const dirtyMembers = new Set();
+const dirtyRegions = new Set();
+const dirtyCells = [];
+let flushInFlight = false;
+let flushTimer = null;
+
+function scheduleDbFlush(delayMs = 1200) {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushDirtyToDb().catch((err) => console.error('DB flush error:', err?.message || err));
+  }, delayMs);
+}
+
+async function flushDirtyToDb() {
+  if (flushInFlight) return;
+  if (dirtyMembers.size === 0 && dirtyRegions.size === 0 && dirtyCells.length === 0) return;
+  flushInFlight = true;
+
+  const memberNames = Array.from(dirtyMembers);
+  dirtyMembers.clear();
+  const regionIds = Array.from(dirtyRegions);
+  dirtyRegions.clear();
+  const cellsBatch = dirtyCells.splice(0, dirtyCells.length);
+
+  try {
+    const ops = [];
+    for (const name of memberNames) {
+      const m = membersMap.get(name);
+      if (!m) continue;
+      ops.push(
+        db.upsertMemberHeartbeat({
+          ...m,
+          telemetryJson: JSON.stringify(m.telemetry || {}),
+        }).then((realId) => {
+          if (realId && m.id !== Number(realId)) {
+            m.id = Number(realId);
+          }
+        })
+      );
+    }
+    for (const id of regionIds) {
+      const r = regionsMap.get(id);
+      if (!r) continue;
+      ops.push(db.syncRegionSnapshot(r));
+    }
+    if (cellsBatch.length > 0) {
+      ops.push(db.insertBuiltCells(cellsBatch));
+    }
+    await Promise.all(ops);
+  } catch (err) {
+    for (const n of memberNames) dirtyMembers.add(n);
+    for (const id of regionIds) dirtyRegions.add(id);
+    if (cellsBatch.length > 0) dirtyCells.push(...cellsBatch);
+    console.error('Batched DB flush failed (re-queued):', err?.message || err);
+  } finally {
+    flushInFlight = false;
+    if (dirtyMembers.size > 0 || dirtyRegions.size > 0 || dirtyCells.length > 0) {
+      scheduleDbFlush(1500);
+    }
+  }
+}
+
+// Graceful shutdown flush
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, async () => {
+    try {
+      await flushDirtyToDb();
+    } finally {
+      process.exit(0);
+    }
+  });
+}
+
+// Idempotency map: session_id -> last processed heartbeat seq
 const sessionLastSeq = new Map();
 function isDuplicateHeartbeat(sessionId, seq) {
   if (!sessionId || !Number.isInteger(seq) || seq <= 0) return false;
@@ -110,17 +299,13 @@ function isDuplicateHeartbeat(sessionId, seq) {
   return false;
 }
 
-function detectRegionFast(x, z) {
-  for (const b of regionBoundsCache) {
-    if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) return b.id;
-  }
-  return '';
-}
+// ==================== INSTANT SSE PATCH STREAM (100ms COALESCE, ZERO EXTRA HTTP FETCHES) ====================
 
-// SSE clients for real-time updates + coalesced heartbeat broadcast + keepalive ping
 const sseClients = new Set();
-let pendingHeartbeatTimer = null;
-let pendingHeartbeatCells = [];
+let pendingPatchTimer = null;
+const pendingPatchMembers = new Set();
+const pendingPatchRegions = new Set();
+let pendingPatchCellsFlat = [];
 
 function writeSse(payload) {
   for (const res of sseClients) {
@@ -132,29 +317,56 @@ function writeSse(payload) {
   }
 }
 
-function broadcastSync(reason = 'update', extra = null) {
-  invalidateStateCache();
-  if (reason === 'heartbeat') {
-    if (extra?.cells?.length) {
-      pendingHeartbeatCells.push(...extra.cells);
+function queueHeartbeatPatch(memberName, regionId, newPairs) {
+  if (sseClients.size === 0) return;
+  if (memberName) pendingPatchMembers.add(memberName);
+  if (regionId) pendingPatchRegions.add(regionId);
+  if (newPairs && newPairs.length > 0) {
+    for (const [px, pz] of newPairs) {
+      pendingPatchCellsFlat.push(px, pz);
     }
-    if (!pendingHeartbeatTimer) {
-      pendingHeartbeatTimer = setTimeout(() => {
-        pendingHeartbeatTimer = null;
-        const cells = pendingHeartbeatCells;
-        pendingHeartbeatCells = [];
-        const payload = `data: ${JSON.stringify({
-          type: 'sync',
-          reason: 'heartbeat',
-          ts: nowIso(),
-          ...(cells.length > 0 ? { cells } : {}),
-        })}\n\n`;
-        writeSse(payload);
-      }, 400);
-    }
-    return;
   }
-  const payload = `data: ${JSON.stringify({ type: 'sync', reason, ts: nowIso(), ...(extra || {}) })}\n\n`;
+  if (!pendingPatchTimer) {
+    pendingPatchTimer = setTimeout(() => {
+      pendingPatchTimer = null;
+      const members = [];
+      for (const name of pendingPatchMembers) {
+        const m = membersMap.get(name);
+        if (m) members.push(m);
+      }
+      pendingPatchMembers.clear();
+
+      const regions = [];
+      for (const id of pendingPatchRegions) {
+        const r = regionsMap.get(id);
+        if (r) regions.push(r);
+      }
+      pendingPatchRegions.clear();
+
+      const cellsFlat = pendingPatchCellsFlat;
+      pendingPatchCellsFlat = [];
+
+      const payload = `data: ${JSON.stringify({
+        type: 'patch',
+        ts: nowIso(),
+        members,
+        regions,
+        summary: computeSummary(),
+        ...(cellsFlat.length > 0 ? { cells_flat: cellsFlat } : {}),
+      })}\n\n`;
+      writeSse(payload);
+    }, 100);
+  }
+}
+
+function broadcastSync(reason = 'update', extra = null) {
+  if (sseClients.size === 0) return;
+  const payload = `data: ${JSON.stringify({
+    type: 'sync',
+    reason,
+    ts: nowIso(),
+    ...(extra || {}),
+  })}\n\n`;
   writeSse(payload);
 }
 
@@ -164,78 +376,32 @@ setInterval(() => {
   }
 }, 25000).unref();
 
-async function getFullState() {
-  const [regions, membersRaw, supplies, logs] = await Promise.all([
-    db.all('SELECT * FROM regions ORDER BY row ASC, col ASC'),
-    db.all('SELECT * FROM members ORDER BY name ASC'),
-    db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100'),
-    db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50'),
-  ]);
-  const members = membersRaw.map((m) => {
-    let parsedTelemetry = {};
-    try {
-      parsedTelemetry = m.telemetry ? JSON.parse(m.telemetry) : {};
-    } catch {
-      parsedTelemetry = {};
-    }
-    return { ...m, telemetry: parsedTelemetry };
-  });
-
-  let totalBlocks = 0;
-  let placedBlocks = 0;
-  let totalObs = 0;
-  let totalCry = 0;
-  let doneRegions = 0;
-  let activeRegions = 0;
-
-  for (const r of regions) {
-    totalBlocks += r.total_blocks;
-    placedBlocks += Math.min(r.placed_blocks, r.total_blocks);
-    totalObs += r.obsidian;
-    totalCry += r.crying_obsidian;
-    if (r.status === 'done') doneRegions++;
-    else if (r.status === 'in_progress' || r.status === 'review') activeRegions++;
-  }
-
-  return {
-    regions,
-    members,
-    supplies,
-    logs,
-    summary: {
-      totalBlocks,
-      placedBlocks,
-      percent: totalBlocks > 0 ? Number(((placedBlocks / totalBlocks) * 100).toFixed(2)) : 0,
-      totalObs,
-      totalCry,
-      obsShulkersTotal: Math.ceil(totalObs / 1728),
-      cryShulkersTotal: Math.ceil(totalCry / 1728),
-      doneRegions,
-      activeRegions,
-      totalRegions: regions.length,
-    },
-  };
-}
+// ==================== HTTP COMPRESSION (BROTLI + GZIP) & STATIC CACHE ====================
 
 function sendJson(res, status, data, req = null) {
   const body = JSON.stringify(data);
-  const acceptGzip = req && String(req.headers['accept-encoding'] || '').includes('gzip');
-  if (acceptGzip && body.length > 512) {
-    const gz = gzipSync(body);
-    res.writeHead(status, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Encoding': 'gzip',
-      'Vary': 'Accept-Encoding',
-      'Access-Control-Allow-Origin': '*',
-      'Cache-Control': 'no-store',
-    });
-    return res.end(gz);
-  }
-  res.writeHead(status, {
+  const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
+  const baseHeaders = {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
-  });
+  };
+
+  if (body.length > 512) {
+    if (acceptEnc.includes('br')) {
+      const br = brotliCompressSync(body, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'br', Vary: 'Accept-Encoding' });
+      return res.end(br);
+    }
+    if (acceptEnc.includes('gzip')) {
+      const gz = gzipSync(body, { level: 4 });
+      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+      return res.end(gz);
+    }
+  }
+  res.writeHead(status, baseHeaders);
   res.end(body);
 }
 
@@ -288,13 +454,18 @@ function getStaticEntry(fullPath, ext) {
   const stat = fs.statSync(fullPath);
   const body = fs.readFileSync(fullPath);
   const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
-  const gz = COMPRESSIBLE_EXTS.has(ext) && body.length > 512 ? gzipSync(body) : null;
+  const compressible = COMPRESSIBLE_EXTS.has(ext) && body.length > 512;
+  const gz = compressible ? gzipSync(body, { level: 6 }) : null;
+  const br = compressible
+    ? brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 } })
+    : null;
   const cacheControl = (ext === '.png' || ext === '.jpg')
-    ? 'public, max-age=86400, stale-while-revalidate=604800'
-    : 'public, max-age=30, must-revalidate';
+    ? 'public, max-age=604800, stale-while-revalidate=2592000'
+    : 'public, max-age=120, stale-while-revalidate=600';
   const entry = {
     body,
     gz,
+    br,
     mime: MIME_TYPES[ext] || 'application/octet-stream',
     etag,
     cacheControl,
@@ -304,7 +475,7 @@ function getStaticEntry(fullPath, ext) {
 }
 
 function serveStatic(req, res, pathname) {
-  let relPath = pathname === '/' ? '/index.html' : pathname;
+  const relPath = pathname === '/' ? '/index.html' : pathname;
   const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
   const fullPath = path.join(PUBLIC_DIR, safePath);
   if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
@@ -316,25 +487,35 @@ function serveStatic(req, res, pathname) {
   const entry = getStaticEntry(fullPath, ext);
   if (req.headers['if-none-match'] === entry.etag) {
     res.writeHead(304, {
-      'ETag': entry.etag,
+      ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
     });
     return res.end();
   }
-  const acceptGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
-  if (acceptGzip && entry.gz) {
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (acceptEnc.includes('br') && entry.br) {
+    res.writeHead(200, {
+      'Content-Type': entry.mime,
+      'Content-Encoding': 'br',
+      Vary: 'Accept-Encoding',
+      ETag: entry.etag,
+      'Cache-Control': entry.cacheControl,
+    });
+    return res.end(entry.br);
+  }
+  if (acceptEnc.includes('gzip') && entry.gz) {
     res.writeHead(200, {
       'Content-Type': entry.mime,
       'Content-Encoding': 'gzip',
-      'Vary': 'Accept-Encoding',
-      'ETag': entry.etag,
+      Vary: 'Accept-Encoding',
+      ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
     });
     return res.end(entry.gz);
   }
   res.writeHead(200, {
     'Content-Type': entry.mime,
-    'ETag': entry.etag,
+    ETag: entry.etag,
     'Cache-Control': entry.cacheControl,
   });
   res.end(entry.body);
@@ -372,6 +553,7 @@ const server = http.createServer(async (req, res) => {
       ok: dbOk,
       db: db.mode,
       uptime: Math.floor(process.uptime()),
+      sseClients: sseClients.size,
       lastDbPingAt: lastDbPingAt ? new Date(lastDbPingAt).toISOString() : null,
     });
     res.writeHead(dbOk ? 200 : 503, {
@@ -390,10 +572,12 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/events') {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
+        'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
         'Access-Control-Allow-Origin': '*',
       });
+      res.flushHeaders?.();
       res.write(`data: ${JSON.stringify({ type: 'connected', ts: nowIso() })}\n\n`);
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
@@ -401,25 +585,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/bootstrap') {
-      const current = await getCachedState();
       return sendJson(res, 200, {
-        ...current,
-        cells: Array.from(builtCellMap.values()),
+        ...getMemoryState(),
+        cells_flat: getFlatBuiltCells(),
       }, req);
     }
 
     if (method === 'GET' && pathname === '/api/state') {
-      const current = await getCachedState();
-      return sendJson(res, 200, current, req);
+      return sendJson(res, 200, getMemoryState(), req);
     }
 
     if (method === 'GET' && pathname === '/api/built-cells') {
-      return sendJson(res, 200, { cells: Array.from(builtCellMap.values()) }, req);
+      return sendJson(res, 200, {
+        cells: Array.from(builtCellMap.values()),
+        cells_flat: getFlatBuiltCells(),
+      }, req);
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
       const id = decodeURIComponent(pathname.slice('/api/regions/'.length)).toUpperCase();
-      const existing = await db.get('SELECT * FROM regions WHERE id = ?', [id]);
+      const existing = regionsMap.get(id);
       if (!existing) return sendJson(res, 404, { error: 'Region not found' });
 
       const body = await readJsonBody(req);
@@ -433,12 +618,7 @@ const server = http.createServer(async (req, res) => {
         nextPlaced = existing.total_blocks;
       }
       const nextNote = body.note !== undefined ? String(body.note) : existing.note;
-
-      await db.run(`
-        UPDATE regions
-        SET status = ?, assignee = ?, placed_blocks = ?, note = ?, updated_at = ?
-        WHERE id = ?
-      `, [nextStatus, nextAssignee, nextPlaced, nextNote, nowIso(), id]);
+      const ts = nowIso();
 
       const actor = String(body.actor || nextAssignee || 'Manager').trim();
       const changes = [];
@@ -446,12 +626,26 @@ const server = http.createServer(async (req, res) => {
       if (nextAssignee !== existing.assignee) changes.push(`phụ trách → ${nextAssignee || '(trống)'}`);
       if (nextPlaced !== existing.placed_blocks) changes.push(`tiến độ → ${nextPlaced.toLocaleString()}/${existing.total_blocks.toLocaleString()}`);
       if (nextNote !== existing.note) changes.push('cập nhật ghi chú');
+
+      existing.status = nextStatus;
+      existing.assignee = nextAssignee;
+      existing.placed_blocks = nextPlaced;
+      existing.note = nextNote;
+      existing.updated_at = ts;
+      dirtyRegions.delete(id);
+
+      await db.run(`
+        UPDATE regions
+        SET status = ?, assignee = ?, placed_blocks = ?, note = ?, updated_at = ?
+        WHERE id = ?
+      `, [nextStatus, nextAssignee, nextPlaced, nextNote, ts, id]);
+
       if (changes.length > 0) {
         await addLog(actor, 'REGION_UPDATE', id, changes.join(', '));
       }
 
-      broadcastSync('region');
-      return sendJson(res, 200, { ok: true, region: await db.get('SELECT * FROM regions WHERE id = ?', [id]) });
+      broadcastSync('region', { region: existing, summary: computeSummary() });
+      return sendJson(res, 200, { ok: true, region: existing });
     }
 
     if (method === 'POST' && pathname === '/api/members') {
@@ -461,6 +655,7 @@ const server = http.createServer(async (req, res) => {
       const role = String(body.role || 'Builder').trim();
       const status = String(body.status || 'online').trim();
       const currentRegion = String(body.current_region || '').trim();
+      const ts = nowIso();
 
       await db.run(`
         INSERT INTO members (name, role, status, current_region, last_seen)
@@ -470,7 +665,25 @@ const server = http.createServer(async (req, res) => {
           status = excluded.status,
           current_region = excluded.current_region,
           last_seen = excluded.last_seen
-      `, [name, role, status, currentRegion, nowIso()]);
+      `, [name, role, status, currentRegion, ts]);
+
+      const fresh = await db.get('SELECT * FROM members WHERE name = ?', [name]);
+      if (fresh) {
+        membersMap.set(name, {
+          id: Number(fresh.id),
+          name: fresh.name,
+          role: fresh.role,
+          status: fresh.status,
+          current_region: fresh.current_region || '',
+          pos_x: fresh.pos_x != null ? Number(fresh.pos_x) : null,
+          pos_y: fresh.pos_y != null ? Number(fresh.pos_y) : null,
+          pos_z: fresh.pos_z != null ? Number(fresh.pos_z) : null,
+          detail: fresh.detail || '',
+          telemetry: safeParseTelemetry(fresh.telemetry),
+          total_built: Number(fresh.total_built || 0),
+          last_seen: fresh.last_seen,
+        });
+      }
 
       await addLog(name, 'MEMBER_JOIN', currentRegion, `Vai trò: ${role}`);
       broadcastSync('member');
@@ -479,11 +692,28 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'DELETE' && pathname.startsWith('/api/members/')) {
       const id = Number(pathname.slice('/api/members/'.length));
-      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid member id' });
-      const existing = await db.get('SELECT * FROM members WHERE id = ?', [id]);
-      if (existing) {
-        await db.run('DELETE FROM members WHERE id = ?', [id]);
-        await addLog('Manager', 'MEMBER_REMOVE', '', `Xóa thành viên ${existing.name}`);
+      if (!Number.isInteger(id) || id === 0) return sendJson(res, 400, { error: 'Invalid member id' });
+
+      let targetName = null;
+      for (const m of membersMap.values()) {
+        if (m.id === id) {
+          targetName = m.name;
+          break;
+        }
+      }
+      if (targetName) {
+        membersMap.delete(targetName);
+        dirtyMembers.delete(targetName);
+      }
+      if (id > 0) {
+        const existing = await db.get('SELECT name FROM members WHERE id = ?', [id]);
+        if (existing) {
+          targetName = targetName || existing.name;
+          await db.run('DELETE FROM members WHERE id = ?', [id]);
+        }
+      }
+      if (targetName) {
+        await addLog('Manager', 'MEMBER_REMOVE', '', `Xóa thành viên ${targetName}`);
         broadcastSync('member');
       }
       return sendJson(res, 200, { ok: true });
@@ -503,6 +733,7 @@ const server = http.createServer(async (req, res) => {
         VALUES (?, ?, ?, ?, 'pending', ?, ?)
       `, [regionId, requester, itemType, quantity, note, nowIso()]);
 
+      suppliesCache = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
       await addLog(requester, 'SUPPLY_REQ', regionId, `Yêu cầu ${quantity}× ${itemType}${note ? ` (${note})` : ''}`);
       broadcastSync('supply');
       return sendJson(res, 200, { ok: true });
@@ -517,6 +748,7 @@ const server = http.createServer(async (req, res) => {
       if (!existing) return sendJson(res, 404, { error: 'Supply request not found' });
 
       await db.run('UPDATE supply_requests SET status = ? WHERE id = ?', [status, id]);
+      suppliesCache = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
       await addLog(String(body.actor || 'Logistics'), 'SUPPLY_STATUS', existing.region_id, `${existing.item_type} → ${status}`);
       broadcastSync('supply');
       return sendJson(res, 200, { ok: true });
@@ -526,11 +758,12 @@ const server = http.createServer(async (req, res) => {
       const id = Number(pathname.slice('/api/supplies/'.length));
       if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid supply id' });
       await db.run('DELETE FROM supply_requests WHERE id = ?', [id]);
+      suppliesCache = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
       broadcastSync('supply');
       return sendJson(res, 200, { ok: true });
     }
 
-    // Real-time bot/account heartbeat endpoint (idempotent + two-way progress response)
+    // Real-time bot/account heartbeat endpoint (RAM-first + 100ms SSE patch + batched DB persistence)
     if (method === 'POST' && pathname === '/api/bot/heartbeat') {
       const body = await readJsonBody(req);
       const name = String(body.name || '').trim().slice(0, 64);
@@ -567,9 +800,7 @@ const server = http.createServer(async (req, res) => {
       const botStatus = validBotStatuses.has(rawStatus) ? rawStatus : 'online';
       const detail = String(body.detail || '').trim().slice(0, 240);
       const delta = Math.max(0, Math.min(50000, Math.floor(Number(body.placed_delta) || 0)));
-      const telemetryJson = body.telemetry && typeof body.telemetry === 'object'
-        ? JSON.stringify(body.telemetry)
-        : '{}';
+      const telemetryObj = body.telemetry && typeof body.telemetry === 'object' ? body.telemetry : null;
       const ts = nowIso();
 
       const newPairs = [];
@@ -584,63 +815,81 @@ const server = http.createServer(async (req, res) => {
               const pt = [px, pz];
               builtCellMap.set(key, pt);
               newPairs.push(pt);
+              dirtyCells.push(pt);
             }
           }
         }
       }
 
-      // While flying/refilling with 0 placed blocks, keep member's previous assigned build region instead of overwriting with fly-over regions
       const memberRegionToSave = (botStatus === 'refilling' && delta === 0) ? '' : (placedRegionId || posRegionId);
       const regionToUpdate = delta > 0 ? placedRegionId : (botStatus === 'building' ? posRegionId : '');
 
-      const dbOps = [
-        db.run(`
-          INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
-          VALUES (?, 'Builder', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(name) DO UPDATE SET
-            status = excluded.status,
-            current_region = CASE WHEN excluded.current_region != '' THEN excluded.current_region ELSE members.current_region END,
-            pos_x = COALESCE(excluded.pos_x, members.pos_x),
-            pos_y = COALESCE(excluded.pos_y, members.pos_y),
-            pos_z = COALESCE(excluded.pos_z, members.pos_z),
-            detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE members.detail END,
-            telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
-            total_built = members.total_built + excluded.total_built,
-            last_seen = excluded.last_seen
-        `, [name, botStatus, memberRegionToSave, x, y, z, detail, telemetryJson, delta, ts]),
-      ];
+      let member = membersMap.get(name);
+      if (!member) {
+        member = {
+          id: nextTempMemberId--,
+          name,
+          role: 'Builder',
+          status: botStatus,
+          current_region: memberRegionToSave,
+          pos_x: x,
+          pos_y: y,
+          pos_z: z,
+          detail,
+          telemetry: telemetryObj || {},
+          total_built: delta,
+          last_seen: ts,
+        };
+        membersMap.set(name, member);
+      } else {
+        member.status = botStatus;
+        if (memberRegionToSave) member.current_region = memberRegionToSave;
+        if (x !== null) member.pos_x = x;
+        if (y !== null) member.pos_y = y;
+        if (z !== null) member.pos_z = z;
+        if (detail) member.detail = detail;
+        if (telemetryObj && Object.keys(telemetryObj).length > 0) member.telemetry = telemetryObj;
+        member.total_built += delta;
+        member.last_seen = ts;
+      }
+      dirtyMembers.add(name);
 
-      let regionUpdatePromise = null;
+      let regionProgress = null;
       if (regionToUpdate) {
-        regionUpdatePromise = db.updateRegionHeartbeat({
-          regionId: regionToUpdate,
-          delta,
-          placedBlocks: body.placed_blocks,
-          botStatus,
-          botName: name,
-          updatedAt: ts,
-        });
-        dbOps.push(regionUpdatePromise);
-      }
-      if (newPairs.length > 0) {
-        dbOps.push(db.insertBuiltCells(newPairs));
-      }
-
-      await Promise.all(dbOps);
-      const updatedRegion = regionUpdatePromise ? await regionUpdatePromise : null;
-      const regionProgress = updatedRegion
-        ? {
-            id: updatedRegion.id,
-            placed: Number(updatedRegion.placed_blocks || 0),
-            total: Number(updatedRegion.total_blocks || 0),
-            percent: Number(updatedRegion.total_blocks) > 0
-              ? Number(((Number(updatedRegion.placed_blocks) / Number(updatedRegion.total_blocks)) * 100).toFixed(2))
-              : 0,
-            status: updatedRegion.status,
+        const reg = regionsMap.get(regionToUpdate);
+        if (reg) {
+          if (body.placed_blocks !== undefined) {
+            reg.placed_blocks = Math.min(reg.total_blocks, Math.max(0, Number(body.placed_blocks) || 0));
+          } else if (delta > 0) {
+            reg.placed_blocks = Math.min(reg.total_blocks, reg.placed_blocks + delta);
           }
-        : null;
+          if (reg.placed_blocks >= reg.total_blocks) {
+            reg.status = 'done';
+          } else if (botStatus === 'building' && reg.status === 'todo') {
+            reg.status = 'in_progress';
+          }
+          if (!reg.assignee && botStatus === 'building') {
+            reg.assignee = name;
+          }
+          reg.updated_at = ts;
+          dirtyRegions.add(regionToUpdate);
 
-      broadcastSync('heartbeat', newPairs.length > 0 ? { cells: newPairs } : null);
+          regionProgress = {
+            id: reg.id,
+            placed: reg.placed_blocks,
+            total: reg.total_blocks,
+            percent: reg.total_blocks > 0
+              ? Number(((reg.placed_blocks / reg.total_blocks) * 100).toFixed(2))
+              : 0,
+            status: reg.status,
+          };
+        }
+      }
+
+      // Push live patch to browsers immediately (~100ms coalesce) & persist to DB asynchronously
+      queueHeartbeatPatch(name, regionToUpdate, newPairs);
+      scheduleDbFlush(botStatus === 'offline' ? 200 : 1200);
+
       return sendJson(res, 200, {
         ok: true,
         deduped: false,
@@ -661,6 +910,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
 server.listen(PORT, () => {
-  console.log(`Eye Logo Team Build Manager running at http://localhost:${PORT}`);
+  console.log(`Eye Logo Team Build Manager running at http://localhost:${PORT} (mode=${db.mode})`);
 });
