@@ -285,18 +285,30 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
   });
 }
 
-// Idempotency map: session_id -> last processed heartbeat seq
+// Idempotency maps: session_id -> last processed seq & last counted cumulative session_placed
 const sessionLastSeq = new Map();
-function isDuplicateHeartbeat(sessionId, seq) {
+const sessionLastPlaced = new Map();
+
+function recordSessionMap(map, key, value) {
+  if (map.size > 500 && !map.has(key)) {
+    const firstKey = map.keys().next().value;
+    map.delete(firstKey);
+  }
+  map.set(key, value);
+}
+
+function isStaleSeq(sessionId, seq) {
   if (!sessionId || !Number.isInteger(seq) || seq <= 0) return false;
   const prev = sessionLastSeq.get(sessionId);
-  if (prev !== undefined && seq <= prev) return true;
-  if (sessionLastSeq.size > 500) {
-    const firstKey = sessionLastSeq.keys().next().value;
-    sessionLastSeq.delete(firstKey);
+  return prev !== undefined && seq <= prev;
+}
+
+function advanceSessionSeq(sessionId, seq) {
+  if (!sessionId || !Number.isInteger(seq) || seq <= 0) return;
+  const prev = sessionLastSeq.get(sessionId);
+  if (prev === undefined || seq > prev) {
+    recordSessionMap(sessionLastSeq, sessionId, seq);
   }
-  sessionLastSeq.set(sessionId, seq);
-  return false;
 }
 
 // ==================== INSTANT SSE PATCH STREAM (100ms COALESCE, ZERO EXTRA HTTP FETCHES) ====================
@@ -786,7 +798,45 @@ const server = http.createServer(async (req, res) => {
         ? (detectRegionFast(pxPlaced, pzPlaced) || posRegionId)
         : posRegionId;
 
-      if (isDuplicateHeartbeat(sessionId, seq)) {
+      const validBotStatuses = new Set(['online', 'building', 'refilling', 'offline']);
+      const rawStatus = String(body.status || 'building').trim().toLowerCase();
+      const botStatus = validBotStatuses.has(rawStatus) ? rawStatus : 'online';
+      const detail = String(body.detail || '').trim().slice(0, 240);
+      const rawDelta = Math.max(0, Math.min(50000, Math.floor(Number(body.placed_delta) || 0)));
+      const telemetryObj = body.telemetry && typeof body.telemetry === 'object' ? body.telemetry : null;
+      const rawSessionPlaced = body.session_placed !== undefined
+        ? Number(body.session_placed)
+        : (telemetryObj && telemetryObj.session_placed !== undefined ? Number(telemetryObj.session_placed) : NaN);
+      const hasSessionPlaced = Boolean(sessionId) && Number.isFinite(rawSessionPlaced) && rawSessionPlaced >= 0;
+      const sessionPlacedVal = hasSessionPlaced ? Math.floor(rawSessionPlaced) : null;
+
+      const staleSeq = isStaleSeq(sessionId, seq);
+      let delta = 0;
+      if (hasSessionPlaced) {
+        const prevPlaced = sessionLastPlaced.get(sessionId);
+        if (prevPlaced === undefined) {
+          delta = rawDelta;
+          recordSessionMap(sessionLastPlaced, sessionId, sessionPlacedVal);
+        } else if (sessionPlacedVal > prevPlaced) {
+          delta = Math.min(50000, sessionPlacedVal - prevPlaced);
+          recordSessionMap(sessionLastPlaced, sessionId, sessionPlacedVal);
+        } else {
+          delta = 0;
+        }
+      } else {
+        if (staleSeq) {
+          return sendJson(res, 200, {
+            ok: true,
+            deduped: true,
+            detected_region: placedRegionId || posRegionId,
+            server_time: nowIso(),
+          });
+        }
+        delta = rawDelta;
+      }
+
+      const hasIncomingCells = Array.isArray(body.cells) && body.cells.length > 0;
+      if (staleSeq && delta === 0 && !hasIncomingCells) {
         return sendJson(res, 200, {
           ok: true,
           deduped: true,
@@ -794,13 +844,7 @@ const server = http.createServer(async (req, res) => {
           server_time: nowIso(),
         });
       }
-
-      const validBotStatuses = new Set(['online', 'building', 'refilling', 'offline']);
-      const rawStatus = String(body.status || 'building').trim().toLowerCase();
-      const botStatus = validBotStatuses.has(rawStatus) ? rawStatus : 'online';
-      const detail = String(body.detail || '').trim().slice(0, 240);
-      const delta = Math.max(0, Math.min(50000, Math.floor(Number(body.placed_delta) || 0)));
-      const telemetryObj = body.telemetry && typeof body.telemetry === 'object' ? body.telemetry : null;
+      advanceSessionSeq(sessionId, seq);
       const ts = nowIso();
 
       const newPairs = [];
@@ -842,15 +886,17 @@ const server = http.createServer(async (req, res) => {
         };
         membersMap.set(name, member);
       } else {
-        member.status = botStatus;
-        if (memberRegionToSave) member.current_region = memberRegionToSave;
-        if (x !== null) member.pos_x = x;
-        if (y !== null) member.pos_y = y;
-        if (z !== null) member.pos_z = z;
-        if (detail) member.detail = detail;
-        if (telemetryObj && Object.keys(telemetryObj).length > 0) member.telemetry = telemetryObj;
+        if (!staleSeq) {
+          member.status = botStatus;
+          if (memberRegionToSave) member.current_region = memberRegionToSave;
+          if (x !== null) member.pos_x = x;
+          if (y !== null) member.pos_y = y;
+          if (z !== null) member.pos_z = z;
+          if (detail) member.detail = detail;
+          if (telemetryObj && Object.keys(telemetryObj).length > 0) member.telemetry = telemetryObj;
+          member.last_seen = ts;
+        }
         member.total_built += delta;
-        member.last_seen = ts;
       }
       dirtyMembers.add(name);
 
