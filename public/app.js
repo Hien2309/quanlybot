@@ -24,6 +24,7 @@ let sharedAudioCtx = null;
 let lastAlertSig = '';
 let lastDoneCount = -1;
 let botSearchQuery = '';
+let onlineOnlyFilter = false;
 let mapDragMoved = false;
 
 const el = (id) => document.getElementById(id);
@@ -548,9 +549,9 @@ function renderInspector() {
   const obsBoxes = Math.ceil(r.obsidian / 1728);
   const cryBoxes = Math.ceil(r.crying_obsidian / 1728);
   el('inspMats').innerHTML = `
-    <div><span class="obs-text">Obsidian:</span> <strong>${fmt(r.obsidian)}</strong> (${obsBoxes} box)</div>
-    <div><span class="cry-text">Crying:</span> <strong>${fmt(r.crying_obsidian)}</strong> (${cryBoxes} box)</div>
-    <div>Tổng: <strong>${fmt(r.total_blocks)}</strong></div>
+    <div class="mat-cell"><span class="obs-text">Obsidian</span><strong>${fmt(r.obsidian)}</strong><span class="item-sub">${fmt(obsBoxes)} box</span></div>
+    <div class="mat-cell"><span class="cry-text">Crying Obs</span><strong>${fmt(r.crying_obsidian)}</strong><span class="item-sub">${fmt(cryBoxes)} box</span></div>
+    <div class="mat-cell"><span>Tổng khu</span><strong>${fmt(r.total_blocks)}</strong><span class="item-sub">${fmt(obsBoxes + cryBoxes)} box</span></div>
   `;
 
   const warn = el('inspNoteBanner');
@@ -586,23 +587,29 @@ function renderMembers() {
 
   const sorted = [...state.members]
     .filter((m) => {
+      if (onlineOnlyFilter && !isBotOnline(m)) return false;
       if (!botSearchQuery) return true;
       const q = botSearchQuery.toLowerCase();
       return (m.name || '').toLowerCase().includes(q) || (m.current_region || '').toLowerCase().includes(q);
     })
     .sort((a, b) => {
-    const oa = isBotOnline(a) ? 1 : 0;
-    const ob = isBotOnline(b) ? 1 : 0;
-    if (ob !== oa) return ob - oa;
-    return (b.total_built || 0) - (a.total_built || 0);
-  });
+      const oa = isBotOnline(a) ? 1 : 0;
+      const ob = isBotOnline(b) ? 1 : 0;
+      if (ob !== oa) return ob - oa;
+      return (b.total_built || 0) - (a.total_built || 0);
+    });
+
+  if (sorted.length === 0) {
+    list.innerHTML = `<div class="empty-state">${onlineOnlyFilter ? 'Chưa có bot nào đang online.' : 'Chưa có bot nào gửi dữ liệu lên hệ thống.'}</div>`;
+    return;
+  }
 
   sorted.forEach((m, idx) => {
     const t = getTele(m);
     const online = isBotOnline(m);
     const posText = m.pos_x != null ? `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}` : 'Chưa có tọa độ';
     const item = document.createElement('div');
-    item.className = 'bot-card';
+    item.className = `bot-card${m.name === focusedBotName ? ' focused' : ''}`;
 
     const chips = [];
     chips.push(`<span class="stat-chip">🏆 Tổng build: ${fmt(m.total_built)}</span>`);
@@ -677,6 +684,10 @@ function renderMembers() {
 function renderLogs() {
   const list = el('logsList');
   list.innerHTML = '';
+  if (!state.logs || state.logs.length === 0) {
+    list.innerHTML = '<div class="empty-state">Chưa có nhật ký hoạt động nào.</div>';
+    return;
+  }
   for (const l of state.logs) {
     const t = new Date(l.created_at).toLocaleTimeString('vi-VN', { hour12: false });
     const item = document.createElement('div');
@@ -875,7 +886,9 @@ el('mapBgImg')?.addEventListener('load', () => {
 
 el('soundToggleBtn')?.addEventListener('click', () => {
   soundEnabled = !soundEnabled;
-  el('soundToggleBtn').textContent = soundEnabled ? '🔔 Âm báo: Bật' : '🔇 Âm báo: Tắt';
+  const btn = el('soundToggleBtn');
+  btn.textContent = soundEnabled ? 'Âm báo: Bật' : 'Âm báo: Tắt';
+  btn.classList.toggle('active', soundEnabled);
   if (soundEnabled) playBeep('done');
 });
 
@@ -886,9 +899,9 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(text);
     const btn = el('copyCoordBtn');
-    btn.textContent = '✅ Đã copy!';
+    btn.textContent = 'Đã copy';
     showToast(`Đã copy tọa độ tâm ${r.id}: ${text}`);
-    setTimeout(() => { btn.textContent = '📋 Copy tọa độ'; }, 1200);
+    setTimeout(() => { btn.textContent = 'Copy tọa độ'; }, 1200);
   } catch {}
 });
 
@@ -900,7 +913,7 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
     const applyBright = (val) => {
       const b = Number(val) || 0.72;
       document.documentElement.style.setProperty('--map-bg-bright', String(b));
-      document.documentElement.style.setProperty('--map-bg-opacity', String(Math.min(0.85, Math.max(0.22, b * 0.72))));
+      document.documentElement.style.setProperty('--map-bg-opacity', String(Math.min(0.85, Math.max(0.22, b * 0.75))));
     };
     applyBright(brightRange.value);
     brightRange.addEventListener('input', (e) => {
@@ -913,12 +926,53 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
   el('gridToggleBtn')?.addEventListener('click', () => {
     gridHidden = !gridHidden;
     el('gridOverlay')?.classList.toggle('hidden-grid', gridHidden);
-    el('gridToggleBtn').textContent = gridHidden ? '⊞ Lưới: Ẩn' : '⊞ Lưới';
+    el('gridToggleBtn')?.classList.toggle('active', !gridHidden);
+  });
+
+  let labelsHidden = false;
+  el('labelsToggleBtn')?.addEventListener('click', () => {
+    labelsHidden = !labelsHidden;
+    el('markersLayer')?.classList.toggle('hide-labels', labelsHidden);
+    el('labelsToggleBtn')?.classList.toggle('active', !labelsHidden);
+  });
+
+  let trailHidden = false;
+  el('trailToggleBtn')?.addEventListener('click', () => {
+    trailHidden = !trailHidden;
+    el('trailCanvas')?.classList.toggle('hidden-layer', trailHidden);
+    el('trailToggleBtn')?.classList.toggle('active', !trailHidden);
+  });
+
+  el('fullscreenBtn')?.addEventListener('click', async () => {
+    const panel = el('mapPanel');
+    if (!panel) return;
+    try {
+      if (document.fullscreenElement === panel) {
+        await document.exitFullscreen();
+      } else {
+        await panel.requestFullscreen();
+      }
+    } catch {}
+  });
+
+  document.addEventListener('fullscreenchange', () => {
+    const btn = el('fullscreenBtn');
+    const isFs = document.fullscreenElement === el('mapPanel');
+    if (btn) {
+      btn.textContent = isFs ? 'Thoát toàn màn hình' : 'Toàn màn hình';
+      btn.classList.toggle('active', isFs);
+    }
   });
 })();
 
 el('botSearchInput')?.addEventListener('input', (e) => {
   botSearchQuery = (e.target.value || '').trim();
+  renderMembers();
+});
+
+el('onlineOnlyBtn')?.addEventListener('click', () => {
+  onlineOnlyFilter = !onlineOnlyFilter;
+  el('onlineOnlyBtn')?.classList.toggle('active', onlineOnlyFilter);
   renderMembers();
 });
 

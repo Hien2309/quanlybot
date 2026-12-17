@@ -3,21 +3,27 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Eye Logo Team Build Manager — 2y2c.org (44×29)</title>
+  <title>Eye Logo Command — 2y2c.org (44×29)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="preload" as="image" href="/logo-preview.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-dot"></div>
+      <div class="brand-emblem" aria-hidden="true">
+        <span class="emblem-iris"></span>
+      </div>
       <div>
-        <h1>Eye Logo Team Build Manager</h1>
-        <p class="subtitle">2y2c.org • 44×29 map (5632×3712) • Y=319 • Tâm (0, 0)</p>
+        <h1>Eye Logo Command</h1>
+        <p class="subtitle">2y2c.org • Bản đồ 44×29 (5632×3712) • Y=319 • Tâm (0, 0)</p>
       </div>
     </div>
+
     <div class="top-actions">
-      <button type="button" class="btn-ghost" id="soundToggleBtn" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">🔇 Âm báo: Tắt</button>
+      <button type="button" class="btn-chip" id="soundToggleBtn" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
       <div class="live-badge" id="liveBadge">
         <span class="pulse"></span>
         <span id="liveText">Đang kết nối...</span>
@@ -25,62 +31,73 @@
     </div>
   </header>
 
-  <section class="kpi-grid">
-    <div class="kpi-card">
-      <div class="kpi-label">Tiến độ toàn dự án</div>
-      <div class="kpi-value" id="kpiProgress">0 / 0</div>
+  <section class="telemetry-strip" aria-label="Tổng quan tiến độ">
+    <div class="metric-block metric-primary">
+      <div class="metric-head">
+        <span class="metric-label">Tiến độ toàn dự án</span>
+        <span class="metric-percent mono" id="kpiPercent">0% hoàn thành</span>
+      </div>
+      <div class="metric-value mono" id="kpiProgress">0 / 0</div>
       <div class="progress-track"><div class="progress-fill" id="kpiBar" style="width:0%"></div></div>
-      <div class="kpi-sub" id="kpiPercent">0% hoàn thành</div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Tốc độ &amp; Dự kiến (ETA)</div>
-      <div class="kpi-value" id="kpiSpeed">0 b/phút</div>
-      <canvas id="speedSparkline" width="220" height="24" class="sparkline-canvas"></canvas>
-      <div class="kpi-sub" id="kpiEta">Chưa có bot chạy</div>
+
+    <div class="metric-block metric-speed">
+      <div class="metric-head">
+        <span class="metric-label">Tốc độ đội bot</span>
+        <span class="metric-sub" id="kpiEta">Chưa có bot chạy</span>
+      </div>
+      <div class="speed-inline">
+        <div class="metric-value mono" id="kpiSpeed">0 b/phút</div>
+        <canvas id="speedSparkline" width="140" height="26" class="sparkline-canvas"></canvas>
+      </div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Khu vực (4×4 lưới)</div>
-      <div class="kpi-value" id="kpiRegions">0 / 16</div>
-      <div class="kpi-sub" id="kpiRegionsSub">0 đang build</div>
+
+    <div class="metric-block">
+      <div class="metric-label">Khu vực lưới 4×4</div>
+      <div class="metric-value mono" id="kpiRegions">0 / 16</div>
+      <div class="metric-sub" id="kpiRegionsSub">0 khu đang build</div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Obsidian cần</div>
-      <div class="kpi-value obs-text" id="kpiObs">0</div>
-      <div class="kpi-sub" id="kpiObsShulkers">0 Shulker</div>
+
+    <div class="metric-block">
+      <div class="metric-label">Obsidian cần</div>
+      <div class="metric-value mono obs-text" id="kpiObs">0</div>
+      <div class="metric-sub mono" id="kpiObsShulkers">0 Shulker</div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Crying Obsidian cần</div>
-      <div class="kpi-value cry-text" id="kpiCry">0</div>
-      <div class="kpi-sub" id="kpiCryShulkers">0 Shulker</div>
+
+    <div class="metric-block">
+      <div class="metric-label">Crying Obsidian cần</div>
+      <div class="metric-value mono cry-text" id="kpiCry">0</div>
+      <div class="metric-sub mono" id="kpiCryShulkers">0 Shulker</div>
     </div>
   </section>
 
-  <div class="alert-strip hidden" id="alertStrip"></div>
+  <div class="alert-strip hidden" id="alertStrip" role="status" aria-live="polite"></div>
 
   <main class="workspace">
-    <section class="map-panel card">
-      <div class="panel-header">
-        <div>
-          <h2>Bản đồ lưới R1C1 → R4C4</h2>
-          <div class="map-hud" id="mapHud">Rê chuột lên bản đồ để xem tọa độ X/Z • Cuộn để zoom</div>
+    <section class="map-panel panel" id="mapPanel">
+      <div class="map-toolbar">
+        <div class="legend" id="legendFilter">
+          <button type="button" class="leg todo filter-pill" data-filter="todo">Chưa làm</button>
+          <button type="button" class="leg in_progress filter-pill" data-filter="in_progress">Đang build</button>
+          <button type="button" class="leg review filter-pill" data-filter="review">Chờ duyệt</button>
+          <button type="button" class="leg done filter-pill" data-filter="done">Hoàn thành</button>
         </div>
-        <div class="map-tools">
-          <div class="zoom-controls">
-            <label class="bright-control" title="Độ sáng bản đồ nền">
-              ☀ <input type="range" id="mapBrightRange" min="0.25" max="1.15" step="0.05" value="0.72" />
-            </label>
-            <button type="button" class="btn-ghost" id="gridToggleBtn" title="Ẩn/hiện lưới R1C1-R4C4">⊞ Lưới</button>
-            <button type="button" class="btn-ghost" id="zoomOutBtn" title="Thu nhỏ">−</button>
-            <span class="zoom-label" id="zoomLabel">1.0×</span>
-            <button type="button" class="btn-ghost" id="zoomInBtn" title="Phóng to">+</button>
-            <button type="button" class="btn-ghost" id="zoomResetBtn" title="Đặt lại">Reset</button>
+
+        <div class="map-controls">
+          <label class="bright-control" title="Độ sáng bản đồ nền">
+            <span>Sáng</span>
+            <input type="range" id="mapBrightRange" min="0.25" max="1.15" step="0.05" value="0.72" />
+          </label>
+          <button type="button" class="btn-chip active" id="gridToggleBtn" title="Ẩn/hiện lưới R1C1-R4C4">Lưới</button>
+          <button type="button" class="btn-chip active" id="labelsToggleBtn" title="Ẩn/hiện nhãn tên bot trên bản đồ">Tên bot</button>
+          <button type="button" class="btn-chip active" id="trailToggleBtn" title="Ẩn/hiện vệt di chuyển của bot">Vệt bay</button>
+          <div class="zoom-group">
+            <button type="button" class="btn-chip" id="zoomOutBtn" title="Thu nhỏ">−</button>
+            <span class="zoom-label mono" id="zoomLabel">1.0×</span>
+            <button type="button" class="btn-chip" id="zoomInBtn" title="Phóng to">+</button>
+            <button type="button" class="btn-chip" id="zoomResetBtn" title="Đặt lại góc nhìn">1:1</button>
           </div>
-          <div class="legend" id="legendFilter">
-            <span class="leg todo filter-pill" data-filter="todo" title="Lọc khu chưa làm">Chưa làm</span>
-            <span class="leg in_progress filter-pill" data-filter="in_progress" title="Lọc khu đang build">Đang build</span>
-            <span class="leg review filter-pill" data-filter="review" title="Lọc khu chờ duyệt">Chờ duyệt</span>
-            <span class="leg done filter-pill" data-filter="done" title="Lọc khu hoàn thành">Hoàn thành</span>
-          </div>
+          <button type="button" class="btn-chip" id="fullscreenBtn" title="Phóng to toàn màn hình bản đồ">Toàn màn hình</button>
         </div>
       </div>
 
@@ -92,23 +109,24 @@
           <div class="grid-overlay" id="gridOverlay"></div>
           <div class="markers-layer" id="markersLayer"></div>
         </div>
+        <div class="map-hud-float mono" id="mapHud">Rê chuột lên bản đồ xem X / Z • Cuộn để zoom • Kéo để di chuyển</div>
       </div>
     </section>
 
     <aside class="side-panel">
-      <div class="card inspector" id="inspectorCard">
+      <section class="panel inspector" id="inspectorCard">
         <div class="panel-header">
           <h2 id="inspTitle">Chọn 1 khu vực</h2>
-          <div style="display:flex;align-items:center;gap:6px">
-            <button type="button" class="btn-ghost hidden" id="copyCoordBtn" title="Copy tọa độ tâm X Y Z">📋 Copy tọa độ</button>
+          <div class="header-right">
+            <button type="button" class="btn-chip hidden" id="copyCoordBtn" title="Copy tọa độ tâm X Y Z">Copy tọa độ</button>
             <span class="status-pill" id="inspStatusBadge">-</span>
           </div>
         </div>
 
         <div id="inspBody" class="insp-body hidden">
-          <div class="coord-box" id="inspCoords"></div>
-          <div class="mat-row" id="inspMats"></div>
-          <div class="coord-box" id="inspProgressBox"></div>
+          <div class="info-tile mono" id="inspCoords"></div>
+          <div class="mat-grid" id="inspMats"></div>
+          <div class="info-tile" id="inspProgressBox"></div>
           <div class="warn-box hidden" id="inspNoteBanner"></div>
           <form id="regionQuickForm" class="quick-region-form">
             <select id="inspStatusSelect" title="Trạng thái khu vực">
@@ -118,20 +136,23 @@
               <option value="done">Hoàn thành</option>
             </select>
             <input type="text" id="inspNoteInput" placeholder="Ghi chú khu vực..." maxlength="160" />
-            <button type="submit" class="btn-primary">Lưu</button>
+            <button type="submit" class="btn-primary">Lưu thay đổi</button>
           </form>
         </div>
-      </div>
+      </section>
 
-      <div class="card tabs-card">
+      <section class="panel tabs-panel">
         <div class="tabs-bar">
-          <button class="tab-btn active" data-tab="team">Team (<span id="cntMembers">0</span>)</button>
-          <button class="tab-btn" data-tab="regions">16 Khu</button>
-          <button class="tab-btn" data-tab="logs">Nhật ký</button>
+          <button type="button" class="tab-btn active" data-tab="team">Đội bot (<span id="cntMembers">0</span>)</button>
+          <button type="button" class="tab-btn" data-tab="regions">16 Khu vực</button>
+          <button type="button" class="tab-btn" data-tab="logs">Nhật ký</button>
         </div>
 
         <div class="tab-pane active" id="tab-team">
-          <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc khu (VD: R1C3)..." />
+          <div class="team-filter-row">
+            <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc mã khu (VD: R1C3)..." />
+            <button type="button" class="btn-chip" id="onlineOnlyBtn" title="Chỉ hiển thị các bot đang online">Online</button>
+          </div>
           <div class="list-box" id="membersList"></div>
         </div>
 
@@ -142,11 +163,11 @@
         <div class="tab-pane" id="tab-logs">
           <div class="list-box" id="logsList"></div>
         </div>
-      </div>
+      </section>
     </aside>
   </main>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/app.js" defer></script>
 </body>
 </html>
