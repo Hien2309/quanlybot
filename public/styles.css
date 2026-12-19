@@ -1075,6 +1075,227 @@ button {
   font-size: 12px;
 }
 
+/* ==================== TV MODE ==================== */
+
+body.tv-mode .workspace {
+  grid-template-columns: 1fr;
+  padding: 10px 14px;
+}
+
+body.tv-mode .side-panel {
+  display: none;
+}
+
+body.tv-mode .map-stage {
+  height: calc(100vh - 196px);
+  aspect-ratio: auto;
+}
+
+body.tv-mode .subtitle {
+  display: none;
+}
+
+/* ==================== MEASURE & WAYPOINTS ==================== */
+
+.map-stage.tool-active {
+  cursor: crosshair;
+}
+
+.measure-badge {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  z-index: 15;
+  background: rgba(9, 11, 18, 0.92);
+  border: 1px solid rgba(34, 211, 238, 0.65);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 11px;
+  color: #cffafe;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.waypoints-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.wp-marker {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  pointer-events: auto;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(250, 204, 21, 0.75);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
+  white-space: nowrap;
+}
+
+.wp-marker::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-top-color: currentColor;
+  border-bottom: 0;
+}
+
+.wp-marker.kind-stash { border-color: #f59e0b; color: #fde68a; }
+.wp-marker.kind-landing { border-color: #22c55e; color: #bbf7d0; }
+.wp-marker.kind-echest { border-color: #c084fc; color: #e9d5ff; }
+.wp-marker.kind-note { border-color: #38bdf8; color: #bae6fd; }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(4, 6, 12, 0.68);
+  backdrop-filter: blur(4px);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+
+.wp-modal {
+  width: min(380px, 100%);
+  background: var(--surface-obsidian);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+}
+
+.wp-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+/* ==================== ANALYTICS TAB ==================== */
+
+.analytics-card {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.analytics-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.range-pills {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.history-canvas {
+  width: 100%;
+  height: 112px;
+  display: block;
+  border-radius: 6px;
+  background: #0d101b;
+  border: 1px solid var(--border);
+}
+
+.analytics-stats {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.logistics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.logi-item {
+  background: #0d101b;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.logi-item span {
+  display: block;
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
+.logi-item strong {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  display: block;
+  margin-top: 2px;
+}
+
+.bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+}
+
+.bar-row-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+}
+
+.mini-heatmap {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-top: 7px;
+}
+
+.heat-cell {
+  border-radius: 5px;
+  padding: 6px 4px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  color: #edf1ff;
+}
+
+.heat-cell:hover {
+  border-color: var(--sea-cyan);
+}
+
 /* ==================== TOAST ==================== */
 
 .toast {

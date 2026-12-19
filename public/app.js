@@ -23,10 +23,15 @@ const BOT_STATUS_LABEL = {
   offline: 'Offline',
 };
 
-let state = { regions: [], members: [], supplies: [], logs: [], summary: {}, speed_history: [] };
+let state = { regions: [], members: [], supplies: [], logs: [], waypoints: [], summary: {}, speed_history: [] };
 let builtCells = [];
 const builtCellKeys = new Set();
 let speedHistory = [];
+let historyRange = '10m';
+let historyStats = null;
+let historySamples = [];
+const heatCells = [];
+let heatRafId = null;
 
 const prefs = loadPrefs();
 let selectedId = prefs.selectedId || 'R1C1';
@@ -36,6 +41,11 @@ let gridHidden = Boolean(prefs.gridHidden);
 let labelsHidden = Boolean(prefs.labelsHidden);
 let trailHidden = Boolean(prefs.trailHidden);
 let botSortMode = prefs.botSortMode || 'built';
+let tvMode = Boolean(prefs.tvMode);
+let measureMode = false;
+let pinMode = false;
+let measurePoints = [];
+let pendingPinCoord = null;
 let followBotEnabled = false;
 let focusedBotName = '';
 let filterStatus = '';
@@ -89,6 +99,7 @@ function savePrefs() {
       labelsHidden,
       trailHidden,
       botSortMode,
+      tvMode,
     }));
   } catch {}
 }
@@ -302,12 +313,14 @@ function applyLivePatch(msg) {
   }
   if (Array.isArray(msg.cells_flat) && msg.cells_flat.length > 0) {
     appendFlatCells(msg.cells_flat);
+    pushHeatCells(msg.cells_flat);
   } else if (Array.isArray(msg.cells) && msg.cells.length > 0) {
     const flat = [];
     for (const pair of msg.cells) {
       if (Array.isArray(pair) && pair.length >= 2) flat.push(pair[0], pair[1]);
     }
     appendFlatCells(flat);
+    pushHeatCells(flat);
   }
   scheduleRender('live');
 }
@@ -367,7 +380,7 @@ function hydrateFromCache() {
     if (!raw) return;
     const cached = JSON.parse(raw);
     if (cached && Array.isArray(cached.regions) && cached.regions.length > 0) {
-      state = cached;
+      state = { ...cached, waypoints: Array.isArray(cached.waypoints) ? cached.waypoints : [] };
       mergeSpeedHistory(cached.speed_history);
       builtCanvasDirty = true;
       renderAll();
@@ -390,9 +403,11 @@ function renderLivePatch() {
   renderBuiltCanvas();
   renderTrailCanvas();
   renderMarkers();
+  renderWaypoints();
   renderInspector();
   el('cntMembers').textContent = state.members.length;
   if (activeTab === 'team') renderMembers();
+  else if (activeTab === 'analytics') renderAnalytics();
   else if (activeTab === 'regions') renderRegionsBreakdown();
 }
 
@@ -403,11 +418,345 @@ function renderAll() {
   renderBuiltCanvas();
   renderTrailCanvas();
   renderMarkers();
+  renderWaypoints();
   renderInspector();
   el('cntMembers').textContent = state.members.length;
   if (activeTab === 'team') renderMembers();
+  else if (activeTab === 'analytics') renderAnalytics();
   else if (activeTab === 'regions') renderRegionsBreakdown();
   else if (activeTab === 'logs') renderLogs();
+}
+
+// ==================== HEAT PULSE, WAYPOINTS, MEASURE & ANALYTICS ====================
+
+function pushHeatCells(flat) {
+  if (!Array.isArray(flat) || flat.length < 2) return;
+  const now = performance.now();
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    const px = Number(flat[i]);
+    const pz = Number(flat[i + 1]);
+    if (px >= 0 && px < MAP_IMG_W && pz >= 0 && pz < MAP_IMG_H) {
+      heatCells.push({ px, pz, born: now });
+    }
+  }
+  if (heatCells.length > 1500) {
+    heatCells.splice(0, heatCells.length - 1500);
+  }
+  if (!heatRafId) {
+    heatRafId = requestAnimationFrame(renderHeatFrame);
+  }
+}
+
+function renderHeatFrame(now) {
+  heatRafId = null;
+  const canvas = el('heatCanvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const ttl = 4500;
+  let writeIdx = 0;
+  for (let i = 0; i < heatCells.length; i++) {
+    const h = heatCells[i];
+    const age = now - h.born;
+    if (age >= ttl) continue;
+    heatCells[writeIdx++] = h;
+    const t = 1 - age / ttl;
+    const alpha = Math.min(0.95, t * 1.1);
+    ctx.fillStyle = age < 1200
+      ? `rgba(103, 232, 249, ${alpha})`
+      : `rgba(192, 132, 252, ${alpha * 0.85})`;
+    const sz = age < 800 ? 3 : 2;
+    ctx.fillRect(h.px - (sz > 1 ? 1 : 0), h.pz - (sz > 1 ? 1 : 0), sz, sz);
+  }
+  heatCells.length = writeIdx;
+  if (heatCells.length > 0) {
+    heatRafId = requestAnimationFrame(renderHeatFrame);
+  }
+}
+
+const WP_KIND_LABEL = {
+  stash: 'Stash',
+  landing: 'Landing',
+  echest: 'EChest',
+  note: 'Ghi chú',
+};
+
+function renderWaypoints() {
+  const layer = el('waypointsLayer');
+  if (!layer) return;
+  const list = Array.isArray(state.waypoints) ? state.waypoints : [];
+  layer.innerHTML = '';
+  for (const wp of list) {
+    const leftPct = ((wp.x - MAP_MIN_X) / MAP_W) * 100;
+    const topPct = ((wp.z - MAP_MIN_Z) / MAP_H) * 100;
+    if (leftPct < 0 || leftPct > 100 || topPct < 0 || topPct > 100) continue;
+    const pin = document.createElement('button');
+    pin.type = 'button';
+    pin.className = `wp-marker kind-${wp.kind || 'note'}`;
+    pin.style.left = `${leftPct}%`;
+    pin.style.top = `${topPct}%`;
+    pin.textContent = wp.name;
+    pin.title = `[${WP_KIND_LABEL[wp.kind] || wp.kind}] ${wp.name} (${wp.x}, ${wp.y ?? 319}, ${wp.z})${wp.note ? ' — ' + wp.note : ''}\nNhấn để copy tọa độ • Chuột phải để gỡ ghim`;
+    pin.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      copyText(`${wp.x} ${wp.y ?? 319} ${wp.z}`, `Đã copy ${wp.name}: ${wp.x} ${wp.y ?? 319} ${wp.z}`);
+    });
+    pin.addEventListener('contextmenu', async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!window.confirm(`Gỡ điểm ghim "${wp.name}"?`)) return;
+      try {
+        await api(`/api/waypoints/${wp.id}`, { method: 'DELETE' });
+        state.waypoints = (state.waypoints || []).filter((x) => x.id !== wp.id);
+        renderWaypoints();
+        showToast(`Đã gỡ ghim ${wp.name}`);
+      } catch (err) {
+        showToast(`Lỗi gỡ ghim: ${err.message}`);
+      }
+    });
+    layer.appendChild(pin);
+  }
+}
+
+function renderMeasureOverlay() {
+  const canvas = el('measureCanvas');
+  const badge = el('measureBadge');
+  if (!canvas || !badge) return;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (measurePoints.length === 0) {
+    badge.classList.add('hidden');
+    return;
+  }
+
+  const toCanvas = (p) => [((p.x - MAP_MIN_X) / MAP_W) * canvas.width, ((p.z - MAP_MIN_Z) / MAP_H) * canvas.height];
+  const [x1, y1] = toCanvas(measurePoints[0]);
+  ctx.fillStyle = '#22d3ee';
+  ctx.beginPath();
+  ctx.arc(x1, y1, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (measurePoints.length === 1) {
+    badge.classList.remove('hidden');
+    badge.textContent = `Điểm 1: (${measurePoints[0].x}, ${measurePoints[0].z}) — nhấn điểm thứ 2 để đo`;
+    return;
+  }
+
+  const [x2, y2] = toCanvas(measurePoints[1]);
+  ctx.save();
+  ctx.setLineDash([6, 4]);
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = '#f472b6';
+  ctx.beginPath();
+  ctx.arc(x2, y2, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  const dx = measurePoints[1].x - measurePoints[0].x;
+  const dz = measurePoints[1].z - measurePoints[0].z;
+  const dist = Math.round(Math.hypot(dx, dz));
+  const netherDist = Math.round(dist / 8);
+  const elytraSec = Math.max(1, Math.round(dist / 30));
+  badge.classList.remove('hidden');
+  badge.textContent = `Cách ${fmt(dist)} block (Nether ~${fmt(netherDist)}) • ΔX:${dx} ΔZ:${dz} • Elytra ~${elytraSec}s`;
+}
+
+async function fetchHistory(range = historyRange) {
+  historyRange = range;
+  try {
+    const data = await api(`/api/history?range=${encodeURIComponent(range)}`);
+    historySamples = Array.isArray(data.samples) ? data.samples : [];
+    historyStats = data.stats || null;
+    if (Array.isArray(data.speed_history) && data.speed_history.length > 0) {
+      mergeSpeedHistory(data.speed_history);
+    }
+    if (activeTab === 'analytics') renderHistoryChart();
+  } catch {}
+}
+
+function renderHistoryChart() {
+  const canvas = el('historyChart');
+  const statsBox = el('historyStats');
+  if (!canvas) return;
+  const samples = (historyRange === '10m' && speedHistory.length > 0) ? speedHistory : (historySamples.length > 0 ? historySamples : speedHistory);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cssW = canvas.clientWidth || 340;
+  const cssH = canvas.clientHeight || 112;
+  const tw = Math.round(cssW * dpr);
+  const th = Math.round(cssH * dpr);
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {
+    const gy = (cssH - 18) * (i / 4) + 6;
+    ctx.beginPath();
+    ctx.moveTo(6, gy);
+    ctx.lineTo(cssW - 6, gy);
+    ctx.stroke();
+  }
+
+  if (samples.length === 0) {
+    ctx.fillStyle = '#98a4bf';
+    ctx.font = '11px sans-serif';
+    ctx.fillText('Đang thu thập dữ liệu tốc độ...', 12, cssH / 2);
+  } else {
+    const vals = samples.map((s) => Number(s.bpm || 0));
+    const maxVal = Math.max(20, ...vals);
+    const pts = vals.map((v, i) => [
+      vals.length === 1 ? cssW / 2 : 8 + (i / (vals.length - 1)) * (cssW - 16),
+      cssH - 18 - (v / maxVal) * (cssH - 28),
+    ]);
+
+    if (pts.length >= 2) {
+      const grad = ctx.createLinearGradient(0, 6, 0, cssH - 18);
+      grad.addColorStop(0, 'rgba(168, 85, 247, 0.4)');
+      grad.addColorStop(1, 'rgba(34, 211, 238, 0.04)');
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], cssH - 18);
+      for (const [x, y] of pts) ctx.lineTo(x, y);
+      ctx.lineTo(pts[pts.length - 1][0], cssH - 18);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => {
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    const last = pts[pts.length - 1];
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.arc(last[0], last[1], 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#98a4bf';
+    ctx.font = '10px monospace';
+    ctx.fillText(formatClock(samples[0].ts), 8, cssH - 4);
+    const endTxt = formatClock(samples[samples.length - 1].ts);
+    ctx.fillText(endTxt, Math.max(8, cssW - 56), cssH - 4);
+  }
+
+  if (statsBox) {
+    let sum = 0;
+    let peak = 0;
+    for (const s of samples) {
+      const b = Number(s.bpm || 0);
+      sum += b;
+      if (b > peak) peak = b;
+    }
+    const avg = historyStats && historyRange !== '10m' ? historyStats.avgBpm : (samples.length ? Math.round(sum / samples.length) : 0);
+    const pk = historyStats && historyRange !== '10m' ? historyStats.peakBpm : peak;
+    const delta = historyStats && historyRange !== '10m'
+      ? historyStats.deltaPlaced
+      : (samples.length >= 2 ? Math.max(0, Number(samples[samples.length - 1].placed || 0) - Number(samples[0].placed || 0)) : 0);
+    const etaMin = historyStats && historyRange !== '10m'
+      ? historyStats.sustainedEtaMinutes
+      : (avg > 0 && (state.summary?.remainingBlocks || 0) > 0 ? (state.summary.remainingBlocks / avg) : null);
+    statsBox.innerHTML = `
+      <div class="logi-item"><span>Trung bình (${historyRange})</span><strong>${fmt(avg)} b/p</strong></div>
+      <div class="logi-item"><span>Đỉnh (${historyRange})</span><strong>${fmt(pk)} b/p</strong></div>
+      <div class="logi-item"><span>Đã đặt trong mốc</span><strong>${fmt(delta)} block</strong></div>
+      <div class="logi-item"><span>ETA ổn định</span><strong>${etaMin ? formatDurationMinutes(etaMin) : '-'}</strong></div>
+    `;
+  }
+}
+
+function renderAnalytics() {
+  renderHistoryChart();
+  const s = state.summary || {};
+  const logi = el('logisticsBox');
+  if (logi) {
+    const obsBoxes = s.obsShulkersRemaining !== undefined ? Number(s.obsShulkersRemaining) : Math.ceil(Number(s.totalObs || 0) / 1728);
+    const cryBoxes = s.cryShulkersRemaining !== undefined ? Number(s.cryShulkersRemaining) : Math.ceil(Number(s.totalCry || 0) / 1728);
+    const totalBoxes = obsBoxes + cryBoxes;
+    const doubleChests = Math.ceil(totalBoxes / 54);
+    const trips18 = Math.ceil(totalBoxes / 18);
+    const trips45 = Math.ceil(totalBoxes / 45);
+    const fwEst = Math.ceil(trips45 * 8);
+    logi.innerHTML = `
+      <div class="logi-item"><span>Tổng Shulker còn</span><strong>${fmt(totalBoxes)} box</strong></div>
+      <div class="logi-item"><span>Rương đôi (54 box)</span><strong>${fmt(doubleChests)} rương</strong></div>
+      <div class="logi-item"><span>Chuyến Stash (18 box)</span><strong>${fmt(trips18)} lượt</strong></div>
+      <div class="logi-item"><span>Chuyến + EChest (45)</span><strong>${fmt(trips45)} lượt</strong></div>
+      <div class="logi-item"><span>Obs / Cry còn</span><strong><span class="obs-text">${fmt(obsBoxes)}</span> / <span class="cry-text">${fmt(cryBoxes)}</span></strong></div>
+      <div class="logi-item"><span>Pháo ước tính (Dur 3)</span><strong>~${fmt(fwEst)} cái</strong></div>
+    `;
+  }
+
+  const bars = el('buildersBarList');
+  if (bars) {
+    const sorted = [...state.members].sort((a, b) => (b.total_built || 0) - (a.total_built || 0)).slice(0, 8);
+    const maxBuilt = Math.max(1, ...sorted.map((m) => Number(m.total_built || 0)));
+    const totalBuiltAll = Math.max(1, sorted.reduce((acc, m) => acc + Number(m.total_built || 0), 0));
+    if (sorted.length === 0) {
+      bars.innerHTML = '<div class="empty-state">Chưa có dữ liệu bot.</div>';
+    } else {
+      bars.innerHTML = '';
+      for (const m of sorted) {
+        const val = Number(m.total_built || 0);
+        const pctW = Math.round((val / maxBuilt) * 100);
+        const share = ((val / totalBuiltAll) * 100).toFixed(1);
+        const row = document.createElement('div');
+        row.className = 'bar-row';
+        row.innerHTML = `
+          <div class="bar-row-head">
+            <span><strong>${esc(m.name)}</strong> ${isBotOnline(m) ? '• live' : ''}</span>
+            <span class="mono">${fmt(val)} (${share}%)</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pctW}%"></div></div>
+        `;
+        row.addEventListener('click', () => focusBotByName(m.name, 2.5));
+        bars.appendChild(row);
+      }
+    }
+  }
+
+  const hm = el('miniHeatmap');
+  if (hm) {
+    hm.innerHTML = '';
+    for (const r of state.regions) {
+      const pct = r.total_blocks > 0 ? Math.round((r.placed_blocks / r.total_blocks) * 100) : 0;
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = 'heat-cell';
+      const alpha = r.status === 'done' ? 0.52 : Math.min(0.46, 0.08 + (pct / 100) * 0.38);
+      cell.style.background = r.status === 'done'
+        ? `rgba(34, 197, 94, ${alpha})`
+        : `rgba(168, 85, 247, ${alpha})`;
+      cell.textContent = `${r.id} ${pct}%`;
+      cell.title = `${r.id}: ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)`;
+      cell.addEventListener('click', () => {
+        selectedId = r.id;
+        savePrefs();
+        renderGrid();
+        renderInspector();
+        if (focusMapOnPos) focusMapOnPos(r.center_x, r.center_z, 2.0);
+      });
+      hm.appendChild(cell);
+    }
+  }
 }
 
 function renderSummary() {
@@ -812,7 +1161,7 @@ function renderGrid() {
         </div>
       `;
       node.addEventListener('click', () => {
-        if (mapDragMoved) return;
+        if (mapDragMoved || measureMode || pinMode) return;
         selectedId = r.id;
         savePrefs();
         renderGrid();
@@ -1275,6 +1624,10 @@ function activateTab(tabName) {
   document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${activeTab}`));
   savePrefs();
   if (activeTab === 'team') renderMembers();
+  else if (activeTab === 'analytics') {
+    renderAnalytics();
+    fetchHistory(historyRange);
+  }
   else if (activeTab === 'regions') renderRegionsBreakdown();
   else if (activeTab === 'logs') renderLogs();
 }
@@ -1328,9 +1681,15 @@ function connectSSE() {
       if (msg.sample) pushSpeedSample(msg.sample);
       if (msg.summary) state.summary = msg.summary;
       renderSummary();
+      if (activeTab === 'analytics') renderHistoryChart();
       return;
     }
     if (msg.type === 'sync') {
+      if (msg.reason === 'waypoint' && Array.isArray(msg.waypoints)) {
+        state.waypoints = msg.waypoints;
+        renderWaypoints();
+        return;
+      }
       if (msg.region && msg.summary) {
         const idx = state.regions.findIndex((r) => r.id === msg.region.id);
         if (idx >= 0) state.regions[idx] = msg.region;
@@ -1428,8 +1787,38 @@ function setupMapInteractions() {
   }, { passive: false });
 
   stage.addEventListener('dblclick', (e) => {
-    if (e.target.closest('.bot-marker')) return;
+    if (e.target.closest('.bot-marker') || e.target.closest('.wp-marker') || measureMode || pinMode) return;
     zoomAt(mapZoom >= 2.6 ? 1 : Math.min(6, mapZoom * 1.8), e.clientX, e.clientY);
+  });
+
+  function clientToWorld(clientX, clientY) {
+    const rect = stage.getBoundingClientRect();
+    const u = Math.max(0, Math.min(1, (clientX - rect.left - mapPanX) / (rect.width * mapZoom)));
+    const v = Math.max(0, Math.min(1, (clientY - rect.top - mapPanY) / (rect.height * mapZoom)));
+    return {
+      x: Math.round(MAP_MIN_X + u * MAP_W),
+      z: Math.round(MAP_MIN_Z + v * MAP_H),
+    };
+  }
+
+  stage.addEventListener('click', (e) => {
+    if (mapDragMoved || e.target.closest('.bot-marker') || e.target.closest('.wp-marker')) return;
+    if (measureMode) {
+      const pt = clientToWorld(e.clientX, e.clientY);
+      if (measurePoints.length >= 2) measurePoints = [pt];
+      else measurePoints.push(pt);
+      renderMeasureOverlay();
+      return;
+    }
+    if (pinMode) {
+      const pt = clientToWorld(e.clientX, e.clientY);
+      pendingPinCoord = { x: pt.x, y: 319, z: pt.z };
+      const modal = el('waypointModal');
+      const prev = el('wpCoordPreview');
+      if (prev) prev.textContent = `X: ${pt.x}, Y: 319, Z: ${pt.z}`;
+      if (modal) modal.classList.remove('hidden');
+      el('wpNameInput')?.focus();
+    }
   });
 
   const activePointers = new Map();
@@ -1580,6 +1969,26 @@ function syncToggleUi() {
 
   const sortSel = el('botSortSelect');
   if (sortSel) sortSel.value = botSortMode;
+
+  document.body.classList.toggle('tv-mode', tvMode);
+  const tvBtn = el('tvModeBtn');
+  if (tvBtn) {
+    tvBtn.classList.toggle('active', tvMode);
+    tvBtn.setAttribute('aria-pressed', String(tvMode));
+    tvBtn.textContent = tvMode ? 'Thoát TV' : 'Chế độ TV';
+  }
+
+  const mBtn = el('measureToggleBtn');
+  if (mBtn) {
+    mBtn.classList.toggle('active', measureMode);
+    mBtn.setAttribute('aria-pressed', String(measureMode));
+  }
+  const pBtn = el('pinToggleBtn');
+  if (pBtn) {
+    pBtn.classList.toggle('active', pinMode);
+    pBtn.setAttribute('aria-pressed', String(pinMode));
+  }
+  el('mapStage')?.classList.toggle('tool-active', measureMode || pinMode);
   syncFollowButton();
 }
 
@@ -1610,6 +2019,75 @@ el('soundToggleBtn')?.addEventListener('click', () => {
   savePrefs();
   syncToggleUi();
   if (soundEnabled) playBeep('done');
+});
+
+el('tvModeBtn')?.addEventListener('click', () => {
+  tvMode = !tvMode;
+  savePrefs();
+  syncToggleUi();
+});
+
+el('measureToggleBtn')?.addEventListener('click', () => {
+  measureMode = !measureMode;
+  if (measureMode) pinMode = false;
+  else {
+    measurePoints = [];
+    renderMeasureOverlay();
+  }
+  syncToggleUi();
+  if (measureMode) showToast('Chế độ đo: nhấn 2 điểm trên bản đồ.');
+});
+
+el('pinToggleBtn')?.addEventListener('click', () => {
+  pinMode = !pinMode;
+  if (pinMode) {
+    measureMode = false;
+    measurePoints = [];
+    renderMeasureOverlay();
+    showToast('Chế độ ghim: nhấn vị trí trên bản đồ để thêm điểm.');
+  }
+  syncToggleUi();
+});
+
+el('wpCancelBtn')?.addEventListener('click', () => {
+  el('waypointModal')?.classList.add('hidden');
+  pendingPinCoord = null;
+});
+
+el('waypointForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!pendingPinCoord) return;
+  const name = (el('wpNameInput')?.value || '').trim();
+  const kind = el('wpKindSelect')?.value || 'note';
+  const note = (el('wpNoteInput')?.value || '').trim();
+  if (!name) return;
+  try {
+    const res = await api('/api/waypoints', {
+      method: 'POST',
+      body: JSON.stringify({ name, kind, x: pendingPinCoord.x, y: pendingPinCoord.y, z: pendingPinCoord.z, note }),
+    });
+    if (res.waypoint && !(state.waypoints || []).some((x) => x.id === res.waypoint.id)) {
+      state.waypoints = [...(state.waypoints || []), res.waypoint];
+      renderWaypoints();
+    }
+    el('wpNameInput').value = '';
+    el('wpNoteInput').value = '';
+    el('waypointModal')?.classList.add('hidden');
+    pendingPinCoord = null;
+    pinMode = false;
+    syncToggleUi();
+    showToast(`Đã ghim "${name}"`);
+  } catch (err) {
+    showToast(`Lỗi ghim: ${err.message}`);
+  }
+});
+
+document.querySelectorAll('#historyRangePills .btn-mini').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#historyRangePills .btn-mini').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    fetchHistory(btn.dataset.range || '10m');
+  });
 });
 
 el('copyCoordBtn')?.addEventListener('click', async () => {
@@ -1747,6 +2225,22 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     el('exportMenu')?.classList.add('hidden');
     el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
+    el('waypointModal')?.classList.add('hidden');
+    pendingPinCoord = null;
+    if (measureMode || pinMode) {
+      measureMode = false;
+      pinMode = false;
+      measurePoints = [];
+      renderMeasureOverlay();
+      syncToggleUi();
+      return;
+    }
+    if (tvMode) {
+      tvMode = false;
+      savePrefs();
+      syncToggleUi();
+      return;
+    }
     if (followBotEnabled) {
       followBotEnabled = false;
       syncFollowButton();
@@ -1763,6 +2257,8 @@ document.addEventListener('keydown', (e) => {
   if (k === 'g') el('gridToggleBtn')?.click();
   else if (k === 'l') el('labelsToggleBtn')?.click();
   else if (k === 't') el('trailToggleBtn')?.click();
+  else if (k === 'm') el('measureToggleBtn')?.click();
+  else if (k === 'p') el('pinToggleBtn')?.click();
   else if (k === 'f') el('fullscreenBtn')?.click();
   else if (k === 'r' || k === '0') el('zoomResetBtn')?.click();
   else if (e.key === '/') {

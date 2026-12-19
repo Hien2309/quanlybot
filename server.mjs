@@ -16,6 +16,10 @@ const MAP_IMG_H = 464;
 const BOT_ONLINE_WINDOW_MS = 25000;
 const SPEED_SAMPLE_INTERVAL_MS = 10000;
 const SPEED_HISTORY_MAX = 60;
+const SNAPSHOT_INTERVAL_MS = 60000;
+const SNAPSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
+const DISCORD_WEBHOOK_URL = (process.env.DISCORD_WEBHOOK_URL || '').trim();
+const DISCORD_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 const PUBLIC_ROOT = path.resolve(PUBLIC_DIR) + path.sep;
 
 const db = await createDb({ dataDir: DATA_DIR });
@@ -74,15 +78,20 @@ const membersMap = new Map();
 const builtCellMap = new Map();
 let suppliesCache = [];
 let logsCache = [];
+let waypointsCache = [];
+let longSnapshots = [];
 let nextTempMemberId = -1;
 
 async function hydrateMemoryFromDb() {
-  const [regionsRows, membersRows, suppliesRows, logsRows, cellRows] = await Promise.all([
+  const since24h = new Date(Date.now() - SNAPSHOT_RETENTION_MS).toISOString();
+  const [regionsRows, membersRows, suppliesRows, logsRows, cellRows, wpRows, snapRows] = await Promise.all([
     db.all('SELECT * FROM regions ORDER BY row ASC, col ASC'),
     db.all('SELECT * FROM members ORDER BY name ASC'),
     db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100'),
     db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50'),
     db.all('SELECT cell_key, px, pz FROM built_cells'),
+    typeof db.listWaypoints === 'function' ? db.listWaypoints() : Promise.resolve([]),
+    typeof db.getSnapshotsSince === 'function' ? db.getSnapshotsSince(since24h, 1500) : Promise.resolve([]),
   ]);
 
   regionsList.length = 0;
@@ -136,6 +145,27 @@ async function hydrateMemoryFromDb() {
   for (const c of cellRows) {
     builtCellMap.set(Number(c.cell_key), [Number(c.px), Number(c.pz)]);
   }
+
+  waypointsCache = wpRows.map((w) => ({
+    id: Number(w.id),
+    name: w.name,
+    kind: w.kind || 'note',
+    x: Number(w.x),
+    y: Number(w.y ?? 319),
+    z: Number(w.z),
+    note: w.note || '',
+    created_by: w.created_by || 'Manager',
+    created_at: w.created_at || nowIso(),
+  }));
+
+  longSnapshots = snapRows.map((s) => ({
+    ts: s.ts,
+    bpm: Number(s.bpm || 0),
+    online: Number(s.online || 0),
+    building: Number(s.building || 0),
+    refilling: Number(s.refilling || 0),
+    placed: Number(s.placed || 0),
+  }));
 }
 
 await hydrateMemoryFromDb();
@@ -238,6 +268,131 @@ function computeSummary() {
 }
 
 let speedHistory = [];
+let lastDbSnapshotMs = 0;
+let lastPruneMs = 0;
+const discordAlertCooldowns = new Map();
+const seenOnlineBotsForAlert = new Set();
+
+function sendDiscordWebhook(title, description, color = 0xa855f7) {
+  if (!DISCORD_WEBHOOK_URL) return;
+  try {
+    fetch(DISCORD_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        embeds: [{
+          title,
+          description,
+          color,
+          timestamp: nowIso(),
+          footer: { text: 'Eye Logo Command • 2y2c.org' },
+        }],
+      }),
+      signal: AbortSignal.timeout(5000),
+    }).catch((err) => console.error('Discord webhook error:', err?.message || err));
+  } catch {}
+}
+
+function maybeSendDiscordAlert(key, title, description, color) {
+  if (!DISCORD_WEBHOOK_URL) return;
+  const now = Date.now();
+  const prev = discordAlertCooldowns.get(key) || 0;
+  if (now - prev < DISCORD_ALERT_COOLDOWN_MS) return;
+  discordAlertCooldowns.set(key, now);
+  sendDiscordWebhook(title, description, color);
+}
+
+function checkDiscordFleetAlerts() {
+  if (!DISCORD_WEBHOOK_URL) return;
+  const now = Date.now();
+  for (const m of membersMap.values()) {
+    const online = isBotOnlineServer(m, now);
+    if (online) {
+      seenOnlineBotsForAlert.add(m.name);
+      const t = m.telemetry || {};
+      const hp = t.hp !== undefined ? Number(t.hp) : NaN;
+      const totems = t.totems !== undefined ? Number(t.totems) : NaN;
+      const echests = t.echests !== undefined ? Number(t.echests) : NaN;
+      const elytra = t.elytra !== undefined ? Number(t.elytra) : (t.elytraPct !== undefined ? Number(t.elytraPct) : NaN);
+      const reg = m.current_region || 'ngoài vùng';
+      if (Number.isFinite(hp) && hp > 0 && hp <= 8) {
+        maybeSendDiscordAlert(`${m.name}:hp`, `⚠️ ${m.name} máu thấp (${hp}/20)`, `Khu: **${reg}** • Tọa độ: \`${m.pos_x ?? '?'}, ${m.pos_y ?? 319}, ${m.pos_z ?? '?'}\``, 0xef4444);
+      }
+      if (Number.isFinite(totems) && totems === 0) {
+        maybeSendDiscordAlert(`${m.name}:totem`, `🛡️ ${m.name} hết Totem`, `Khu: **${reg}**`, 0xef4444);
+      }
+      if (Number.isFinite(echests) && echests === 0) {
+        maybeSendDiscordAlert(`${m.name}:echest`, `🟪 ${m.name} hết Ender Chest`, `Khu: **${reg}**`, 0xf59e0b);
+      }
+      if (Number.isFinite(elytra) && elytra >= 0 && elytra <= 15) {
+        maybeSendDiscordAlert(`${m.name}:elytra`, `🪽 ${m.name} Elytra yếu (${elytra}%)`, `Khu: **${reg}**`, 0xf59e0b);
+      }
+    } else if (seenOnlineBotsForAlert.has(m.name) && m.status !== 'offline') {
+      const ts = Date.parse(m.last_seen || '');
+      const staleSec = Number.isNaN(ts) ? 0 : Math.floor((now - ts) / 1000);
+      if (staleSec >= 45 && staleSec < 600) {
+        maybeSendDiscordAlert(`${m.name}:lost`, `📡 ${m.name} mất tín hiệu (${staleSec}s)`, `Khu gần nhất: **${m.current_region || '?'}**`, 0xef4444);
+      }
+    }
+  }
+}
+
+function buildHistoryResponse(range = '10m') {
+  const norm = (range === '1h' || range === '24h') ? range : '10m';
+  let samples;
+  if (norm === '10m') {
+    samples = speedHistory;
+  } else {
+    const windowMs = norm === '1h' ? 60 * 60 * 1000 : SNAPSHOT_RETENTION_MS;
+    const cutoff = Date.now() - windowMs;
+    const filtered = longSnapshots.filter((s) => Date.parse(s.ts) >= cutoff);
+    if (norm === '24h' && filtered.length > 240) {
+      const step = Math.ceil(filtered.length / 240);
+      samples = [];
+      for (let i = 0; i < filtered.length; i += step) {
+        samples.push(filtered[i]);
+      }
+      if (samples[samples.length - 1] !== filtered[filtered.length - 1]) {
+        samples.push(filtered[filtered.length - 1]);
+      }
+    } else {
+      samples = filtered;
+    }
+    if (samples.length === 0) samples = speedHistory;
+  }
+
+  let sumBpm = 0;
+  let peakBpm = 0;
+  for (const s of samples) {
+    const b = Number(s.bpm || 0);
+    sumBpm += b;
+    if (b > peakBpm) peakBpm = b;
+  }
+  const avgBpm = samples.length > 0 ? Math.round(sumBpm / samples.length) : 0;
+  const deltaPlaced = samples.length >= 2
+    ? Math.max(0, Number(samples[samples.length - 1].placed || 0) - Number(samples[0].placed || 0))
+    : 0;
+  const spanMin = samples.length >= 2
+    ? Math.max(1 / 6, (Date.parse(samples[samples.length - 1].ts) - Date.parse(samples[0].ts)) / 60000)
+    : 0;
+  const sustainedBpm = deltaPlaced > 0 && spanMin >= 1 ? Math.round(deltaPlaced / spanMin) : avgBpm;
+  const rem = computeSummary().remainingBlocks;
+  const sustainedEtaMinutes = sustainedBpm > 0 && rem > 0 ? Number((rem / sustainedBpm).toFixed(1)) : null;
+
+  return {
+    range: norm,
+    speed_history: speedHistory,
+    samples,
+    stats: {
+      avgBpm,
+      peakBpm,
+      deltaPlaced,
+      sustainedBpm,
+      sustainedEtaMinutes,
+      totalSnapshots: longSnapshots.length,
+    },
+  };
+}
 
 function recordSpeedSample() {
   const s = computeSummary();
@@ -253,6 +408,19 @@ function recordSpeedSample() {
   if (speedHistory.length > SPEED_HISTORY_MAX) {
     speedHistory.shift();
   }
+  const nowMs = Date.now();
+  if (nowMs - lastDbSnapshotMs >= SNAPSHOT_INTERVAL_MS && typeof db.insertSnapshot === 'function') {
+    lastDbSnapshotMs = nowMs;
+    longSnapshots.push(sample);
+    if (longSnapshots.length > 1500) longSnapshots.shift();
+    db.insertSnapshot(sample).catch((err) => console.error('Snapshot insert error:', err?.message || err));
+    if (nowMs - lastPruneMs >= 15 * 60 * 1000 && typeof db.pruneSnapshots === 'function') {
+      lastPruneMs = nowMs;
+      const before = new Date(nowMs - SNAPSHOT_RETENTION_MS).toISOString();
+      db.pruneSnapshots(before).catch(() => {});
+    }
+  }
+  checkDiscordFleetAlerts();
   if (sseClients.size > 0) {
     writeSse(`data: ${JSON.stringify({
       type: 'speed',
@@ -269,6 +437,7 @@ function getMemoryState() {
     members,
     supplies: suppliesCache,
     logs: logsCache,
+    waypoints: waypointsCache,
     summary: computeSummary(),
     speed_history: speedHistory,
   };
@@ -767,6 +936,9 @@ const server = http.createServer(async (req, res) => {
       db: db.mode,
       uptime: Math.floor(process.uptime()),
       sseClients: sseClients.size,
+      snapshots: longSnapshots.length,
+      waypoints: waypointsCache.length,
+      discordAlerts: Boolean(DISCORD_WEBHOOK_URL),
       lastDbPingAt: lastDbPingAt ? new Date(lastDbPingAt).toISOString() : null,
     });
     res.writeHead(dbOk ? 200 : 503, {
@@ -811,7 +983,64 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/history') {
-      return sendJson(res, 200, { speed_history: speedHistory }, req);
+      return sendJson(res, 200, buildHistoryResponse(url.searchParams.get('range') || '10m'), req);
+    }
+
+    if (method === 'GET' && pathname === '/api/waypoints') {
+      return sendJson(res, 200, { waypoints: waypointsCache }, req);
+    }
+
+    if (method === 'POST' && pathname === '/api/waypoints') {
+      const body = await readJsonBody(req);
+      const name = String(body.name || '').trim().slice(0, 48);
+      const validKinds = new Set(['stash', 'echest', 'landing', 'note']);
+      const kind = validKinds.has(String(body.kind || '').toLowerCase())
+        ? String(body.kind).toLowerCase()
+        : 'note';
+      const x = Number(body.x);
+      const y = body.y !== undefined ? Number(body.y) : 319;
+      const z = Number(body.z);
+      const note = String(body.note || '').trim().slice(0, 160);
+      const createdBy = String(body.created_by || 'Manager').trim().slice(0, 48);
+      if (!name || !Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(y)) {
+        return sendJson(res, 400, { error: 'Name and valid X/Z coordinates are required' });
+      }
+      const rx = Math.round(x);
+      const ry = Math.max(-64, Math.min(320, Math.round(y)));
+      const rz = Math.round(z);
+      if (Math.abs(rx) > 30000000 || Math.abs(rz) > 30000000) {
+        return sendJson(res, 400, { error: 'Coordinates out of range' });
+      }
+      const saved = await db.insertWaypoint({
+        name, kind, x: rx, y: ry, z: rz, note, created_by: createdBy, created_at: nowIso(),
+      });
+      const wp = {
+        id: Number(saved.id),
+        name: saved.name,
+        kind: saved.kind,
+        x: Number(saved.x),
+        y: Number(saved.y),
+        z: Number(saved.z),
+        note: saved.note || '',
+        created_by: saved.created_by || createdBy,
+        created_at: saved.created_at,
+      };
+      waypointsCache.push(wp);
+      await addLog(createdBy, 'WAYPOINT_ADD', detectRegionFast(rx, rz), `Ghim ${name} (${rx}, ${ry}, ${rz})`);
+      broadcastSync('waypoint', { waypoints: waypointsCache });
+      return sendJson(res, 200, { ok: true, waypoint: wp });
+    }
+
+    if (method === 'DELETE' && pathname.startsWith('/api/waypoints/')) {
+      const id = Number(pathname.slice('/api/waypoints/'.length));
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid waypoint id' });
+      const deleted = await db.deleteWaypoint(id);
+      waypointsCache = waypointsCache.filter((w) => w.id !== id);
+      if (deleted) {
+        await addLog('Manager', 'WAYPOINT_DEL', '', `Gỡ ghim ${deleted.name}`);
+        broadcastSync('waypoint', { waypoints: waypointsCache });
+      }
+      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && pathname === '/api/export') {
@@ -1175,10 +1404,14 @@ const server = http.createServer(async (req, res) => {
           } else if (delta > 0) {
             reg.placed_blocks = Math.min(reg.total_blocks, reg.placed_blocks + delta);
           }
+          const prevStatus = reg.status;
           if (reg.placed_blocks >= reg.total_blocks) {
             reg.status = 'done';
           } else if (botStatus === 'building' && reg.status === 'todo') {
             reg.status = 'in_progress';
+          }
+          if (prevStatus !== 'done' && reg.status === 'done') {
+            maybeSendDiscordAlert(`region_done:${reg.id}`, `✅ Hoàn thành khu ${reg.id}!`, `Đã đặt đủ **${reg.total_blocks.toLocaleString('vi-VN')}** block.`, 0x22c55e);
           }
           if (!reg.assignee && botStatus === 'building') {
             reg.assignee = name;

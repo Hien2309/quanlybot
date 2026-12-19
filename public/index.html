@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="preload" as="image" href="/logo-preview.png" />
-  <link rel="stylesheet" href="/styles.css?v=2" />
+  <link rel="stylesheet" href="/styles.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -32,6 +32,7 @@
         </div>
       </div>
       <button type="button" class="btn-chip" id="soundToggleBtn" aria-pressed="false" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
+      <button type="button" class="btn-chip" id="tvModeBtn" aria-pressed="false" title="Chế độ giám sát màn hình rộng (ẩn cột phải)">Chế độ TV</button>
       <div class="live-badge" id="liveBadge" aria-live="polite">
         <span class="pulse"></span>
         <span id="liveText">Đang kết nối...</span>
@@ -102,6 +103,8 @@
           <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)">Lưới</button>
           <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" title="Ẩn/hiện nhãn tên bot (phím L)">Tên bot</button>
           <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" title="Ẩn/hiện vệt di chuyển (phím T)">Vệt bay</button>
+          <button type="button" class="btn-chip" id="measureToggleBtn" aria-pressed="false" title="Đo khoảng cách 2 điểm trên bản đồ (phím M)">Đo</button>
+          <button type="button" class="btn-chip" id="pinToggleBtn" aria-pressed="false" title="Ghim tọa độ Stash/EChest/Landing cho cả đội (phím P)">Ghim</button>
           <button type="button" class="btn-chip" id="followBotBtn" aria-pressed="false" title="Tự bám theo bot đang chọn khi di chuyển">Theo dõi</button>
           <div class="zoom-group">
             <button type="button" class="btn-chip" id="zoomOutBtn" aria-label="Thu nhỏ bản đồ" title="Thu nhỏ">−</button>
@@ -117,11 +120,15 @@
         <div class="map-viewport" id="mapViewport">
           <img src="/logo-preview.png" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
           <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
+          <canvas id="heatCanvas" width="704" height="464" class="built-canvas"></canvas>
           <canvas id="trailCanvas" width="704" height="464" class="built-canvas"></canvas>
+          <canvas id="measureCanvas" width="704" height="464" class="built-canvas"></canvas>
           <div class="grid-overlay" id="gridOverlay"></div>
+          <div class="waypoints-layer" id="waypointsLayer"></div>
           <div class="markers-layer" id="markersLayer"></div>
         </div>
-        <div class="map-hud-float mono" id="mapHud">Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Kéo để di chuyển • Phím G/L/T/R/F</div>
+        <div class="measure-badge mono hidden" id="measureBadge"></div>
+        <div class="map-hud-float mono" id="mapHud">Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Phím G/L/T/M/P/R/F</div>
       </div>
     </section>
 
@@ -156,6 +163,7 @@
       <section class="panel tabs-panel">
         <div class="tabs-bar">
           <button type="button" class="tab-btn active" data-tab="team">Đội bot (<span id="cntMembers">0</span>)</button>
+          <button type="button" class="tab-btn" data-tab="analytics">Thống kê</button>
           <button type="button" class="tab-btn" data-tab="regions">16 Khu vực</button>
           <button type="button" class="tab-btn" data-tab="logs">Nhật ký</button>
         </div>
@@ -174,6 +182,36 @@
           <div class="list-box" id="membersList"></div>
         </div>
 
+        <div class="tab-pane" id="tab-analytics">
+          <div class="analytics-card">
+            <div class="analytics-head">
+              <strong>Tốc độ theo thời gian</strong>
+              <div class="range-pills" id="historyRangePills">
+                <button type="button" class="btn-mini active" data-range="10m">10p</button>
+                <button type="button" class="btn-mini" data-range="1h">1g</button>
+                <button type="button" class="btn-mini" data-range="24h">24g</button>
+              </div>
+            </div>
+            <canvas id="historyChart" width="420" height="120" class="history-canvas"></canvas>
+            <div class="analytics-stats" id="historyStats"></div>
+          </div>
+
+          <div class="analytics-card">
+            <strong>Dự trù hậu cần còn lại</strong>
+            <div class="logistics-grid" id="logisticsBox"></div>
+          </div>
+
+          <div class="analytics-card">
+            <strong>Đóng góp theo bot</strong>
+            <div class="bar-list" id="buildersBarList"></div>
+          </div>
+
+          <div class="analytics-card">
+            <strong>Bản đồ nhiệt 4×4 khu vực</strong>
+            <div class="mini-heatmap" id="miniHeatmap"></div>
+          </div>
+        </div>
+
         <div class="tab-pane" id="tab-regions">
           <div class="list-box" id="regionsBreakdownList"></div>
         </div>
@@ -185,7 +223,28 @@
     </aside>
   </main>
 
+  <div class="modal-backdrop hidden" id="waypointModal" role="dialog" aria-modal="true" aria-labelledby="wpModalTitle">
+    <form class="wp-modal" id="waypointForm">
+      <div class="panel-header">
+        <h2 id="wpModalTitle">Ghim tọa độ mới</h2>
+        <button type="button" class="btn-mini" id="wpCancelBtn">Đóng</button>
+      </div>
+      <div class="info-tile mono" id="wpCoordPreview">X: 0, Y: 319, Z: 0</div>
+      <input type="text" id="wpNameInput" placeholder="Tên điểm (VD: Stash Bắc, EChest R2)..." maxlength="48" required />
+      <select id="wpKindSelect" aria-label="Loại điểm ghim">
+        <option value="stash">Stash (Kho chính)</option>
+        <option value="landing">Landing (Bãi đáp Elytra)</option>
+        <option value="echest">Ender Chest</option>
+        <option value="note">Ghi chú chung</option>
+      </select>
+      <input type="text" id="wpNoteInput" placeholder="Ghi chú ngắn (tùy chọn)..." maxlength="160" />
+      <div class="wp-modal-actions">
+        <button type="submit" class="btn-primary">Lưu điểm ghim</button>
+      </div>
+    </form>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=2" defer></script>
+  <script src="/app.js?v=3" defer></script>
 </body>
 </html>

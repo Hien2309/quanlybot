@@ -89,6 +89,30 @@ export async function createDb({ dataDir }) {
         px INTEGER NOT NULL,
         pz INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS progress_snapshots (
+        id SERIAL PRIMARY KEY,
+        ts TEXT NOT NULL,
+        bpm INTEGER NOT NULL DEFAULT 0,
+        online INTEGER NOT NULL DEFAULT 0,
+        building INTEGER NOT NULL DEFAULT 0,
+        refilling INTEGER NOT NULL DEFAULT 0,
+        placed INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_progress_snapshots_ts ON progress_snapshots (ts);
+
+      CREATE TABLE IF NOT EXISTS waypoints (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'note',
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL DEFAULT 319,
+        z INTEGER NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT 'Manager',
+        created_at TEXT NOT NULL
+      );
     `);
 
     return {
@@ -162,6 +186,44 @@ export async function createDb({ dataDir }) {
           [entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at]
         );
         return Number(res.rows[0]?.id || Date.now());
+      },
+      async insertSnapshot(s) {
+        await pool.query(
+          `INSERT INTO progress_snapshots (ts, bpm, online, building, refilling, placed)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [s.ts, s.bpm, s.online, s.building, s.refilling, s.placed]
+        );
+      },
+      async getSnapshotsSince(sinceIso, limit = 1500) {
+        const res = await pool.query(
+          `SELECT ts, bpm, online, building, refilling, placed
+           FROM progress_snapshots
+           WHERE ts >= $1
+           ORDER BY ts ASC
+           LIMIT $2`,
+          [sinceIso, limit]
+        );
+        return res.rows;
+      },
+      async pruneSnapshots(beforeIso) {
+        await pool.query('DELETE FROM progress_snapshots WHERE ts < $1', [beforeIso]);
+      },
+      async listWaypoints() {
+        const res = await pool.query('SELECT * FROM waypoints ORDER BY id ASC LIMIT 200');
+        return res.rows;
+      },
+      async insertWaypoint(wp) {
+        const res = await pool.query(
+          `INSERT INTO waypoints (name, kind, x, y, z, note, created_by, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           RETURNING *`,
+          [wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, wp.created_by, wp.created_at]
+        );
+        return res.rows[0];
+      },
+      async deleteWaypoint(id) {
+        const res = await pool.query('DELETE FROM waypoints WHERE id = $1 RETURNING *', [id]);
+        return res.rows[0] || null;
       },
       async close() {
         await pool.end();
@@ -242,6 +304,30 @@ export async function createDb({ dataDir }) {
       px INTEGER NOT NULL,
       pz INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS progress_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      bpm INTEGER NOT NULL DEFAULT 0,
+      online INTEGER NOT NULL DEFAULT 0,
+      building INTEGER NOT NULL DEFAULT 0,
+      refilling INTEGER NOT NULL DEFAULT 0,
+      placed INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_progress_snapshots_ts ON progress_snapshots (ts);
+
+    CREATE TABLE IF NOT EXISTS waypoints (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'note',
+      x INTEGER NOT NULL,
+      y INTEGER NOT NULL DEFAULT 319,
+      z INTEGER NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'Manager',
+      created_at TEXT NOT NULL
+    );
   `);
 
   try { sqlite.exec("ALTER TABLE members ADD COLUMN telemetry TEXT NOT NULL DEFAULT '{}'"); } catch {}
@@ -307,6 +393,37 @@ export async function createDb({ dataDir }) {
          VALUES (?, ?, ?, ?, ?) RETURNING id`
       ).get(entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at);
       return Number(row?.id || Date.now());
+    },
+    async insertSnapshot(s) {
+      sqlite.prepare(
+        `INSERT INTO progress_snapshots (ts, bpm, online, building, refilling, placed)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(s.ts, s.bpm, s.online, s.building, s.refilling, s.placed);
+    },
+    async getSnapshotsSince(sinceIso, limit = 1500) {
+      return sqlite.prepare(
+        `SELECT ts, bpm, online, building, refilling, placed
+         FROM progress_snapshots
+         WHERE ts >= ?
+         ORDER BY ts ASC
+         LIMIT ?`
+      ).all(sinceIso, limit);
+    },
+    async pruneSnapshots(beforeIso) {
+      sqlite.prepare('DELETE FROM progress_snapshots WHERE ts < ?').run(beforeIso);
+    },
+    async listWaypoints() {
+      return sqlite.prepare('SELECT * FROM waypoints ORDER BY id ASC LIMIT 200').all();
+    },
+    async insertWaypoint(wp) {
+      return sqlite.prepare(
+        `INSERT INTO waypoints (name, kind, x, y, z, note, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING *`
+      ).get(wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, wp.created_by, wp.created_at);
+    },
+    async deleteWaypoint(id) {
+      return sqlite.prepare('DELETE FROM waypoints WHERE id = ? RETURNING *').get(id) || null;
     },
     async close() {
       sqlite.close();
