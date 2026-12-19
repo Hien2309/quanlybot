@@ -11,6 +11,13 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SEED_PATH = path.join(__dirname, 'data', 'regions_seed.json');
 
+const MAP_IMG_W = 704;
+const MAP_IMG_H = 464;
+const BOT_ONLINE_WINDOW_MS = 25000;
+const SPEED_SAMPLE_INTERVAL_MS = 10000;
+const SPEED_HISTORY_MAX = 60;
+const PUBLIC_ROOT = path.resolve(PUBLIC_DIR) + path.sep;
+
 const db = await createDb({ dataDir: DATA_DIR });
 
 function nowIso() {
@@ -133,35 +140,126 @@ async function hydrateMemoryFromDb() {
 
 await hydrateMemoryFromDb();
 
+function isBotOnlineServer(m, nowMs = Date.now()) {
+  if (!m || m.status === 'offline' || !m.last_seen) return false;
+  const ts = Date.parse(m.last_seen);
+  return !Number.isNaN(ts) && (nowMs - ts) < BOT_ONLINE_WINDOW_MS;
+}
+
+function getTelemetryNum(m, ...keys) {
+  const t = m?.telemetry;
+  if (!t || typeof t !== 'object') return 0;
+  for (const k of keys) {
+    if (t[k] !== undefined && t[k] !== null && Number.isFinite(Number(t[k]))) {
+      return Number(t[k]);
+    }
+  }
+  return 0;
+}
+
 function computeSummary() {
   let totalBlocks = 0;
   let placedBlocks = 0;
   let totalObs = 0;
   let totalCry = 0;
+  let obsRemaining = 0;
+  let cryRemaining = 0;
   let doneRegions = 0;
   let activeRegions = 0;
 
   for (const r of regionsList) {
+    const cappedPlaced = Math.min(r.placed_blocks, r.total_blocks);
     totalBlocks += r.total_blocks;
-    placedBlocks += Math.min(r.placed_blocks, r.total_blocks);
+    placedBlocks += cappedPlaced;
     totalObs += r.obsidian;
     totalCry += r.crying_obsidian;
+    const remRatio = r.total_blocks > 0 ? Math.max(0, (r.total_blocks - cappedPlaced) / r.total_blocks) : 0;
+    obsRemaining += Math.round(r.obsidian * remRatio);
+    cryRemaining += Math.round(r.crying_obsidian * remRatio);
     if (r.status === 'done') doneRegions++;
     else if (r.status === 'in_progress' || r.status === 'review') activeRegions++;
   }
 
+  const nowMs = Date.now();
+  let onlineBots = 0;
+  let buildingBots = 0;
+  let refillingBots = 0;
+  let totalBpm = 0;
+  let totalObsCarried = 0;
+  let totalCryCarried = 0;
+  let totalShulkersCarried = 0;
+  let totalFireworksCarried = 0;
+
+  for (const m of membersMap.values()) {
+    if (!isBotOnlineServer(m, nowMs)) continue;
+    onlineBots++;
+    if (m.status === 'building') buildingBots++;
+    else if (m.status === 'refilling') refillingBots++;
+    totalBpm += getTelemetryNum(m, 'bpm', 'speedBpm');
+    totalObsCarried += getTelemetryNum(m, 'obs');
+    totalCryCarried += getTelemetryNum(m, 'cry');
+    totalShulkersCarried += getTelemetryNum(m, 'shulkers');
+    totalFireworksCarried += getTelemetryNum(m, 'fireworks', 'fw');
+  }
+
+  const remainingBlocks = Math.max(0, totalBlocks - placedBlocks);
+  const roundedBpm = Math.round(totalBpm);
+  const etaMinutes = roundedBpm > 0 && remainingBlocks > 0
+    ? Number((remainingBlocks / roundedBpm).toFixed(1))
+    : null;
+
   return {
     totalBlocks,
     placedBlocks,
+    remainingBlocks,
     percent: totalBlocks > 0 ? Number(((placedBlocks / totalBlocks) * 100).toFixed(2)) : 0,
     totalObs,
     totalCry,
+    obsRemaining,
+    cryRemaining,
     obsShulkersTotal: Math.ceil(totalObs / 1728),
     cryShulkersTotal: Math.ceil(totalCry / 1728),
+    obsShulkersRemaining: Math.ceil(obsRemaining / 1728),
+    cryShulkersRemaining: Math.ceil(cryRemaining / 1728),
     doneRegions,
     activeRegions,
     totalRegions: regionsList.length,
+    onlineBots,
+    buildingBots,
+    refillingBots,
+    totalBpm: roundedBpm,
+    etaMinutes,
+    totalObsCarried,
+    totalCryCarried,
+    totalShulkersCarried,
+    totalFireworksCarried,
+    builtCellsCount: builtCellMap.size,
   };
+}
+
+let speedHistory = [];
+
+function recordSpeedSample() {
+  const s = computeSummary();
+  const sample = {
+    ts: nowIso(),
+    bpm: s.totalBpm,
+    online: s.onlineBots,
+    building: s.buildingBots,
+    refilling: s.refillingBots,
+    placed: s.placedBlocks,
+  };
+  speedHistory.push(sample);
+  if (speedHistory.length > SPEED_HISTORY_MAX) {
+    speedHistory.shift();
+  }
+  if (sseClients.size > 0) {
+    writeSse(`data: ${JSON.stringify({
+      type: 'speed',
+      sample,
+      summary: s,
+    })}\n\n`);
+  }
 }
 
 function getMemoryState() {
@@ -172,6 +270,7 @@ function getMemoryState() {
     supplies: suppliesCache,
     logs: logsCache,
     summary: computeSummary(),
+    speed_history: speedHistory,
   };
 }
 
@@ -187,18 +286,27 @@ function getFlatBuiltCells() {
 
 async function addLog(actor, action, regionId, detail) {
   const ts = nowIso();
-  await db.run(
-    'INSERT INTO activity_logs (actor, action, region_id, detail, created_at) VALUES (?, ?, ?, ?, ?)',
-    [actor || 'System', action, regionId || '', detail || '', ts]
-  );
-  logsCache.unshift({
-    id: Date.now(),
-    actor: actor || 'System',
-    action,
-    region_id: regionId || '',
-    detail: detail || '',
+  const entry = {
+    actor: String(actor || 'System').slice(0, 64),
+    action: String(action || 'UPDATE').slice(0, 32),
+    region_id: String(regionId || '').slice(0, 16),
+    detail: String(detail || '').slice(0, 240),
     created_at: ts,
-  });
+  };
+  let id = Date.now();
+  try {
+    if (typeof db.insertActivityLog === 'function') {
+      id = await db.insertActivityLog(entry);
+    } else {
+      await db.run(
+        'INSERT INTO activity_logs (actor, action, region_id, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+        [entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at]
+      );
+    }
+  } catch (err) {
+    console.error('Activity log insert error:', err?.message || err);
+  }
+  logsCache.unshift({ id, ...entry });
   if (logsCache.length > 50) logsCache.length = 50;
 }
 
@@ -213,12 +321,14 @@ function detectRegionFast(x, z) {
 
 const dirtyMembers = new Set();
 const dirtyRegions = new Set();
-const dirtyCells = [];
+const dirtyCells = new Map();
+const deletedMembersInFlight = new Set();
 let flushInFlight = false;
 let flushTimer = null;
+let shuttingDown = false;
 
 function scheduleDbFlush(delayMs = 1200) {
-  if (flushTimer) return;
+  if (flushTimer || shuttingDown) return;
   flushTimer = setTimeout(() => {
     flushTimer = null;
     flushDirtyToDb().catch((err) => console.error('DB flush error:', err?.message || err));
@@ -227,27 +337,30 @@ function scheduleDbFlush(delayMs = 1200) {
 
 async function flushDirtyToDb() {
   if (flushInFlight) return;
-  if (dirtyMembers.size === 0 && dirtyRegions.size === 0 && dirtyCells.length === 0) return;
+  if (dirtyMembers.size === 0 && dirtyRegions.size === 0 && dirtyCells.size === 0) return;
   flushInFlight = true;
 
   const memberNames = Array.from(dirtyMembers);
   dirtyMembers.clear();
   const regionIds = Array.from(dirtyRegions);
   dirtyRegions.clear();
-  const cellsBatch = dirtyCells.splice(0, dirtyCells.length);
+  const cellsEntries = Array.from(dirtyCells.entries());
+  dirtyCells.clear();
+  const cellsBatch = cellsEntries.map(([, pt]) => pt);
 
   try {
     const ops = [];
     for (const name of memberNames) {
       const m = membersMap.get(name);
-      if (!m) continue;
+      if (!m || deletedMembersInFlight.has(name)) continue;
+      const memberRef = m;
       ops.push(
         db.upsertMemberHeartbeat({
-          ...m,
-          telemetryJson: JSON.stringify(m.telemetry || {}),
+          ...memberRef,
+          telemetryJson: JSON.stringify(memberRef.telemetry || {}),
         }).then((realId) => {
-          if (realId && m.id !== Number(realId)) {
-            m.id = Number(realId);
+          if (realId && membersMap.get(name) === memberRef && memberRef.id !== Number(realId)) {
+            memberRef.id = Number(realId);
           }
         })
       );
@@ -262,23 +375,55 @@ async function flushDirtyToDb() {
     }
     await Promise.all(ops);
   } catch (err) {
-    for (const n of memberNames) dirtyMembers.add(n);
+    for (const n of memberNames) {
+      if (membersMap.has(n) && !deletedMembersInFlight.has(n)) dirtyMembers.add(n);
+    }
     for (const id of regionIds) dirtyRegions.add(id);
-    if (cellsBatch.length > 0) dirtyCells.push(...cellsBatch);
+    for (const [k, pt] of cellsEntries) {
+      if (!dirtyCells.has(k)) dirtyCells.set(k, pt);
+    }
     console.error('Batched DB flush failed (re-queued):', err?.message || err);
   } finally {
+    deletedMembersInFlight.clear();
     flushInFlight = false;
-    if (dirtyMembers.size > 0 || dirtyRegions.size > 0 || dirtyCells.length > 0) {
+    if (!shuttingDown && (dirtyMembers.size > 0 || dirtyRegions.size > 0 || dirtyCells.size > 0)) {
       scheduleDbFlush(1500);
     }
   }
 }
 
-// Graceful shutdown flush
+// Graceful shutdown flush (zero dropped heartbeats during live Render/host restarts)
+let speedSampleTimer = null;
+let ssePingTimer = null;
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (speedSampleTimer) clearInterval(speedSampleTimer);
+    if (ssePingTimer) clearInterval(ssePingTimer);
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingPatchTimer) {
+      clearTimeout(pendingPatchTimer);
+      pendingPatchTimer = null;
+    }
+    const hardExit = setTimeout(() => process.exit(0), 5000);
+    hardExit.unref();
     try {
+      for (const res of sseClients) {
+        try { res.end(); } catch {}
+      }
+      sseClients.clear();
+      await new Promise((resolve) => server.close(() => resolve()));
+      while (flushInFlight) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
       await flushDirtyToDb();
+      if (typeof db.close === 'function') await db.close();
+    } catch (err) {
+      console.error('Shutdown error:', err?.message || err);
     } finally {
       process.exit(0);
     }
@@ -319,8 +464,22 @@ const pendingPatchMembers = new Set();
 const pendingPatchRegions = new Set();
 let pendingPatchCellsFlat = [];
 
+speedSampleTimer = setInterval(recordSpeedSample, SPEED_SAMPLE_INTERVAL_MS);
+speedSampleTimer.unref();
+ssePingTimer = setInterval(() => {
+  if (sseClients.size > 0) {
+    writeSse(`: ping ${Date.now()}\n\n`);
+  }
+}, 25000);
+ssePingTimer.unref();
+recordSpeedSample();
+
 function writeSse(payload) {
   for (const res of sseClients) {
+    if (res.destroyed || res.writableEnded) {
+      sseClients.delete(res);
+      continue;
+    }
     try {
       res.write(payload);
     } catch {
@@ -382,57 +541,70 @@ function broadcastSync(reason = 'update', extra = null) {
   writeSse(payload);
 }
 
-setInterval(() => {
-  if (sseClients.size > 0) {
-    writeSse(`: ping ${Date.now()}\n\n`);
-  }
-}, 25000).unref();
-
 // ==================== HTTP COMPRESSION (BROTLI + GZIP) & STATIC CACHE ====================
 
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'same-origin',
+};
+
+function safeDecodeSegment(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return null;
+  }
+}
+
 function sendJson(res, status, data, req = null) {
-  const body = JSON.stringify(data);
+  const bodyBuf = Buffer.from(JSON.stringify(data), 'utf8');
   const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
   const baseHeaders = {
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
   };
 
-  if (body.length > 512) {
+  if (bodyBuf.length > 512) {
     if (acceptEnc.includes('br')) {
-      const br = brotliCompressSync(body, {
+      const br = brotliCompressSync(bodyBuf, {
         params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
       });
-      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'br', Vary: 'Accept-Encoding' });
+      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': br.length, Vary: 'Accept-Encoding' });
       return res.end(br);
     }
     if (acceptEnc.includes('gzip')) {
-      const gz = gzipSync(body, { level: 4 });
-      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+      const gz = gzipSync(bodyBuf, { level: 4 });
+      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': gz.length, Vary: 'Accept-Encoding' });
       return res.end(gz);
     }
   }
-  res.writeHead(status, baseHeaders);
-  res.end(body);
+  res.writeHead(status, { ...baseHeaders, 'Content-Length': bodyBuf.length });
+  res.end(bodyBuf);
 }
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
+    let totalBytes = 0;
     let settled = false;
     req.on('data', (chunk) => {
       if (settled) return;
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > 1024 * 1024) {
         settled = true;
         req.destroy();
         reject(new Error('Body too large'));
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (settled) return;
       settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));
@@ -454,16 +626,19 @@ const MIME_TYPES = {
   '.js': 'application/javascript; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
 };
 
-const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.json']);
+const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.json', '.svg']);
 const staticCache = new Map();
 
 function getStaticEntry(fullPath, ext) {
-  const cached = staticCache.get(fullPath);
-  if (cached) return cached;
   const stat = fs.statSync(fullPath);
+  const cached = staticCache.get(fullPath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached;
+  }
   const body = fs.readFileSync(fullPath);
   const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
   const compressible = COMPRESSIBLE_EXTS.has(ext) && body.length > 512;
@@ -471,13 +646,15 @@ function getStaticEntry(fullPath, ext) {
   const br = compressible
     ? brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 } })
     : null;
-  const cacheControl = (ext === '.png' || ext === '.jpg')
+  const cacheControl = (ext === '.png' || ext === '.jpg' || ext === '.svg')
     ? 'public, max-age=604800, stale-while-revalidate=2592000'
-    : 'public, max-age=120, stale-while-revalidate=600';
+    : 'public, max-age=60, must-revalidate';
   const entry = {
     body,
     gz,
     br,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
     mime: MIME_TYPES[ext] || 'application/octet-stream',
     etag,
     cacheControl,
@@ -486,12 +663,29 @@ function getStaticEntry(fullPath, ext) {
   return entry;
 }
 
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f1320"/><path d="M4 16s5-8 12-8 12 8 12 8-5 8-12 8S4 16 4 16z" fill="#1e1b4b" stroke="#c084fc" stroke-width="2"/><circle cx="16" cy="16" r="4.5" fill="#a855f7"/><circle cx="16" cy="16" r="2" fill="#f5d0fe"/></svg>`;
+
 function serveStatic(req, res, pathname) {
+  if (pathname === '/favicon.ico' || pathname === '/favicon.svg') {
+    const buf = Buffer.from(FAVICON_SVG, 'utf8');
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Content-Length': buf.length,
+      'Cache-Control': 'public, max-age=604800',
+    });
+    return res.end(buf);
+  }
   const relPath = pathname === '/' ? '/index.html' : pathname;
-  const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
-  const fullPath = path.join(PUBLIC_DIR, safePath);
-  if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  const decoded = safeDecodeSegment(relPath);
+  if (decoded === null || decoded.includes('\0')) {
+    res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad request');
+  }
+  const safePath = path.normalize(decoded).replace(/^(\.\.[/\\])+/, '');
+  const fullPath = path.resolve(PUBLIC_DIR, '.' + (safePath.startsWith(path.sep) || safePath.startsWith('/') ? safePath : path.sep + safePath));
+  if (!fullPath.startsWith(PUBLIC_ROOT) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+    res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
   }
@@ -499,6 +693,7 @@ function serveStatic(req, res, pathname) {
   const entry = getStaticEntry(fullPath, ext);
   if (req.headers['if-none-match'] === entry.etag) {
     res.writeHead(304, {
+      ...SECURITY_HEADERS,
       ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
     });
@@ -507,8 +702,10 @@ function serveStatic(req, res, pathname) {
   const acceptEnc = String(req.headers['accept-encoding'] || '');
   if (acceptEnc.includes('br') && entry.br) {
     res.writeHead(200, {
+      ...SECURITY_HEADERS,
       'Content-Type': entry.mime,
       'Content-Encoding': 'br',
+      'Content-Length': entry.br.length,
       Vary: 'Accept-Encoding',
       ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
@@ -517,8 +714,10 @@ function serveStatic(req, res, pathname) {
   }
   if (acceptEnc.includes('gzip') && entry.gz) {
     res.writeHead(200, {
+      ...SECURITY_HEADERS,
       'Content-Type': entry.mime,
       'Content-Encoding': 'gzip',
+      'Content-Length': entry.gz.length,
       Vary: 'Accept-Encoding',
       ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
@@ -526,7 +725,9 @@ function serveStatic(req, res, pathname) {
     return res.end(entry.gz);
   }
   res.writeHead(200, {
+    ...SECURITY_HEADERS,
     'Content-Type': entry.mime,
+    'Content-Length': entry.body.length,
     ETag: entry.etag,
     'Cache-Control': entry.cacheControl,
   });
@@ -592,7 +793,9 @@ const server = http.createServer(async (req, res) => {
       res.flushHeaders?.();
       res.write(`data: ${JSON.stringify({ type: 'connected', ts: nowIso() })}\n\n`);
       sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
+      const cleanup = () => sseClients.delete(res);
+      req.on('close', cleanup);
+      res.on('error', cleanup);
       return;
     }
 
@@ -607,6 +810,60 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, getMemoryState(), req);
     }
 
+    if (method === 'GET' && pathname === '/api/history') {
+      return sendJson(res, 200, { speed_history: speedHistory }, req);
+    }
+
+    if (method === 'GET' && pathname === '/api/export') {
+      const format = (url.searchParams.get('format') || 'json').toLowerCase();
+      const stamp = nowIso().slice(0, 19).replace(/[:T]/g, '-');
+      if (format === 'csv') {
+        const csvEsc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        const header = ['id', 'status', 'placed_blocks', 'total_blocks', 'percent', 'obsidian', 'crying_obsidian', 'assignee', 'center_x', 'y', 'center_z', 'note', 'updated_at'];
+        const rows = regionsList.map((r) => [
+          r.id,
+          r.status,
+          r.placed_blocks,
+          r.total_blocks,
+          r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(2) : '0.00',
+          r.obsidian,
+          r.crying_obsidian,
+          r.assignee,
+          r.center_x,
+          r.y,
+          r.center_z,
+          r.note,
+          r.updated_at,
+        ].map(csvEsc).join(','));
+        const csv = '\uFEFF' + [header.join(','), ...rows].join('\r\n');
+        const buf = Buffer.from(csv, 'utf8');
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="eye-logo-progress-${stamp}.csv"`,
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(buf);
+      }
+      const payload = Buffer.from(JSON.stringify({
+        exported_at: nowIso(),
+        summary: computeSummary(),
+        regions: regionsList,
+        members: Array.from(membersMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+        logs: logsCache,
+        built_cells_count: builtCellMap.size,
+      }, null, 2), 'utf8');
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="eye-logo-backup-${stamp}.json"`,
+        'Content-Length': payload.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(payload);
+    }
+
     if (method === 'GET' && pathname === '/api/built-cells') {
       return sendJson(res, 200, {
         cells: Array.from(builtCellMap.values()),
@@ -615,24 +872,29 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
-      const id = decodeURIComponent(pathname.slice('/api/regions/'.length)).toUpperCase();
+      const decodedId = safeDecodeSegment(pathname.slice('/api/regions/'.length));
+      if (!decodedId) return sendJson(res, 400, { error: 'Invalid region id' });
+      const id = decodedId.toUpperCase();
       const existing = regionsMap.get(id);
       if (!existing) return sendJson(res, 404, { error: 'Region not found' });
 
       const body = await readJsonBody(req);
       const validStatuses = new Set(['todo', 'in_progress', 'review', 'done']);
       const nextStatus = validStatuses.has(body.status) ? body.status : existing.status;
-      const nextAssignee = body.assignee !== undefined ? String(body.assignee).trim() : existing.assignee;
+      const nextAssignee = body.assignee !== undefined ? String(body.assignee).trim().slice(0, 64) : existing.assignee;
       let nextPlaced = existing.placed_blocks;
       if (body.placed_blocks !== undefined) {
-        nextPlaced = Math.max(0, Math.min(existing.total_blocks, Number(body.placed_blocks) || 0));
+        const parsedPlaced = Number(body.placed_blocks);
+        if (Number.isFinite(parsedPlaced)) {
+          nextPlaced = Math.max(0, Math.min(existing.total_blocks, Math.round(parsedPlaced)));
+        }
       } else if (nextStatus === 'done' && existing.placed_blocks === 0) {
         nextPlaced = existing.total_blocks;
       }
-      const nextNote = body.note !== undefined ? String(body.note) : existing.note;
+      const nextNote = body.note !== undefined ? String(body.note).slice(0, 240) : existing.note;
       const ts = nowIso();
 
-      const actor = String(body.actor || nextAssignee || 'Manager').trim();
+      const actor = String(body.actor || nextAssignee || 'Manager').trim().slice(0, 64);
       const changes = [];
       if (nextStatus !== existing.status) changes.push(`trạng thái → ${nextStatus}`);
       if (nextAssignee !== existing.assignee) changes.push(`phụ trách → ${nextAssignee || '(trống)'}`);
@@ -716,11 +978,15 @@ const server = http.createServer(async (req, res) => {
       if (targetName) {
         membersMap.delete(targetName);
         dirtyMembers.delete(targetName);
+        if (flushInFlight) deletedMembersInFlight.add(targetName);
       }
       if (id > 0) {
         const existing = await db.get('SELECT name FROM members WHERE id = ?', [id]);
         if (existing) {
           targetName = targetName || existing.name;
+          membersMap.delete(existing.name);
+          dirtyMembers.delete(existing.name);
+          if (flushInFlight) deletedMembersInFlight.add(existing.name);
           await db.run('DELETE FROM members WHERE id = ?', [id]);
         }
       }
@@ -853,13 +1119,13 @@ const server = http.createServer(async (req, res) => {
           if (!Array.isArray(pair) || pair.length < 2) continue;
           const px = Number(pair[0]);
           const pz = Number(pair[1]);
-          if (Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < 704 && pz >= 0 && pz < 464) {
+          if (Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < MAP_IMG_W && pz >= 0 && pz < MAP_IMG_H) {
             const key = (px << 10) | pz;
             if (!builtCellMap.has(key)) {
               const pt = [px, pz];
               builtCellMap.set(key, pt);
               newPairs.push(pt);
-              dirtyCells.push(pt);
+              dirtyCells.set(key, pt);
             }
           }
         }
@@ -951,6 +1217,9 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: 'Endpoint not found' });
   } catch (err) {
+    if (err instanceof SyntaxError || err?.message === 'Body too large') {
+      return sendJson(res, err?.message === 'Body too large' ? 413 : 400, { error: err.message });
+    }
     console.error('Server error:', err);
     return sendJson(res, 500, { error: err.message || 'Internal server error' });
   }

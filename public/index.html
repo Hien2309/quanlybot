@@ -4,11 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Eye Logo Command — 2y2c.org (44×29)</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="preload" as="image" href="/logo-preview.png" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=2" />
 </head>
 <body>
   <header class="topbar">
@@ -23,8 +24,15 @@
     </div>
 
     <div class="top-actions">
-      <button type="button" class="btn-chip" id="soundToggleBtn" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
-      <div class="live-badge" id="liveBadge">
+      <div class="export-menu-wrap" id="exportMenuWrap">
+        <button type="button" class="btn-chip" id="exportToggleBtn" aria-expanded="false" aria-controls="exportMenu" title="Tải bản sao lưu tiến độ">Xuất dữ liệu</button>
+        <div class="export-menu hidden" id="exportMenu" role="menu">
+          <a href="/api/export?format=csv" download class="export-item" role="menuitem">Bảng CSV (Excel)</a>
+          <a href="/api/export?format=json" download class="export-item" role="menuitem">Bản sao lưu JSON</a>
+        </div>
+      </div>
+      <button type="button" class="btn-chip" id="soundToggleBtn" aria-pressed="false" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
+      <div class="live-badge" id="liveBadge" aria-live="polite">
         <span class="pulse"></span>
         <span id="liveText">Đang kết nối...</span>
       </div>
@@ -48,7 +56,10 @@
       </div>
       <div class="speed-inline">
         <div class="metric-value mono" id="kpiSpeed">0 b/phút</div>
-        <canvas id="speedSparkline" width="140" height="26" class="sparkline-canvas"></canvas>
+        <div class="sparkline-wrap" id="sparklineWrap">
+          <canvas id="speedSparkline" width="140" height="30" class="sparkline-canvas"></canvas>
+          <div class="sparkline-tip mono hidden" id="sparklineTip"></div>
+        </div>
       </div>
     </div>
 
@@ -59,13 +70,13 @@
     </div>
 
     <div class="metric-block">
-      <div class="metric-label">Obsidian cần</div>
+      <div class="metric-label">Obsidian còn lại</div>
       <div class="metric-value mono obs-text" id="kpiObs">0</div>
       <div class="metric-sub mono" id="kpiObsShulkers">0 Shulker</div>
     </div>
 
     <div class="metric-block">
-      <div class="metric-label">Crying Obsidian cần</div>
+      <div class="metric-label">Crying Obsidian còn lại</div>
       <div class="metric-value mono cry-text" id="kpiCry">0</div>
       <div class="metric-sub mono" id="kpiCryShulkers">0 Shulker</div>
     </div>
@@ -88,16 +99,17 @@
             <span>Sáng</span>
             <input type="range" id="mapBrightRange" min="0.25" max="1.15" step="0.05" value="0.72" />
           </label>
-          <button type="button" class="btn-chip active" id="gridToggleBtn" title="Ẩn/hiện lưới R1C1-R4C4">Lưới</button>
-          <button type="button" class="btn-chip active" id="labelsToggleBtn" title="Ẩn/hiện nhãn tên bot trên bản đồ">Tên bot</button>
-          <button type="button" class="btn-chip active" id="trailToggleBtn" title="Ẩn/hiện vệt di chuyển của bot">Vệt bay</button>
+          <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)">Lưới</button>
+          <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" title="Ẩn/hiện nhãn tên bot (phím L)">Tên bot</button>
+          <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" title="Ẩn/hiện vệt di chuyển (phím T)">Vệt bay</button>
+          <button type="button" class="btn-chip" id="followBotBtn" aria-pressed="false" title="Tự bám theo bot đang chọn khi di chuyển">Theo dõi</button>
           <div class="zoom-group">
-            <button type="button" class="btn-chip" id="zoomOutBtn" title="Thu nhỏ">−</button>
+            <button type="button" class="btn-chip" id="zoomOutBtn" aria-label="Thu nhỏ bản đồ" title="Thu nhỏ">−</button>
             <span class="zoom-label mono" id="zoomLabel">1.0×</span>
-            <button type="button" class="btn-chip" id="zoomInBtn" title="Phóng to">+</button>
-            <button type="button" class="btn-chip" id="zoomResetBtn" title="Đặt lại góc nhìn">1:1</button>
+            <button type="button" class="btn-chip" id="zoomInBtn" aria-label="Phóng to bản đồ" title="Phóng to">+</button>
+            <button type="button" class="btn-chip" id="zoomResetBtn" title="Đặt lại góc nhìn (phím R)">1:1</button>
           </div>
-          <button type="button" class="btn-chip" id="fullscreenBtn" title="Phóng to toàn màn hình bản đồ">Toàn màn hình</button>
+          <button type="button" class="btn-chip" id="fullscreenBtn" aria-pressed="false" title="Phóng to toàn màn hình (phím F)">Toàn màn hình</button>
         </div>
       </div>
 
@@ -109,7 +121,7 @@
           <div class="grid-overlay" id="gridOverlay"></div>
           <div class="markers-layer" id="markersLayer"></div>
         </div>
-        <div class="map-hud-float mono" id="mapHud">Rê chuột lên bản đồ xem X / Z • Cuộn để zoom • Kéo để di chuyển</div>
+        <div class="map-hud-float mono" id="mapHud">Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Kéo để di chuyển • Phím G/L/T/R/F</div>
       </div>
     </section>
 
@@ -149,9 +161,15 @@
         </div>
 
         <div class="tab-pane active" id="tab-team">
+          <div class="fleet-strip hidden" id="fleetStrip"></div>
           <div class="team-filter-row">
-            <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc mã khu (VD: R1C3)..." />
-            <button type="button" class="btn-chip" id="onlineOnlyBtn" title="Chỉ hiển thị các bot đang online">Online</button>
+            <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc mã khu (VD: R1C3)..." aria-label="Tìm bot" />
+            <select id="botSortSelect" class="sort-select" aria-label="Sắp xếp bot">
+              <option value="built">Tổng build</option>
+              <option value="bpm">Tốc độ</option>
+              <option value="name">Tên A–Z</option>
+            </select>
+            <button type="button" class="btn-chip" id="onlineOnlyBtn" aria-pressed="false" title="Chỉ hiển thị các bot đang online">Online</button>
           </div>
           <div class="list-box" id="membersList"></div>
         </div>
@@ -168,6 +186,6 @@
   </main>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/app.js" defer></script>
+  <script src="/app.js?v=2" defer></script>
 </body>
 </html>

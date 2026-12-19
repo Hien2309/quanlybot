@@ -113,10 +113,12 @@ export async function createDb({ dataDir }) {
           const placeholders = [];
           let i = 0;
           for (const [px, pz] of slice) {
+            if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
             const key = (px << 10) | pz;
             placeholders.push(`($${++i}, $${++i}, $${++i})`);
             values.push(key, px, pz);
           }
+          if (!values.length) continue;
           await pool.query(
             `INSERT INTO built_cells (cell_key, px, pz) VALUES ${placeholders.join(', ')} ON CONFLICT (cell_key) DO NOTHING`,
             values
@@ -153,6 +155,17 @@ export async function createDb({ dataDir }) {
           [Math.max(0, Number(r.placed_blocks) || 0), r.status, r.assignee || '', r.updated_at, r.id]
         );
       },
+      async insertActivityLog(entry) {
+        const res = await pool.query(
+          `INSERT INTO activity_logs (actor, action, region_id, detail, created_at)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at]
+        );
+        return Number(res.rows[0]?.id || Date.now());
+      },
+      async close() {
+        await pool.end();
+      },
     };
   }
 
@@ -163,6 +176,7 @@ export async function createDb({ dataDir }) {
 
   sqlite.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS regions (
       id TEXT PRIMARY KEY,
@@ -250,6 +264,7 @@ export async function createDb({ dataDir }) {
       sqlite.exec('BEGIN');
       try {
         for (const [px, pz] of pairs) {
+          if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
           stmt.run((px << 10) | pz, px, pz);
         }
         sqlite.exec('COMMIT');
@@ -285,6 +300,16 @@ export async function createDb({ dataDir }) {
              updated_at = ?
          WHERE id = ?`
       ).run(Math.max(0, Number(r.placed_blocks) || 0), r.status, r.assignee || '', r.updated_at, r.id);
+    },
+    async insertActivityLog(entry) {
+      const row = sqlite.prepare(
+        `INSERT INTO activity_logs (actor, action, region_id, detail, created_at)
+         VALUES (?, ?, ?, ?, ?) RETURNING id`
+      ).get(entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at);
+      return Number(row?.id || Date.now());
+    },
+    async close() {
+      sqlite.close();
     },
   };
 }
