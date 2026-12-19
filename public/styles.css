@@ -397,8 +397,10 @@ select:focus-visible {
 }
 
 .map-panel:fullscreen .map-stage {
-  height: calc(100vh - 72px);
-  aspect-ratio: auto;
+  width: min(100%, calc((100vh - 76px) * 5632 / 3712));
+  height: auto;
+  aspect-ratio: 5632 / 3712;
+  margin: 0 auto;
 }
 
 .map-toolbar {
@@ -537,7 +539,7 @@ select:focus-visible {
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: fill;
   opacity: var(--map-bg-opacity, 0.54);
   filter: brightness(var(--map-bg-bright, 0.74)) saturate(0.9);
 }
@@ -1077,6 +1079,10 @@ button {
 
 /* ==================== TV MODE ==================== */
 
+body.tv-mode .topbar {
+  padding: 7px 14px;
+}
+
 body.tv-mode .workspace {
   grid-template-columns: 1fr;
   padding: 10px 14px;
@@ -1087,9 +1093,10 @@ body.tv-mode .side-panel {
 }
 
 body.tv-mode .map-stage {
-  min-height: 400px;
-  height: calc(100vh - 220px);
-  aspect-ratio: auto;
+  width: min(100%, calc((100vh - 210px) * 5632 / 3712));
+  height: auto;
+  aspect-ratio: 5632 / 3712;
+  margin: 0 auto;
 }
 
 body.tv-mode .subtitle {

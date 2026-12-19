@@ -1172,10 +1172,42 @@ function ensureBrightImg(img, w, h) {
   brightImgCanvas.width = w;
   brightImgCanvas.height = h;
   const bctx = brightImgCanvas.getContext('2d');
-  try {
-    bctx.filter = 'brightness(1.45) saturate(1.35)';
-  } catch {}
   bctx.drawImage(img, 0, 0, w, h);
+  try {
+    // Lift dark built Obsidian pixels (rgb ~38,28,60) into crisp indigo and Crying Obsidian into neon violet
+    // so completed Obsidian areas NEVER look like dark unbuilt holes on the map!
+    const imgData = bctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const a = d[i + 3];
+      if (a < 16) continue;
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      if (r >= 135) {
+        // Crying Obsidian -> bright glowing magenta-violet
+        d[i] = Math.min(255, Math.round(r * 1.28));
+        d[i + 1] = Math.min(255, Math.round(g * 1.45 + 16));
+        d[i + 2] = 255;
+      } else if (r >= 85) {
+        // Mixed Obs + Cry highlight -> vivid orchid
+        d[i] = Math.min(255, Math.round(r * 1.32 + 12));
+        d[i + 1] = Math.min(255, Math.round(g * 1.35 + 18));
+        d[i + 2] = Math.min(255, Math.round(b * 1.25 + 24));
+      } else {
+        // Obsidian -> crisp visible indigo-blue (clearly distinct from unbuilt dark background!)
+        d[i] = 98;
+        d[i + 1] = 114;
+        d[i + 2] = 232;
+      }
+      // Preserve source anti-aliased alpha so downscaled curves stay sharp without halo bloat.
+    }
+    bctx.putImageData(imgData, 0, 0);
+  } catch {
+    bctx.clearRect(0, 0, w, h);
+    try { bctx.filter = 'brightness(1.55) saturate(1.4)'; } catch {}
+    bctx.drawImage(img, 0, 0, w, h);
+  }
   return brightImgCanvas;
 }
 
