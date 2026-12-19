@@ -70,6 +70,13 @@ let pendingDeleteTimer = null;
 let eventSource = null;
 let hadSseDisconnect = false;
 let hoveredSparkIdx = -1;
+let hoveredHistoryIdx = -1;
+let wpPendingDeleteId = null;
+let wpPendingDeleteTimer = null;
+let lastWaypointsSig = '';
+let lastWpListSig = '';
+let lastInspSig = '';
+let lastDocTitle = '';
 
 const gridNodeMap = new Map();
 const markerNodeMap = new Map();
@@ -360,6 +367,7 @@ async function loadState(includeCells = true) {
         regions: state.regions,
         members: state.members,
         logs: state.logs,
+        waypoints: state.waypoints,
         summary: state.summary,
         speed_history: speedHistory,
       }));
@@ -482,10 +490,43 @@ const WP_KIND_LABEL = {
   note: 'Ghi chú',
 };
 
+async function deleteWaypointWithConfirm(wp) {
+  if (!wp) return;
+  if (wpPendingDeleteId !== wp.id) {
+    wpPendingDeleteId = wp.id;
+    clearTimeout(wpPendingDeleteTimer);
+    wpPendingDeleteTimer = setTimeout(() => {
+      wpPendingDeleteId = null;
+      lastWpListSig = '';
+      if (activeTab === 'analytics') renderWaypointsList();
+    }, 3500);
+    lastWpListSig = '';
+    if (activeTab === 'analytics') renderWaypointsList();
+    showToast(`Nhấn lần nữa để gỡ ghim "${wp.name}"`);
+    return;
+  }
+  wpPendingDeleteId = null;
+  clearTimeout(wpPendingDeleteTimer);
+  try {
+    await api(`/api/waypoints/${wp.id}`, { method: 'DELETE' });
+    state.waypoints = (state.waypoints || []).filter((x) => x.id !== wp.id);
+    lastWaypointsSig = '';
+    lastWpListSig = '';
+    renderWaypoints();
+    if (activeTab === 'analytics') renderWaypointsList();
+    showToast(`Đã gỡ ghim ${wp.name}`);
+  } catch (err) {
+    showToast(`Lỗi gỡ ghim: ${err.message}`);
+  }
+}
+
 function renderWaypoints() {
   const layer = el('waypointsLayer');
   if (!layer) return;
   const list = Array.isArray(state.waypoints) ? state.waypoints : [];
+  const sig = JSON.stringify(list.map((w) => [w.id, w.name, w.kind, w.x, w.y, w.z, w.note]));
+  if (sig === lastWaypointsSig) return;
+  lastWaypointsSig = sig;
   layer.innerHTML = '';
   for (const wp of list) {
     const leftPct = ((wp.x - MAP_MIN_X) / MAP_W) * 100;
@@ -497,25 +538,65 @@ function renderWaypoints() {
     pin.style.left = `${leftPct}%`;
     pin.style.top = `${topPct}%`;
     pin.textContent = wp.name;
-    pin.title = `[${WP_KIND_LABEL[wp.kind] || wp.kind}] ${wp.name} (${wp.x}, ${wp.y ?? 319}, ${wp.z})${wp.note ? ' — ' + wp.note : ''}\nNhấn để copy tọa độ • Chuột phải để gỡ ghim`;
+    pin.title = `[${WP_KIND_LABEL[wp.kind] || wp.kind}] ${wp.name} (${wp.x}, ${wp.y ?? 319}, ${wp.z})${wp.note ? ' — ' + wp.note : ''}\nNhấn để copy tọa độ • Chuột phải 2 lần để gỡ ghim`;
     pin.addEventListener('click', (ev) => {
       ev.stopPropagation();
       copyText(`${wp.x} ${wp.y ?? 319} ${wp.z}`, `Đã copy ${wp.name}: ${wp.x} ${wp.y ?? 319} ${wp.z}`);
     });
-    pin.addEventListener('contextmenu', async (ev) => {
+    pin.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      if (!window.confirm(`Gỡ điểm ghim "${wp.name}"?`)) return;
-      try {
-        await api(`/api/waypoints/${wp.id}`, { method: 'DELETE' });
-        state.waypoints = (state.waypoints || []).filter((x) => x.id !== wp.id);
-        renderWaypoints();
-        showToast(`Đã gỡ ghim ${wp.name}`);
-      } catch (err) {
-        showToast(`Lỗi gỡ ghim: ${err.message}`);
-      }
+      deleteWaypointWithConfirm(wp);
     });
     layer.appendChild(pin);
+  }
+}
+
+function renderWaypointsList() {
+  const box = el('waypointsList');
+  const cnt = el('cntWaypoints');
+  const list = Array.isArray(state.waypoints) ? state.waypoints : [];
+  if (cnt) cnt.textContent = String(list.length);
+  if (!box) return;
+  const sig = JSON.stringify([wpPendingDeleteId, list.map((w) => [w.id, w.name, w.kind, w.x, w.y, w.z, w.note])]);
+  if (sig === lastWpListSig) return;
+  lastWpListSig = sig;
+  if (list.length === 0) {
+    box.innerHTML = '<div class="empty-state">Chưa có điểm ghim. Bấm nút <strong>Ghim</strong> (hoặc phím P) rồi nhấn trên bản đồ.</div>';
+    return;
+  }
+  box.innerHTML = '';
+  for (const wp of list) {
+    const row = document.createElement('div');
+    row.className = 'wp-row';
+    const confirming = wpPendingDeleteId === wp.id;
+    row.innerHTML = `
+      <div class="wp-row-main">
+        <div class="wp-row-title">
+          <span class="wp-kind-dot kind-${esc(wp.kind || 'note')}"></span>
+          <strong>${esc(wp.name)}</strong>
+          <span class="item-sub">${esc(WP_KIND_LABEL[wp.kind] || wp.kind)}</span>
+        </div>
+        <div class="item-sub mono">X:${wp.x} Y:${wp.y ?? 319} Z:${wp.z} (Nether ${Math.round(wp.x / 8)}, ${Math.round(wp.z / 8)})${wp.note ? ` • ${esc(wp.note)}` : ''}</div>
+      </div>
+      <div class="bot-actions">
+        <button type="button" class="btn-mini" data-copy-wp="${Number(wp.id)}">Copy</button>
+        <button type="button" class="btn-danger${confirming ? ' confirming' : ''}" data-del-wp="${Number(wp.id)}">${confirming ? 'Xác nhận?' : 'Xóa'}</button>
+      </div>
+    `;
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) return;
+      if (focusMapOnPos) focusMapOnPos(wp.x, wp.z, Math.max(mapZoom, 2.4));
+    });
+    row.querySelector('[data-copy-wp]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      copyText(`${wp.x} ${wp.y ?? 319} ${wp.z}`, `Đã copy ${wp.name}: ${wp.x} ${wp.y ?? 319} ${wp.z}`);
+    });
+    row.querySelector('[data-del-wp]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      deleteWaypointWithConfirm(wp);
+    });
+    box.appendChild(row);
   }
 }
 
@@ -651,6 +732,21 @@ function renderHistoryChart() {
     ctx.arc(last[0], last[1], 3, 0, Math.PI * 2);
     ctx.fill();
 
+    if (hoveredHistoryIdx >= 0 && hoveredHistoryIdx < pts.length) {
+      const [hx, hy] = pts[hoveredHistoryIdx];
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, 6);
+      ctx.lineTo(hx, cssH - 18);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+    }
+
     ctx.fillStyle = '#98a4bf';
     ctx.font = '10px monospace';
     ctx.fillText(formatClock(samples[0].ts), 8, cssH - 4);
@@ -671,9 +767,9 @@ function renderHistoryChart() {
     const delta = historyStats && historyRange !== '10m'
       ? historyStats.deltaPlaced
       : (samples.length >= 2 ? Math.max(0, Number(samples[samples.length - 1].placed || 0) - Number(samples[0].placed || 0)) : 0);
-    const etaMin = historyStats && historyRange !== '10m'
-      ? historyStats.sustainedEtaMinutes
-      : (avg > 0 && (state.summary?.remainingBlocks || 0) > 0 ? (state.summary.remainingBlocks / avg) : null);
+    const rateForEta = historyStats && historyRange !== '10m' ? (historyStats.sustainedBpm || avg) : avg;
+    const remLive = Number(state.summary?.remainingBlocks || 0);
+    const etaMin = rateForEta > 0 && remLive > 0 ? (remLive / rateForEta) : null;
     statsBox.innerHTML = `
       <div class="logi-item"><span>Trung bình (${historyRange})</span><strong>${fmt(avg)} b/p</strong></div>
       <div class="logi-item"><span>Đỉnh (${historyRange})</span><strong>${fmt(pk)} b/p</strong></div>
@@ -685,6 +781,7 @@ function renderHistoryChart() {
 
 function renderAnalytics() {
   renderHistoryChart();
+  renderWaypointsList();
   const s = state.summary || {};
   const logi = el('logisticsBox');
   if (logi) {
@@ -772,6 +869,14 @@ function renderSummary() {
   const totalBpm = onlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
   const roundedBpm = Math.round(totalBpm);
   el('kpiSpeed').textContent = `${fmt(roundedBpm)} b/phút`;
+
+  const nextTitle = onlineBots.length > 0
+    ? `${s.percent || 0}% • ${onlineBots.length} bot | Eye Logo Command`
+    : `${s.percent || 0}% | Eye Logo Command`;
+  if (nextTitle !== lastDocTitle) {
+    document.title = nextTitle;
+    lastDocTitle = nextTitle;
+  }
 
   if (onlineBots.length === 0) {
     el('kpiEta').textContent = `${state.members.length} bot offline`;
@@ -890,6 +995,7 @@ function focusBotByName(name, zoomLevel = 2.6) {
   renderInspector();
   syncFollowButton();
   if (activeTab === 'team') renderMembers();
+  else if (activeTab === 'regions') renderRegionsBreakdown();
   if (focusMapOnPos && m.pos_x != null && m.pos_z != null) {
     focusMapOnPos(m.pos_x, m.pos_z, Math.max(mapZoom, zoomLevel));
   }
@@ -1253,44 +1359,49 @@ function renderInspector() {
 
   el('inspBody').classList.remove('hidden');
   el('copyCoordBtn')?.classList.remove('hidden');
-  el('inspTitle').textContent = `Khu vực ${r.id} (${r.width}×${r.height})`;
+  const titleText = `Khu vực ${r.id} (${r.width}×${r.height})`;
+  if (el('inspTitle').textContent !== titleText) el('inspTitle').textContent = titleText;
 
   const badge = el('inspStatusBadge');
   badge.textContent = STATUS_LABEL[r.status] || r.status;
   badge.className = `status-pill ${r.status}`;
 
-  el('inspCoords').innerHTML = `
-    <div><strong>Tọa độ góc (Y=${r.y}):</strong> X [${r.min_x} → ${r.max_x}] | Z [${r.min_z} → ${r.max_z}]</div>
-    <div><strong>Tâm khu:</strong> X: ${r.center_x}, Y: ${r.y}, Z: ${r.center_z}</div>
-  `;
-
-  const obsBoxes = Math.ceil(r.obsidian / 1728);
-  const cryBoxes = Math.ceil(r.crying_obsidian / 1728);
-  el('inspMats').innerHTML = `
-    <div class="mat-cell"><span class="obs-text">Obsidian</span><strong>${fmt(r.obsidian)}</strong><span class="item-sub">${fmt(obsBoxes)} box</span></div>
-    <div class="mat-cell"><span class="cry-text">Crying Obs</span><strong>${fmt(r.crying_obsidian)}</strong><span class="item-sub">${fmt(cryBoxes)} box</span></div>
-    <div class="mat-cell"><span>Tổng khu</span><strong>${fmt(r.total_blocks)}</strong><span class="item-sub">${fmt(obsBoxes + cryBoxes)} box</span></div>
-  `;
-
-  const warn = el('inspNoteBanner');
-  if (r.note) {
-    warn.textContent = r.note;
-    warn.classList.remove('hidden');
-  } else {
-    warn.classList.add('hidden');
-  }
-
-  const pct = r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(1) : '0.0';
   const regionOnlineBots = state.members.filter((m) => m.current_region === r.id && isBotOnline(m));
-  const regionBpm = regionOnlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
-  const regionRemaining = Math.max(0, r.total_blocks - r.placed_blocks);
-  const regionEta = regionBpm > 0 && regionRemaining > 0 ? ` • ETA ${formatDurationMinutes(regionRemaining / regionBpm)}` : '';
+  const regionBpm = Math.round(regionOnlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0));
   const activeBots = regionOnlineBots.map((m) => esc(m.name));
-  el('inspProgressBox').innerHTML = `
-    ${activeBots.length > 0 ? `<div><strong>Bot đang ở khu:</strong> ${activeBots.join(', ')} (${fmt(Math.round(regionBpm))} b/phút${regionEta})</div>` : ''}
-    <div><strong>Tiến độ:</strong> ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)</div>
-    <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
-  `;
+  const sig = JSON.stringify([r.id, r.status, r.placed_blocks, r.total_blocks, r.note, activeBots, regionBpm]);
+  if (sig !== lastInspSig) {
+    lastInspSig = sig;
+    el('inspCoords').innerHTML = `
+      <div><strong>Tọa độ góc (Y=${r.y}):</strong> X [${r.min_x} → ${r.max_x}] | Z [${r.min_z} → ${r.max_z}]</div>
+      <div><strong>Tâm khu:</strong> X: ${r.center_x}, Y: ${r.y}, Z: ${r.center_z} <span class="item-sub">(Nether ${Math.round(r.center_x / 8)}, ${Math.round(r.center_z / 8)})</span></div>
+    `;
+
+    const obsBoxes = Math.ceil(r.obsidian / 1728);
+    const cryBoxes = Math.ceil(r.crying_obsidian / 1728);
+    el('inspMats').innerHTML = `
+      <div class="mat-cell"><span class="obs-text">Obsidian</span><strong>${fmt(r.obsidian)}</strong><span class="item-sub">${fmt(obsBoxes)} box</span></div>
+      <div class="mat-cell"><span class="cry-text">Crying Obs</span><strong>${fmt(r.crying_obsidian)}</strong><span class="item-sub">${fmt(cryBoxes)} box</span></div>
+      <div class="mat-cell"><span>Tổng khu</span><strong>${fmt(r.total_blocks)}</strong><span class="item-sub">${fmt(obsBoxes + cryBoxes)} box</span></div>
+    `;
+
+    const warn = el('inspNoteBanner');
+    if (r.note) {
+      warn.textContent = r.note;
+      warn.classList.remove('hidden');
+    } else {
+      warn.classList.add('hidden');
+    }
+
+    const pct = r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(1) : '0.0';
+    const regionRemaining = Math.max(0, r.total_blocks - r.placed_blocks);
+    const regionEta = regionBpm > 0 && regionRemaining > 0 ? ` • ETA ${formatDurationMinutes(regionRemaining / regionBpm)}` : '';
+    el('inspProgressBox').innerHTML = `
+      ${activeBots.length > 0 ? `<div><strong>Bot đang ở khu:</strong> ${activeBots.join(', ')} (${fmt(regionBpm)} b/phút${regionEta})</div>` : ''}
+      <div><strong>Tiến độ:</strong> ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)</div>
+      <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
+    `;
+  }
 
   const statusSel = el('inspStatusSelect');
   const noteInp = el('inspNoteInput');
@@ -1688,6 +1799,7 @@ function connectSSE() {
       if (msg.reason === 'waypoint' && Array.isArray(msg.waypoints)) {
         state.waypoints = msg.waypoints;
         renderWaypoints();
+        if (activeTab === 'analytics') renderWaypointsList();
         return;
       }
       if (msg.region && msg.summary) {
@@ -1775,7 +1887,7 @@ function setupMapInteractions() {
       const wz = Math.round(MAP_MIN_Z + v * MAP_H);
       const col = Math.min(4, Math.max(1, Math.floor(u * 4) + 1));
       const row = Math.min(4, Math.max(1, Math.floor(v * 4) + 1));
-      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} • Khu: R${row}C${col}`;
+      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: R${row}C${col}`;
     }
   }
 
@@ -1936,6 +2048,38 @@ function setupMapInteractions() {
   });
 })();
 
+(function initHistoryTooltipAndResize() {
+  const canvas = el('historyChart');
+  const tip = el('historyTip');
+  if (canvas && tip) {
+    canvas.addEventListener('mousemove', (e) => {
+      const samples = (historyRange === '10m' && speedHistory.length > 0) ? speedHistory : (historySamples.length > 0 ? historySamples : speedHistory);
+      if (samples.length === 0) return;
+      const rect = canvas.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 16)));
+      const idx = Math.round(ratio * (samples.length - 1));
+      hoveredHistoryIdx = idx;
+      const pt = samples[idx];
+      tip.textContent = `${fmt(pt.bpm)} b/p • ${pt.online || 0} online • ${formatClock(pt.ts)}`;
+      tip.classList.remove('hidden');
+      renderHistoryChart();
+    });
+    canvas.addEventListener('mouseleave', () => {
+      hoveredHistoryIdx = -1;
+      tip.classList.add('hidden');
+      renderHistoryChart();
+    });
+  }
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      renderSpeedSparkline();
+      if (activeTab === 'analytics') renderHistoryChart();
+    }, 150);
+  });
+})();
+
 // ==================== TOOLBAR & PREFERENCES ====================
 
 function syncToggleUi() {
@@ -2049,9 +2193,21 @@ el('pinToggleBtn')?.addEventListener('click', () => {
   syncToggleUi();
 });
 
+el('measureBadge')?.addEventListener('click', () => {
+  measurePoints = [];
+  renderMeasureOverlay();
+});
+
 el('wpCancelBtn')?.addEventListener('click', () => {
   el('waypointModal')?.classList.add('hidden');
   pendingPinCoord = null;
+});
+
+el('waypointModal')?.addEventListener('click', (e) => {
+  if (e.target === el('waypointModal')) {
+    el('waypointModal').classList.add('hidden');
+    pendingPinCoord = null;
+  }
 });
 
 el('waypointForm')?.addEventListener('submit', async (e) => {
@@ -2069,6 +2225,7 @@ el('waypointForm')?.addEventListener('submit', async (e) => {
     if (res.waypoint && !(state.waypoints || []).some((x) => x.id === res.waypoint.id)) {
       state.waypoints = [...(state.waypoints || []), res.waypoint];
       renderWaypoints();
+      if (activeTab === 'analytics') renderWaypointsList();
     }
     el('wpNameInput').value = '';
     el('wpNoteInput').value = '';
@@ -2223,10 +2380,21 @@ document.addEventListener('keydown', (e) => {
   const tag = e.target?.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   if (e.key === 'Escape') {
+    if (typing) {
+      e.target.blur();
+      return;
+    }
     el('exportMenu')?.classList.add('hidden');
     el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
     el('waypointModal')?.classList.add('hidden');
     pendingPinCoord = null;
+    if (wpPendingDeleteId !== null) {
+      wpPendingDeleteId = null;
+      clearTimeout(wpPendingDeleteTimer);
+      lastWpListSig = '';
+      if (activeTab === 'analytics') renderWaypointsList();
+      return;
+    }
     if (measureMode || pinMode) {
       measureMode = false;
       pinMode = false;

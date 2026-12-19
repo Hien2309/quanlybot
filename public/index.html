@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="preload" as="image" href="/logo-preview.png" />
-  <link rel="stylesheet" href="/styles.css?v=3" />
+  <link rel="stylesheet" href="/styles.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -127,7 +127,7 @@
           <div class="waypoints-layer" id="waypointsLayer"></div>
           <div class="markers-layer" id="markersLayer"></div>
         </div>
-        <div class="measure-badge mono hidden" id="measureBadge"></div>
+        <div class="measure-badge mono hidden" id="measureBadge" title="Nhấn để xóa đường đo"></div>
         <div class="map-hud-float mono" id="mapHud">Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Phím G/L/T/M/P/R/F</div>
       </div>
     </section>
@@ -192,7 +192,10 @@
                 <button type="button" class="btn-mini" data-range="24h">24g</button>
               </div>
             </div>
-            <canvas id="historyChart" width="420" height="120" class="history-canvas"></canvas>
+            <div class="history-wrap" id="historyWrap">
+              <canvas id="historyChart" width="420" height="120" class="history-canvas"></canvas>
+              <div class="history-tip mono hidden" id="historyTip"></div>
+            </div>
             <div class="analytics-stats" id="historyStats"></div>
           </div>
 
@@ -209,6 +212,14 @@
           <div class="analytics-card">
             <strong>Bản đồ nhiệt 4×4 khu vực</strong>
             <div class="mini-heatmap" id="miniHeatmap"></div>
+          </div>
+
+          <div class="analytics-card">
+            <div class="analytics-head">
+              <strong>Điểm ghim chung (<span id="cntWaypoints">0</span>)</strong>
+              <span class="item-sub">Nhấn tên để tới</span>
+            </div>
+            <div class="wp-list" id="waypointsList"></div>
           </div>
         </div>
 
@@ -245,6 +256,6 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=3" defer></script>
+  <script src="/app.js?v=4" defer></script>
 </body>
 </html>

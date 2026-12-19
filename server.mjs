@@ -298,8 +298,34 @@ function maybeSendDiscordAlert(key, title, description, color) {
   const now = Date.now();
   const prev = discordAlertCooldowns.get(key) || 0;
   if (now - prev < DISCORD_ALERT_COOLDOWN_MS) return;
+  if (discordAlertCooldowns.size > 500) {
+    for (const [k, ts] of discordAlertCooldowns.entries()) {
+      if (now - ts >= DISCORD_ALERT_COOLDOWN_MS) discordAlertCooldowns.delete(k);
+    }
+    if (discordAlertCooldowns.size > 500) discordAlertCooldowns.clear();
+  }
   discordAlertCooldowns.set(key, now);
   sendDiscordWebhook(title, description, color);
+}
+
+const TELEMETRY_NUM_KEYS = new Set([
+  'bpm', 'speedBpm', 'session_placed', 'obs', 'cry', 'shulkers',
+  'fireworks', 'fw', 'egaps', 'egap', 'totems', 'echests',
+  'hp', 'food', 'ping', 'elytra', 'elytraPct',
+]);
+const TELEMETRY_STR_KEYS = new Set(['state_text', 'refillState', 'target']);
+
+function sanitizeTelemetry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (TELEMETRY_NUM_KEYS.has(k)) {
+      if (v !== null && v !== undefined && Number.isFinite(Number(v))) out[k] = Number(v);
+    } else if (TELEMETRY_STR_KEYS.has(k)) {
+      if (v !== null && v !== undefined) out[k] = String(v).slice(0, 120);
+    }
+  }
+  return out;
 }
 
 function checkDiscordFleetAlerts() {
@@ -645,8 +671,9 @@ recordSpeedSample();
 
 function writeSse(payload) {
   for (const res of sseClients) {
-    if (res.destroyed || res.writableEnded) {
+    if (res.destroyed || res.writableEnded || res.writableLength > 512 * 1024) {
       sseClients.delete(res);
+      try { res.destroy(); } catch {}
       continue;
     }
     try {
@@ -764,7 +791,7 @@ function readJsonBody(req) {
       totalBytes += buf.length;
       if (totalBytes > 1024 * 1024) {
         settled = true;
-        req.destroy();
+        req.pause();
         reject(new Error('Body too large'));
         return;
       }
@@ -906,7 +933,13 @@ function serveStatic(req, res, pathname) {
 let lastDbPingAt = 0;
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  let url;
+  try {
+    url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad request');
+  }
   const pathname = url.pathname;
   const method = req.method || 'GET';
 
@@ -931,7 +964,7 @@ const server = http.createServer(async (req, res) => {
         console.error('Health DB ping error:', e?.message || e);
       }
     }
-    const payload = JSON.stringify({
+    const payload = Buffer.from(JSON.stringify({
       ok: dbOk,
       db: db.mode,
       uptime: Math.floor(process.uptime()),
@@ -940,16 +973,19 @@ const server = http.createServer(async (req, res) => {
       waypoints: waypointsCache.length,
       discordAlerts: Boolean(DISCORD_WEBHOOK_URL),
       lastDbPingAt: lastDbPingAt ? new Date(lastDbPingAt).toISOString() : null,
-    });
+      server_time: nowIso(),
+    }), 'utf8');
     res.writeHead(dbOk ? 200 : 503, {
+      ...SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': payload.length,
       'Cache-Control': 'no-store',
     });
     return method === 'HEAD' ? res.end() : res.end(payload);
   }
 
   if (pathname === '/' && method === 'HEAD') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': 0 });
     return res.end();
   }
 
@@ -1005,8 +1041,11 @@ const server = http.createServer(async (req, res) => {
       if (!name || !Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(y)) {
         return sendJson(res, 400, { error: 'Name and valid X/Z coordinates are required' });
       }
+      if (waypointsCache.length >= 200) {
+        return sendJson(res, 400, { error: 'Đã đạt giới hạn 200 điểm ghim' });
+      }
       const rx = Math.round(x);
-      const ry = Math.max(-64, Math.min(320, Math.round(y)));
+      const ry = Math.max(-64, Math.min(384, Math.round(y)));
       const rz = Math.round(z);
       if (Math.abs(rx) > 30000000 || Math.abs(rz) > 30000000) {
         return sendJson(res, 400, { error: 'Coordinates out of range' });
@@ -1080,8 +1119,10 @@ const server = http.createServer(async (req, res) => {
         summary: computeSummary(),
         regions: regionsList,
         members: Array.from(membersMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+        waypoints: waypointsCache,
         logs: logsCache,
         built_cells_count: builtCellMap.size,
+        snapshots_count: longSnapshots.length,
       }, null, 2), 'utf8');
       res.writeHead(200, {
         ...SECURITY_HEADERS,
@@ -1130,6 +1171,7 @@ const server = http.createServer(async (req, res) => {
       if (nextPlaced !== existing.placed_blocks) changes.push(`tiến độ → ${nextPlaced.toLocaleString()}/${existing.total_blocks.toLocaleString()}`);
       if (nextNote !== existing.note) changes.push('cập nhật ghi chú');
 
+      const prevRegionStatus = existing.status;
       existing.status = nextStatus;
       existing.assignee = nextAssignee;
       existing.placed_blocks = nextPlaced;
@@ -1142,6 +1184,10 @@ const server = http.createServer(async (req, res) => {
         SET status = ?, assignee = ?, placed_blocks = ?, note = ?, updated_at = ?
         WHERE id = ?
       `, [nextStatus, nextAssignee, nextPlaced, nextNote, ts, id]);
+
+      if (prevRegionStatus !== 'done' && nextStatus === 'done') {
+        maybeSendDiscordAlert(`region_done:${id}`, `✅ Hoàn thành khu ${id}!`, `Cập nhật bởi **${actor}** (${nextPlaced.toLocaleString('vi-VN')}/${existing.total_blocks.toLocaleString('vi-VN')} block).`, 0x22c55e);
+      }
 
       if (changes.length > 0) {
         await addLog(actor, 'REGION_UPDATE', id, changes.join(', '));
@@ -1220,6 +1266,10 @@ const server = http.createServer(async (req, res) => {
         }
       }
       if (targetName) {
+        seenOnlineBotsForAlert.delete(targetName);
+        for (const k of discordAlertCooldowns.keys()) {
+          if (k.startsWith(`${targetName}:`)) discordAlertCooldowns.delete(k);
+        }
         await addLog('Manager', 'MEMBER_REMOVE', '', `Xóa thành viên ${targetName}`);
         broadcastSync('member');
       }
@@ -1298,7 +1348,7 @@ const server = http.createServer(async (req, res) => {
       const botStatus = validBotStatuses.has(rawStatus) ? rawStatus : 'online';
       const detail = String(body.detail || '').trim().slice(0, 240);
       const rawDelta = Math.max(0, Math.min(50000, Math.floor(Number(body.placed_delta) || 0)));
-      const telemetryObj = body.telemetry && typeof body.telemetry === 'object' ? body.telemetry : null;
+      const telemetryObj = sanitizeTelemetry(body.telemetry);
       const rawSessionPlaced = body.session_placed !== undefined
         ? Number(body.session_placed)
         : (telemetryObj && telemetryObj.session_placed !== undefined ? Number(telemetryObj.session_placed) : NaN);
@@ -1451,7 +1501,20 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { error: 'Endpoint not found' });
   } catch (err) {
     if (err instanceof SyntaxError || err?.message === 'Body too large') {
-      return sendJson(res, err?.message === 'Body too large' ? 413 : 400, { error: err.message });
+      const isTooLarge = err?.message === 'Body too large';
+      if (isTooLarge) {
+        const body = Buffer.from(JSON.stringify({ error: err.message }), 'utf8');
+        res.writeHead(413, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length,
+          Connection: 'close',
+        });
+        res.end(body);
+        req.resume();
+        return;
+      }
+      return sendJson(res, 400, { error: err.message });
     }
     console.error('Server error:', err);
     return sendJson(res, 500, { error: err.message || 'Internal server error' });
