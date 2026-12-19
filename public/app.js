@@ -51,6 +51,15 @@ let focusedBotName = '';
 let filterStatus = '';
 let botSearchQuery = '';
 let onlineOnlyFilter = false;
+let botStatusFilter = 'all';
+let wpKindFilter = 'all';
+let regionStatusFilter = 'all';
+let regionSortMode = 'pct_desc';
+let logActionFilter = '';
+let logSearchQuery = '';
+let editingWaypointId = null;
+let detailBotName = '';
+let detailRefreshTimer = null;
 
 const botTrails = new Map();
 let mapZoom = 1;
@@ -552,17 +561,55 @@ function renderWaypoints() {
   }
 }
 
+function hasBotWarning(m) {
+  if (!m) return false;
+  const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
+  const staleSec = Number.isNaN(ts) ? 9999 : Math.floor((Date.now() - ts) / 1000);
+  if (m.status !== 'offline' && staleSec >= 25 && staleSec < 600) return true;
+  if (!isBotOnline(m)) return false;
+  const t = getTele(m);
+  if (t.hp !== undefined && Number(t.hp) > 0 && Number(t.hp) <= 10) return true;
+  if (t.totems !== undefined && Number(t.totems) === 0) return true;
+  if (t.echests !== undefined && Number(t.echests) === 0) return true;
+  if (t.elytra !== undefined && t.elytra >= 0 && t.elytra <= 20) return true;
+  if (t.shulkers !== undefined && t.shulkers <= 1) return true;
+  if (t.fireworks !== undefined && t.fireworks < 16) return true;
+  if (t.egaps !== undefined && t.egaps <= 2) return true;
+  if (t.ping !== undefined && Number(t.ping) >= 400) return true;
+  return false;
+}
+
+function formatFinishClock(minutes) {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '-';
+  const dt = new Date(Date.now() + minutes * 60000);
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const mo = String(dt.getMonth() + 1).padStart(2, '0');
+  return `${hh}:${mm} (${dd}/${mo})`;
+}
+
+function actionBadgeMeta(action) {
+  const a = String(action || '').toUpperCase();
+  if (a.startsWith('REGION_')) return { cls: 'act-region', label: 'KHU' };
+  if (a.startsWith('WAYPOINT_')) return { cls: 'act-wp', label: 'GHIM' };
+  if (a.startsWith('MEMBER_')) return { cls: 'act-bot', label: 'BOT' };
+  if (a.startsWith('SUPPLY_')) return { cls: 'act-supply', label: 'KHO' };
+  return { cls: '', label: a.slice(0, 6) || 'LOG' };
+}
+
 function renderWaypointsList() {
   const box = el('waypointsList');
   const cnt = el('cntWaypoints');
-  const list = Array.isArray(state.waypoints) ? state.waypoints : [];
-  if (cnt) cnt.textContent = String(list.length);
+  const all = Array.isArray(state.waypoints) ? state.waypoints : [];
+  const list = wpKindFilter === 'all' ? all : all.filter((w) => (w.kind || 'note') === wpKindFilter);
+  if (cnt) cnt.textContent = String(all.length);
   if (!box) return;
-  const sig = JSON.stringify([wpPendingDeleteId, list.map((w) => [w.id, w.name, w.kind, w.x, w.y, w.z, w.note])]);
+  const sig = JSON.stringify([wpKindFilter, wpPendingDeleteId, list.map((w) => [w.id, w.name, w.kind, w.x, w.y, w.z, w.note])]);
   if (sig === lastWpListSig) return;
   lastWpListSig = sig;
   if (list.length === 0) {
-    box.innerHTML = '<div class="empty-state">Chưa có điểm ghim. Bấm nút <strong>Ghim</strong> (hoặc phím P) rồi nhấn trên bản đồ.</div>';
+    box.innerHTML = `<div class="empty-state">${all.length === 0 ? 'Chưa có điểm ghim. Bấm nút <strong>Ghim</strong> (hoặc phím P) rồi nhấn trên bản đồ.' : 'Không có điểm ghim loại này.'}</div>`;
     return;
   }
   box.innerHTML = '';
@@ -581,6 +628,7 @@ function renderWaypointsList() {
       </div>
       <div class="bot-actions">
         <button type="button" class="btn-mini" data-copy-wp="${Number(wp.id)}">Copy</button>
+        <button type="button" class="btn-mini" data-edit-wp="${Number(wp.id)}">Sửa</button>
         <button type="button" class="btn-danger${confirming ? ' confirming' : ''}" data-del-wp="${Number(wp.id)}">${confirming ? 'Xác nhận?' : 'Xóa'}</button>
       </div>
     `;
@@ -592,12 +640,37 @@ function renderWaypointsList() {
       ev.stopPropagation();
       copyText(`${wp.x} ${wp.y ?? 319} ${wp.z}`, `Đã copy ${wp.name}: ${wp.x} ${wp.y ?? 319} ${wp.z}`);
     });
+    row.querySelector('[data-edit-wp]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openWaypointModal(wp);
+    });
     row.querySelector('[data-del-wp]')?.addEventListener('click', (ev) => {
       ev.stopPropagation();
       deleteWaypointWithConfirm(wp);
     });
     box.appendChild(row);
   }
+}
+
+function openWaypointModal(wp = null, coord = null) {
+  const modal = el('waypointModal');
+  if (!modal) return;
+  editingWaypointId = wp ? Number(wp.id) : null;
+  const x = wp ? Number(wp.x) : Number(coord?.x ?? 0);
+  const y = wp ? Number(wp.y ?? 319) : Number(coord?.y ?? 319);
+  const z = wp ? Number(wp.z) : Number(coord?.z ?? 0);
+  pendingPinCoord = { x, y, z };
+  if (el('wpModalTitle')) el('wpModalTitle').textContent = wp ? `Sửa ghim: ${wp.name}` : 'Ghim tọa độ mới';
+  if (el('wpSubmitBtn')) el('wpSubmitBtn').textContent = wp ? 'Cập nhật ghim' : 'Lưu điểm ghim';
+  if (el('wpCoordPreview')) el('wpCoordPreview').textContent = `X: ${x}, Y: ${y}, Z: ${z} (Nether ${Math.round(x / 8)}, ${Math.round(z / 8)})`;
+  if (el('wpXInput')) el('wpXInput').value = String(x);
+  if (el('wpYInput')) el('wpYInput').value = String(y);
+  if (el('wpZInput')) el('wpZInput').value = String(z);
+  if (el('wpNameInput')) el('wpNameInput').value = wp ? (wp.name || '') : '';
+  if (el('wpKindSelect')) el('wpKindSelect').value = wp ? (wp.kind || 'note') : 'note';
+  if (el('wpNoteInput')) el('wpNoteInput').value = wp ? (wp.note || '') : '';
+  modal.classList.remove('hidden');
+  el('wpNameInput')?.focus();
 }
 
 function renderMeasureOverlay() {
@@ -783,6 +856,62 @@ function renderAnalytics() {
   renderHistoryChart();
   renderWaypointsList();
   const s = state.summary || {};
+
+  const matBox = el('materialBreakdownBox');
+  if (matBox) {
+    const totalObs = Number(s.totalObs || 0);
+    const totalCry = Number(s.totalCry || 0);
+    const obsRem = s.obsRemaining !== undefined ? Number(s.obsRemaining) : totalObs;
+    const cryRem = s.cryRemaining !== undefined ? Number(s.cryRemaining) : totalCry;
+    const obsDone = s.obsPlaced !== undefined ? Number(s.obsPlaced) : Math.max(0, totalObs - obsRem);
+    const cryDone = s.cryPlaced !== undefined ? Number(s.cryPlaced) : Math.max(0, totalCry - cryRem);
+    const obsPct = s.obsPercent !== undefined ? Number(s.obsPercent) : (totalObs > 0 ? Number(((obsDone / totalObs) * 100).toFixed(1)) : 0);
+    const cryPct = s.cryPercent !== undefined ? Number(s.cryPercent) : (totalCry > 0 ? Number(((cryDone / totalCry) * 100).toFixed(1)) : 0);
+    matBox.innerHTML = `
+      <div class="dual-mat-row">
+        <div class="dual-mat-head"><span class="obs-text"><strong>Obsidian</strong></span><span class="mono">${fmt(obsDone)} / ${fmt(totalObs)} (${obsPct}%)</span></div>
+        <div class="progress-track"><div class="progress-fill obs-fill" style="width:${Math.min(100, obsPct)}%"></div></div>
+      </div>
+      <div class="dual-mat-row">
+        <div class="dual-mat-head"><span class="cry-text"><strong>Crying Obs</strong></span><span class="mono">${fmt(cryDone)} / ${fmt(totalCry)} (${cryPct}%)</span></div>
+        <div class="progress-track"><div class="progress-fill cry-fill" style="width:${Math.min(100, cryPct)}%"></div></div>
+      </div>
+    `;
+  }
+
+  const readyBox = el('fleetReadinessBox');
+  if (readyBox) {
+    const online = state.members.filter(isBotOnline);
+    const lowHp = online.filter((m) => { const hp = getTele(m).hp; return hp !== undefined && hp > 0 && hp <= 10; }).length;
+    const noTotem = online.filter((m) => getTele(m).totems === 0).length;
+    const noEchest = online.filter((m) => getTele(m).echests === 0).length;
+    const lowEly = online.filter((m) => { const e = getTele(m).elytra; return e !== undefined && e >= 0 && e <= 20; }).length;
+    const stalled = online.filter((m) => m.status === 'building' && getTele(m).bpm === 0).length;
+    const avgPing = s.avgPing !== null && s.avgPing !== undefined ? `${s.avgPing}ms` : '-';
+    const tiles = [
+      { label: 'Máu thấp', val: lowHp, cls: lowHp > 0 ? 'bad' : '', filter: 'warn' },
+      { label: 'Hết Totem', val: noTotem, cls: noTotem > 0 ? 'bad' : '', filter: 'warn' },
+      { label: 'Hết EChest', val: noEchest, cls: noEchest > 0 ? 'bad' : '', filter: 'warn' },
+      { label: 'Elytra ≤20%', val: lowEly, cls: lowEly > 0 ? 'warn' : '', filter: 'warn' },
+      { label: 'Đứng yên', val: stalled, cls: stalled > 0 ? 'warn' : '', filter: 'building' },
+      { label: 'Ping TB', val: avgPing, cls: (s.avgPing || 0) >= 250 ? 'warn' : '', filter: 'online' },
+    ];
+    readyBox.innerHTML = '';
+    for (const tile of tiles) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ready-tile${tile.cls ? ' ' + tile.cls : ''}`;
+      btn.innerHTML = `<span>${esc(tile.label)}</span><strong>${esc(String(tile.val))}</strong>`;
+      btn.addEventListener('click', () => {
+        botStatusFilter = tile.filter;
+        syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
+        activateTab('team');
+        renderMembers();
+      });
+      readyBox.appendChild(btn);
+    }
+  }
+
   const logi = el('logisticsBox');
   if (logi) {
     const obsBoxes = s.obsShulkersRemaining !== undefined ? Number(s.obsShulkersRemaining) : Math.ceil(Number(s.totalObs || 0) / 1728);
@@ -792,13 +921,17 @@ function renderAnalytics() {
     const trips18 = Math.ceil(totalBoxes / 18);
     const trips45 = Math.ceil(totalBoxes / 45);
     const fwEst = Math.ceil(trips45 * 8);
+    const etaMin = historyStats?.sustainedEtaMinutes || s.etaMinutes || null;
+    const finishText = etaMin ? formatFinishClock(etaMin) : 'Chưa đủ dữ liệu';
     logi.innerHTML = `
       <div class="logi-item"><span>Tổng Shulker còn</span><strong>${fmt(totalBoxes)} box</strong></div>
       <div class="logi-item"><span>Rương đôi (54 box)</span><strong>${fmt(doubleChests)} rương</strong></div>
       <div class="logi-item"><span>Chuyến Stash (18 box)</span><strong>${fmt(trips18)} lượt</strong></div>
       <div class="logi-item"><span>Chuyến + EChest (45)</span><strong>${fmt(trips45)} lượt</strong></div>
       <div class="logi-item"><span>Obs / Cry còn</span><strong><span class="obs-text">${fmt(obsBoxes)}</span> / <span class="cry-text">${fmt(cryBoxes)}</span></strong></div>
+      <div class="logi-item"><span>Dự kiến hoàn thành</span><strong>${esc(finishText)}</strong></div>
       <div class="logi-item"><span>Pháo ước tính (Dur 3)</span><strong>~${fmt(fwEst)} cái</strong></div>
+      <div class="logi-item"><span>Trung bình đội bot</span><strong>${s.avgElytra != null ? `Ely ${s.avgElytra}%` : 'Ely -'} • ${s.avgHp != null ? `HP ${s.avgHp}` : 'HP -'}</strong></div>
     `;
   }
 
@@ -1283,7 +1416,8 @@ function renderGrid() {
 
     const pct = r.total_blocks > 0 ? Math.round((r.placed_blocks / r.total_blocks) * 100) : 0;
     const dimCls = filterStatus && r.status !== filterStatus ? ' dimmed' : '';
-    const nextClass = `cell status-${r.status}${r.id === selectedId ? ' selected' : ''}${dimCls}`;
+    const hasBotCls = activeBots.length > 0 ? ' cell-has-bot' : '';
+    const nextClass = `cell status-${r.status}${r.id === selectedId ? ' selected' : ''}${dimCls}${hasBotCls}`;
 
     let node = gridNodeMap.get(r.id);
     if (!node) {
@@ -1386,11 +1520,15 @@ function renderInspector() {
     el('inspTitle').textContent = 'Chọn 1 khu vực';
     el('inspBody').classList.add('hidden');
     el('copyCoordBtn')?.classList.add('hidden');
+    el('copyNetherBtn')?.classList.add('hidden');
+    el('jumpRegionBtn')?.classList.add('hidden');
     return;
   }
 
   el('inspBody').classList.remove('hidden');
   el('copyCoordBtn')?.classList.remove('hidden');
+  el('copyNetherBtn')?.classList.remove('hidden');
+  el('jumpRegionBtn')?.classList.remove('hidden');
   const titleText = `Khu vực ${r.id} (${r.width}×${r.height})`;
   if (el('inspTitle').textContent !== titleText) el('inspTitle').textContent = titleText;
 
@@ -1401,21 +1539,36 @@ function renderInspector() {
   const regionOnlineBots = state.members.filter((m) => m.current_region === r.id && isBotOnline(m));
   const regionBpm = Math.round(regionOnlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0));
   const activeBots = regionOnlineBots.map((m) => esc(m.name));
-  const sig = JSON.stringify([r.id, r.status, r.placed_blocks, r.total_blocks, r.note, activeBots, regionBpm]);
+  const regionLogs = (state.logs || []).filter((l) => l.region_id === r.id).slice(0, 3);
+  const sig = JSON.stringify([r.id, r.status, r.placed_blocks, r.total_blocks, r.assignee, r.updated_at, r.note, activeBots, regionBpm, regionLogs.map((l) => [l.id, l.created_at])]);
   if (sig !== lastInspSig) {
     lastInspSig = sig;
     el('inspCoords').innerHTML = `
       <div><strong>Tọa độ góc (Y=${r.y}):</strong> X [${r.min_x} → ${r.max_x}] | Z [${r.min_z} → ${r.max_z}]</div>
       <div><strong>Tâm khu:</strong> X: ${r.center_x}, Y: ${r.y}, Z: ${r.center_z} <span class="item-sub">(Nether ${Math.round(r.center_x / 8)}, ${Math.round(r.center_z / 8)})</span></div>
+      <div class="region-meta-row"><span>Phụ trách: <strong>${esc(r.assignee || 'Chưa gán')}</strong></span><span>Cập nhật: ${esc(formatLastSeen(r.updated_at))}</span></div>
     `;
 
     const obsBoxes = Math.ceil(r.obsidian / 1728);
     const cryBoxes = Math.ceil(r.crying_obsidian / 1728);
+    const totalMat = Math.max(1, r.obsidian + r.crying_obsidian);
+    const obsShare = ((r.obsidian / totalMat) * 100).toFixed(1);
+    const cryShare = (100 - Number(obsShare)).toFixed(1);
     el('inspMats').innerHTML = `
       <div class="mat-cell"><span class="obs-text">Obsidian</span><strong>${fmt(r.obsidian)}</strong><span class="item-sub">${fmt(obsBoxes)} box</span></div>
       <div class="mat-cell"><span class="cry-text">Crying Obs</span><strong>${fmt(r.crying_obsidian)}</strong><span class="item-sub">${fmt(cryBoxes)} box</span></div>
       <div class="mat-cell"><span>Tổng khu</span><strong>${fmt(r.total_blocks)}</strong><span class="item-sub">${fmt(obsBoxes + cryBoxes)} box</span></div>
     `;
+    const ratioBar = el('inspRatioBar');
+    if (ratioBar) {
+      ratioBar.innerHTML = `
+        <div class="mat-ratio-track">
+          <div class="mat-ratio-obs" style="width:${obsShare}%"></div>
+          <div class="mat-ratio-cry" style="width:${cryShare}%"></div>
+        </div>
+        <div class="mat-ratio-legend mono"><span>Obs ${obsShare}%</span><span>Cry ${cryShare}%</span></div>
+      `;
+    }
 
     const warn = el('inspNoteBanner');
     if (r.note) {
@@ -1427,12 +1580,31 @@ function renderInspector() {
 
     const pct = r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(1) : '0.0';
     const regionRemaining = Math.max(0, r.total_blocks - r.placed_blocks);
+    const remBoxes = Math.ceil(regionRemaining / 1728);
+    const remChests = Math.ceil(remBoxes / 54);
     const regionEta = regionBpm > 0 && regionRemaining > 0 ? ` • ETA ${formatDurationMinutes(regionRemaining / regionBpm)}` : '';
     el('inspProgressBox').innerHTML = `
-      ${activeBots.length > 0 ? `<div><strong>Bot đang ở khu:</strong> ${activeBots.join(', ')} (${fmt(regionBpm)} b/phút${regionEta})</div>` : ''}
+      ${activeBots.length > 0 ? `<div><span class="region-bot-dot"></span><strong>Bot đang ở khu:</strong> ${activeBots.join(', ')} (${fmt(regionBpm)} b/phút${regionEta})</div>` : ''}
       <div><strong>Tiến độ:</strong> ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)</div>
+      <div class="item-sub mono">Còn lại: ${fmt(regionRemaining)} block (~${fmt(remBoxes)} box / ${fmt(remChests)} rương đôi)</div>
       <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
     `;
+
+    const logsBox = el('inspLogsBox');
+    if (logsBox) {
+      if (regionLogs.length === 0) {
+        logsBox.classList.add('hidden');
+        logsBox.innerHTML = '';
+      } else {
+        logsBox.classList.remove('hidden');
+        logsBox.innerHTML = `
+          <div class="insp-logs-title">Hoạt động gần đây tại ${esc(r.id)}</div>
+          <div class="insp-logs-inner">
+            ${regionLogs.map((l) => `<div class="mini-log-row"><span><strong>${esc(l.actor)}</strong>: ${esc(l.detail)}</span><span class="mono">${esc(formatClock(l.created_at))}</span></div>`).join('')}
+          </div>
+        `;
+      }
+    }
   }
 
   const statusSel = el('inspStatusSelect');
@@ -1484,6 +1656,10 @@ function renderMembers() {
   const sorted = [...state.members]
     .filter((m) => {
       if (onlineOnlyFilter && !isBotOnline(m)) return false;
+      if (botStatusFilter === 'online' && !isBotOnline(m)) return false;
+      if (botStatusFilter === 'building' && (!isBotOnline(m) || m.status !== 'building')) return false;
+      if (botStatusFilter === 'refilling' && (!isBotOnline(m) || m.status !== 'refilling')) return false;
+      if (botStatusFilter === 'warn' && !hasBotWarning(m)) return false;
       if (!botSearchQuery) return true;
       const q = botSearchQuery.toLowerCase();
       return (m.name || '').toLowerCase().includes(q) || (m.current_region || '').toLowerCase().includes(q);
@@ -1497,6 +1673,10 @@ function renderMembers() {
         if (diff !== 0) return diff;
       } else if (botSortMode === 'name') {
         return a.name.localeCompare(b.name);
+      } else if (botSortMode === 'hp') {
+        const ha = getTele(a).hp ?? 99;
+        const hb = getTele(b).hp ?? 99;
+        if (ha !== hb) return ha - hb;
       }
       return (b.total_built || 0) - (a.total_built || 0);
     });
@@ -1576,6 +1756,10 @@ function renderMembers() {
       if (online && m.status === 'building' && t.bpm === 0) {
         chips.push(`<span class="stat-chip warn">Đứng yên</span>`);
       }
+      const invLoose = Number(t.obs || 0) + Number(t.cry || 0);
+      if (online && t.bpm > 0 && invLoose > 0) {
+        chips.push(`<span class="stat-chip" title="Ước tính thời gian dùng hết block đang cầm">~${Math.max(1, Math.round(invLoose / t.bpm))}p túi</span>`);
+      }
 
       const rankCls = idx === 0 ? ' top1' : (idx === 1 ? ' top2' : (idx === 2 ? ' top3' : ''));
       const pillCls = !online ? 'todo' : (m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'done'));
@@ -1588,6 +1772,7 @@ function renderMembers() {
             <span class="status-pill ${pillCls}">${esc(statusLabel)}</span>
           </div>
           <div class="bot-actions">
+            <button type="button" class="btn-mini" data-detail-bot="${esc(m.name)}" title="Xem chi tiết & biểu đồ tốc độ bot">Chi tiết</button>
             ${m.pos_x != null ? `<button type="button" class="btn-mini" data-copy-bot="${esc(m.name)}" title="Copy tọa độ bot">Copy</button>` : ''}
             ${m.pos_x != null ? `<button type="button" class="btn-mini${isFollowing ? ' active' : ''}" data-follow-bot="${esc(m.name)}" title="Bám theo bot trên bản đồ">${isFollowing ? 'Đang theo' : 'Theo'}</button>` : ''}
             <button type="button" class="btn-danger${isConfirmingDel ? ' confirming' : ''}" data-del-member="${Number(m.id)}">${isConfirmingDel ? 'Xác nhận?' : 'Xóa'}</button>
@@ -1617,11 +1802,33 @@ function renderMembers() {
 function renderRegionsBreakdown() {
   const list = el('regionsBreakdownList');
   if (!list) return;
-  const sorted = [...state.regions].sort((a, b) => {
+  const filtered = state.regions.filter((r) => regionStatusFilter === 'all' || r.status === regionStatusFilter);
+  const countLbl = el('regionsCountLabel');
+  if (countLbl) countLbl.textContent = `${filtered.length} / ${state.regions.length} khu vực`;
+
+  const sorted = [...filtered].sort((a, b) => {
     const pa = a.total_blocks > 0 ? a.placed_blocks / a.total_blocks : 0;
     const pb = b.total_blocks > 0 ? b.placed_blocks / b.total_blocks : 0;
+    if (regionSortMode === 'pct_asc') return pa - pb;
+    if (regionSortMode === 'rem_desc') return (b.total_blocks - b.placed_blocks) - (a.total_blocks - a.placed_blocks);
+    if (regionSortMode === 'total_desc') return b.total_blocks - a.total_blocks;
+    if (regionSortMode === 'id') return a.id.localeCompare(b.id);
     return pb - pa;
   });
+
+  if (sorted.length === 0) {
+    for (const [id, node] of regionRowMap.entries()) {
+      node.remove();
+      regionRowMap.delete(id);
+      regionRowSigMap.delete(id);
+    }
+    if (!list.querySelector('.empty-state')) {
+      list.innerHTML = '<div class="empty-state">Không có khu vực nào khớp bộ lọc.</div>';
+    }
+    return;
+  }
+  const emptyEl = list.querySelector('.empty-state');
+  if (emptyEl) emptyEl.remove();
 
   const kept = new Set();
   sorted.forEach((r, idx) => {
@@ -1629,8 +1836,14 @@ function renderRegionsBreakdown() {
     const pct = r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(1) : '0.0';
     const rem = Math.max(0, r.total_blocks - r.placed_blocks);
     const remBoxes = Math.ceil(rem / 1728);
+    const remRatio = r.total_blocks > 0 ? rem / r.total_blocks : 0;
+    const obsBoxRem = Math.ceil((r.obsidian * remRatio) / 1728);
+    const cryBoxRem = Math.ceil((r.crying_obsidian * remRatio) / 1728);
+    const activeBots = state.members.filter((m) => m.current_region === r.id && isBotOnline(m));
+    const regBpm = Math.round(activeBots.reduce((acc, m) => acc + getTele(m).bpm, 0));
+    const etaTxt = regBpm > 0 && rem > 0 ? ` • ETA ${formatDurationMinutes(rem / regBpm)}` : '';
     const isSel = r.id === selectedId;
-    const sig = `${r.status}|${r.placed_blocks}|${r.total_blocks}|${isSel}`;
+    const sig = JSON.stringify([idx, r.status, r.placed_blocks, r.total_blocks, r.assignee, r.updated_at, activeBots.map((m) => m.name), regBpm, isSel]);
 
     let row = regionRowMap.get(r.id);
     if (!row) {
@@ -1653,7 +1866,10 @@ function renderRegionsBreakdown() {
           <span class="mono"><strong>${pct}%</strong> (${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)})</span>
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
-        <div class="item-sub mono">Còn lại: ${fmt(rem)} block (~${fmt(remBoxes)} Shulker)</div>
+        <div class="region-meta-row mono">
+          <span>Còn ${fmt(remBoxes)} box (<span class="obs-text">${obsBoxRem}O</span>/<span class="cry-text">${cryBoxRem}C</span>)${etaTxt}</span>
+          <span>${activeBots.length > 0 ? `<span class="region-bot-dot"></span>${esc(activeBots.map((b) => b.name).join(', '))}` : esc(r.assignee || formatLastSeen(r.updated_at))}</span>
+        </div>
       `;
       regionRowSigMap.set(r.id, sig);
     }
@@ -1674,21 +1890,44 @@ function renderRegionsBreakdown() {
 function renderLogs() {
   const list = el('logsList');
   if (!list) return;
-  if (!state.logs || state.logs.length === 0) {
-    list.innerHTML = '<div class="empty-state">Chưa có nhật ký hoạt động nào.</div>';
+  const all = Array.isArray(state.logs) ? state.logs : [];
+  const q = logSearchQuery.toLowerCase();
+  const filtered = all.filter((l) => {
+    if (logActionFilter && !String(l.action || '').toUpperCase().startsWith(logActionFilter)) return false;
+    if (!q) return true;
+    return `${l.actor || ''} ${l.action || ''} ${l.region_id || ''} ${l.detail || ''}`.toLowerCase().includes(q);
+  });
+  if (filtered.length === 0) {
+    list.innerHTML = `<div class="empty-state">${all.length === 0 ? 'Chưa có nhật ký hoạt động nào.' : 'Không có dòng nhật ký khớp bộ lọc.'}</div>`;
     return;
   }
   const frag = document.createDocumentFragment();
-  for (const l of state.logs) {
+  for (const l of filtered) {
     const t = formatClock(l.created_at);
+    const fullTime = l.created_at ? new Date(l.created_at).toLocaleString('vi-VN') : '';
+    const bm = actionBadgeMeta(l.action);
     const item = document.createElement('div');
     item.className = 'list-item';
+    const hasBot = state.members.some((m) => m.name === l.actor);
     item.innerHTML = `
       <div>
-        <strong>${esc(l.actor)}</strong> ${l.region_id ? `<span class="mono">[${esc(l.region_id)}]</span>` : ''} <span class="item-sub">${esc(l.detail)}</span>
+        <span class="log-badge ${bm.cls}">${bm.label}</span>
+        ${hasBot ? `<button type="button" class="inline-link-btn" data-log-bot="${esc(l.actor)}">${esc(l.actor)}</button>` : `<strong>${esc(l.actor)}</strong>`}
+        ${l.region_id ? ` <button type="button" class="inline-link-btn mono" data-log-region="${esc(l.region_id)}">[${esc(l.region_id)}]</button>` : ''}
+        <span class="item-sub">${esc(l.detail)}</span>
       </div>
-      <span class="item-sub mono">${esc(t)}</span>
+      <span class="item-sub mono" title="${esc(fullTime)}">${esc(t)}</span>
     `;
+    item.querySelector('[data-log-bot]')?.addEventListener('click', () => focusBotByName(l.actor, 2.5));
+    item.querySelector('[data-log-region]')?.addEventListener('click', () => {
+      const reg = state.regions.find((x) => x.id === l.region_id);
+      if (!reg) return;
+      selectedId = reg.id;
+      savePrefs();
+      renderGrid();
+      renderInspector();
+      if (focusMapOnPos) focusMapOnPos(reg.center_x, reg.center_z, 2.0);
+    });
     frag.appendChild(item);
   }
   list.innerHTML = '';
@@ -1919,7 +2158,11 @@ function setupMapInteractions() {
       const wz = Math.round(MAP_MIN_Z + v * MAP_H);
       const col = Math.min(4, Math.max(1, Math.floor(u * 4) + 1));
       const row = Math.min(4, Math.max(1, Math.floor(v * 4) + 1));
-      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: R${row}C${col}`;
+      const rid = `R${row}C${col}`;
+      const reg = state.regions.find((x) => x.id === rid);
+      const regPct = reg && reg.total_blocks > 0 ? ((reg.placed_blocks / reg.total_blocks) * 100).toFixed(1) : null;
+      const extra = reg ? ` (${regPct}% • ${STATUS_LABEL[reg.status] || reg.status})` : '';
+      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}`;
     }
   }
 
@@ -1956,12 +2199,7 @@ function setupMapInteractions() {
     }
     if (pinMode) {
       const pt = clientToWorld(e.clientX, e.clientY);
-      pendingPinCoord = { x: pt.x, y: 319, z: pt.z };
-      const modal = el('waypointModal');
-      const prev = el('wpCoordPreview');
-      if (prev) prev.textContent = `X: ${pt.x}, Y: 319, Z: ${pt.z}`;
-      if (modal) modal.classList.remove('hidden');
-      el('wpNameInput')?.focus();
+      openWaypointModal(null, { x: pt.x, y: 319, z: pt.z });
     }
   });
 
@@ -2233,41 +2471,301 @@ el('measureBadge')?.addEventListener('click', () => {
 el('wpCancelBtn')?.addEventListener('click', () => {
   el('waypointModal')?.classList.add('hidden');
   pendingPinCoord = null;
+  editingWaypointId = null;
 });
 
 el('waypointModal')?.addEventListener('click', (e) => {
   if (e.target === el('waypointModal')) {
     el('waypointModal').classList.add('hidden');
     pendingPinCoord = null;
+    editingWaypointId = null;
   }
 });
 
 el('waypointForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!pendingPinCoord) return;
   const name = (el('wpNameInput')?.value || '').trim();
   const kind = el('wpKindSelect')?.value || 'note';
   const note = (el('wpNoteInput')?.value || '').trim();
-  if (!name) return;
+  const x = Number(el('wpXInput')?.value ?? pendingPinCoord?.x ?? 0);
+  const y = Number(el('wpYInput')?.value ?? pendingPinCoord?.y ?? 319);
+  const z = Number(el('wpZInput')?.value ?? pendingPinCoord?.z ?? 0);
+  if (!name || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
   try {
-    const res = await api('/api/waypoints', {
-      method: 'POST',
-      body: JSON.stringify({ name, kind, x: pendingPinCoord.x, y: pendingPinCoord.y, z: pendingPinCoord.z, note }),
-    });
-    if (res.waypoint && !(state.waypoints || []).some((x) => x.id === res.waypoint.id)) {
-      state.waypoints = [...(state.waypoints || []), res.waypoint];
-      renderWaypoints();
-      if (activeTab === 'analytics') renderWaypointsList();
+    if (editingWaypointId !== null) {
+      const res = await api(`/api/waypoints/${editingWaypointId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name, kind, x, y, z, note }),
+      });
+      if (res.waypoint) {
+        state.waypoints = (state.waypoints || []).map((w) => (w.id === res.waypoint.id ? res.waypoint : w));
+        renderWaypoints();
+        if (activeTab === 'analytics') renderWaypointsList();
+      }
+      showToast(`Đã cập nhật "${name}"`);
+    } else {
+      const res = await api('/api/waypoints', {
+        method: 'POST',
+        body: JSON.stringify({ name, kind, x, y, z, note }),
+      });
+      if (res.waypoint && !(state.waypoints || []).some((x2) => x2.id === res.waypoint.id)) {
+        state.waypoints = [...(state.waypoints || []), res.waypoint];
+        renderWaypoints();
+        if (activeTab === 'analytics') renderWaypointsList();
+      }
+      showToast(`Đã ghim "${name}"`);
     }
     el('wpNameInput').value = '';
     el('wpNoteInput').value = '';
     el('waypointModal')?.classList.add('hidden');
     pendingPinCoord = null;
+    editingWaypointId = null;
     pinMode = false;
     syncToggleUi();
-    showToast(`Đã ghim "${name}"`);
   } catch (err) {
-    showToast(`Lỗi ghim: ${err.message}`);
+    showToast(`Lỗi lưu ghim: ${err.message}`);
+  }
+});
+
+function syncFilterChipRow(selector, attr, activeVal) {
+  document.querySelectorAll(`${selector} .btn-mini`).forEach((b) => {
+    b.classList.toggle('active', b.dataset[attr] === activeVal);
+  });
+}
+
+function drawBotSpeedChart(samples) {
+  const canvas = el('botHistoryChart');
+  if (!canvas) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cssW = canvas.clientWidth || 460;
+  const cssH = canvas.clientHeight || 92;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  const padL = 34;
+  const padR = 10;
+  const padT = 8;
+  const padB = 18;
+  const plotW = cssW - padL - padR;
+  const plotH = cssH - padT - padB;
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padL, padT + plotH);
+  ctx.lineTo(cssW - padR, padT + plotH);
+  ctx.stroke();
+
+  if (!Array.isArray(samples) || samples.length === 0) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px JetBrains Mono, monospace';
+    ctx.fillText('Đang chờ mẫu tốc độ...', padL + 8, padT + plotH / 2 + 4);
+    return;
+  }
+  const maxBpm = Math.max(100, ...samples.map((s) => Number(s.bpm || 0)));
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '10px JetBrains Mono, monospace';
+  ctx.fillText(fmt(maxBpm), 2, padT + 8);
+  ctx.fillText('0', 18, padT + plotH);
+
+  const pts = samples.map((s, i) => [
+    samples.length === 1 ? padL + plotW / 2 : padL + (i / (samples.length - 1)) * plotW,
+    padT + plotH - (Number(s.bpm || 0) / maxBpm) * plotH,
+  ]);
+  if (pts.length >= 2) {
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+    grad.addColorStop(0, 'rgba(34, 211, 238, 0.32)');
+    grad.addColorStop(1, 'rgba(34, 211, 238, 0.02)');
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], padT + plotH);
+    for (const [x, y] of pts) ctx.lineTo(x, y);
+    ctx.lineTo(pts[pts.length - 1][0], padT + plotH);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => { if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+  const last = pts[pts.length - 1];
+  ctx.beginPath();
+  ctx.arc(last[0], last[1], 2.8, 0, Math.PI * 2);
+  ctx.fillStyle = '#67e8f9';
+  ctx.fill();
+}
+
+function closeBotDetailModal() {
+  el('botDetailModal')?.classList.add('hidden');
+  detailBotName = '';
+  if (detailRefreshTimer) {
+    clearInterval(detailRefreshTimer);
+    detailRefreshTimer = null;
+  }
+}
+
+async function refreshBotDetail(name) {
+  const m = state.members.find((x) => x.name === name);
+  if (!m) return;
+  const t = getTele(m);
+  const online = isBotOnline(m);
+  if (el('botModalTitle')) el('botModalTitle').textContent = m.name;
+  const st = el('botModalStatus');
+  if (st) {
+    st.textContent = !online ? 'Offline' : (t.state_text || BOT_STATUS_LABEL[m.status] || m.status);
+    st.className = `status-pill ${!online ? 'todo' : (m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'done'))}`;
+  }
+  if (el('botModalCoords')) {
+    el('botModalCoords').textContent = m.pos_x != null
+      ? `Overworld: X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}  •  Nether: ${Math.round(m.pos_x / 8)}, ${Math.round(m.pos_z / 8)}  •  Khu: ${m.current_region || 'Ngoài vùng'}`
+      : 'Chưa có tọa độ';
+  }
+  const hpPct = t.hp !== undefined ? Math.max(0, Math.min(100, (Number(t.hp) / 20) * 100)) : 0;
+  const foodPct = t.food !== undefined ? Math.max(0, Math.min(100, (Number(t.food) / 20) * 100)) : 0;
+  const elyPct = t.elytra !== undefined && t.elytra >= 0 ? Math.max(0, Math.min(100, Number(t.elytra))) : 0;
+  if (el('botModalBars')) {
+    el('botModalBars').innerHTML = `
+      <div class="vital-bar-card"><div class="vital-bar-head"><span>HP</span><strong class="mono">${t.hp ?? '-'}/20</strong></div><div class="progress-track"><div class="progress-fill vital-fill-hp" style="width:${hpPct}%"></div></div></div>
+      <div class="vital-bar-card"><div class="vital-bar-head"><span>Food</span><strong class="mono">${t.food ?? '-'}/20</strong></div><div class="progress-track"><div class="progress-fill vital-fill-food" style="width:${foodPct}%"></div></div></div>
+      <div class="vital-bar-card"><div class="vital-bar-head"><span>Elytra</span><strong class="mono">${t.elytra !== undefined && t.elytra >= 0 ? t.elytra + '%' : '-'}</strong></div><div class="progress-track"><div class="progress-fill vital-fill-elytra" style="width:${elyPct}%"></div></div></div>
+    `;
+  }
+  const invLoose = Number(t.obs || 0) + Number(t.cry || 0);
+  const runEst = t.bpm > 0 && invLoose > 0 ? `~${Math.max(1, Math.round(invLoose / t.bpm))} phút` : '-';
+  if (el('botModalGrid')) {
+    el('botModalGrid').innerHTML = [
+      ['Tốc độ', `${fmt(t.bpm)} b/phút`],
+      ['Tổng build', fmt(m.total_built)],
+      ['Phiên này', t.session_placed !== undefined ? fmt(t.session_placed) : '-'],
+      ['Ping', t.ping !== undefined && t.ping >= 0 ? `${t.ping}ms` : '-'],
+      ['Obsidian túi', t.obs !== undefined ? fmt(t.obs) : '-'],
+      ['Crying túi', t.cry !== undefined ? fmt(t.cry) : '-'],
+      ['Shulker box', t.shulkers !== undefined ? fmt(t.shulkers) : '-'],
+      ['Ước lượng túi', runEst],
+      ['Pháo hoa', t.fireworks !== undefined ? fmt(t.fireworks) : '-'],
+      ['Egap', t.egaps !== undefined ? fmt(t.egaps) : '-'],
+      ['Totem', t.totems !== undefined ? fmt(t.totems) : '-'],
+      ['EChest', t.echests !== undefined ? fmt(t.echests) : '-'],
+    ].map(([k, v]) => `<div class="logi-item"><span>${esc(k)}</span><strong>${esc(String(v))}</strong></div>`).join('');
+  }
+  const botLogs = (state.logs || []).filter((l) => l.actor === m.name).slice(0, 6);
+  if (el('botModalLogs')) {
+    el('botModalLogs').innerHTML = botLogs.length === 0
+      ? '<div class="empty-state">Chưa có log riêng cho bot này.</div>'
+      : botLogs.map((l) => `<div class="mini-log-row"><span>${l.region_id ? `<strong>[${esc(l.region_id)}]</strong> ` : ''}${esc(l.detail)}</span><span class="mono">${esc(formatClock(l.created_at))}</span></div>`).join('');
+  }
+  try {
+    const res = await api(`/api/bot/${encodeURIComponent(m.name)}/history`);
+    if (detailBotName !== name) return;
+    if (el('botModalChartStats')) {
+      el('botModalChartStats').textContent = `TB ${fmt(res.stats?.avgBpm || 0)} • Đỉnh ${fmt(res.stats?.peakBpm || 0)} b/phút`;
+    }
+    drawBotSpeedChart(res.samples || []);
+  } catch {
+    drawBotSpeedChart([]);
+  }
+}
+
+function openBotDetail(name) {
+  detailBotName = name;
+  el('botDetailModal')?.classList.remove('hidden');
+  refreshBotDetail(name);
+  if (detailRefreshTimer) clearInterval(detailRefreshTimer);
+  detailRefreshTimer = setInterval(() => {
+    if (detailBotName) refreshBotDetail(detailBotName);
+  }, 10000);
+}
+
+el('botModalCloseBtn')?.addEventListener('click', closeBotDetailModal);
+el('botDetailModal')?.addEventListener('click', (e) => {
+  if (e.target === el('botDetailModal')) closeBotDetailModal();
+});
+el('botModalCopyOwBtn')?.addEventListener('click', () => {
+  const m = state.members.find((x) => x.name === detailBotName);
+  if (!m || m.pos_x == null) return;
+  copyText(`${m.pos_x} ${m.pos_y ?? 319} ${m.pos_z}`, `Đã copy tọa độ ${m.name}`);
+});
+el('botModalCopyNetherBtn')?.addEventListener('click', () => {
+  const m = state.members.find((x) => x.name === detailBotName);
+  if (!m || m.pos_x == null) return;
+  copyText(`${Math.round(m.pos_x / 8)} ${m.pos_y ?? 319} ${Math.round(m.pos_z / 8)}`, `Đã copy Nether ${m.name}`);
+});
+el('botModalFollowBtn')?.addEventListener('click', () => {
+  if (!detailBotName) return;
+  const target = detailBotName;
+  followBotEnabled = true;
+  closeBotDetailModal();
+  focusBotByName(target, Math.max(mapZoom, 2.5));
+});
+
+document.addEventListener('click', (e) => {
+  const detBtn = e.target.closest('[data-detail-bot]');
+  if (detBtn) {
+    e.stopPropagation();
+    openBotDetail(detBtn.dataset.detailBot);
+  }
+});
+
+document.querySelectorAll('#botStatusFilters .btn-mini').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    botStatusFilter = btn.dataset.bstatus || 'all';
+    syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
+    renderMembers();
+  });
+});
+
+document.querySelectorAll('#wpKindFilters .btn-mini').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    wpKindFilter = btn.dataset.wpkind || 'all';
+    syncFilterChipRow('#wpKindFilters', 'wpkind', wpKindFilter);
+    lastWpListSig = '';
+    renderWaypointsList();
+  });
+});
+
+document.querySelectorAll('#regionStatusFilters .btn-mini').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    regionStatusFilter = btn.dataset.rstatus || 'all';
+    syncFilterChipRow('#regionStatusFilters', 'rstatus', regionStatusFilter);
+    renderRegionsBreakdown();
+  });
+});
+
+el('regionSortSelect')?.addEventListener('change', (e) => {
+  regionSortMode = e.target.value || 'pct_desc';
+  renderRegionsBreakdown();
+});
+
+document.querySelectorAll('#logActionFilters .btn-mini').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    logActionFilter = btn.dataset.laction || '';
+    syncFilterChipRow('#logActionFilters', 'laction', logActionFilter);
+    renderLogs();
+  });
+});
+
+el('logSearchInput')?.addEventListener('input', (e) => {
+  logSearchQuery = (e.target.value || '').trim();
+  renderLogs();
+});
+
+el('jumpRegionBtn')?.addEventListener('click', () => {
+  const r = state.regions.find((x) => x.id === selectedId);
+  if (!r || !focusMapOnPos) return;
+  focusMapOnPos(r.center_x, r.center_z, Math.max(mapZoom, 2.0));
+});
+
+el('copyNetherBtn')?.addEventListener('click', async () => {
+  const r = state.regions.find((x) => x.id === selectedId);
+  if (!r) return;
+  const text = `${Math.round(r.center_x / 8)} ${r.y} ${Math.round(r.center_z / 8)}`;
+  const btn = el('copyNetherBtn');
+  const ok = await copyText(text, `Đã copy Nether tâm ${r.id}: ${text}`);
+  if (ok && btn) {
+    btn.textContent = 'Đã copy';
+    setTimeout(() => { btn.textContent = 'Nether'; }, 1200);
   }
 });
 
@@ -2287,7 +2785,7 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
   const ok = await copyText(text, `Đã copy tọa độ tâm ${r.id}: ${text}`);
   if (ok && btn) {
     btn.textContent = 'Đã copy';
-    setTimeout(() => { btn.textContent = 'Copy tọa độ'; }, 1200);
+    setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
   }
 });
 
@@ -2420,6 +2918,8 @@ document.addEventListener('keydown', (e) => {
     el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
     el('waypointModal')?.classList.add('hidden');
     pendingPinCoord = null;
+    editingWaypointId = null;
+    closeBotDetailModal();
     if (wpPendingDeleteId !== null) {
       wpPendingDeleteId = null;
       clearTimeout(wpPendingDeleteTimer);

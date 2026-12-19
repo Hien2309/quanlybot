@@ -221,6 +221,16 @@ export async function createDb({ dataDir }) {
         );
         return res.rows[0];
       },
+      async updateWaypoint(id, wp) {
+        const res = await pool.query(
+          `UPDATE waypoints
+           SET name = $1, kind = $2, x = $3, y = $4, z = $5, note = $6
+           WHERE id = $7
+           RETURNING *`,
+          [wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, id]
+        );
+        return res.rows[0] || null;
+      },
       async deleteWaypoint(id) {
         const res = await pool.query('DELETE FROM waypoints WHERE id = $1 RETURNING *', [id]);
         return res.rows[0] || null;
@@ -421,6 +431,14 @@ export async function createDb({ dataDir }) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING *`
       ).get(wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, wp.created_by, wp.created_at);
+    },
+    async updateWaypoint(id, wp) {
+      return sqlite.prepare(
+        `UPDATE waypoints
+         SET name = ?, kind = ?, x = ?, y = ?, z = ?, note = ?
+         WHERE id = ?
+         RETURNING *`
+      ).get(wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, id) || null;
     },
     async deleteWaypoint(id) {
       return sqlite.prepare('DELETE FROM waypoints WHERE id = ? RETURNING *').get(id) || null;

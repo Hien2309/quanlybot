@@ -196,6 +196,7 @@ function computeSummary() {
   let cryRemaining = 0;
   let doneRegions = 0;
   let activeRegions = 0;
+  const statusCounts = { todo: 0, in_progress: 0, review: 0, done: 0 };
 
   for (const r of regionsList) {
     const cappedPlaced = Math.min(r.placed_blocks, r.total_blocks);
@@ -206,6 +207,7 @@ function computeSummary() {
     const remRatio = r.total_blocks > 0 ? Math.max(0, (r.total_blocks - cappedPlaced) / r.total_blocks) : 0;
     obsRemaining += Math.round(r.obsidian * remRatio);
     cryRemaining += Math.round(r.crying_obsidian * remRatio);
+    if (statusCounts[r.status] !== undefined) statusCounts[r.status]++;
     if (r.status === 'done') doneRegions++;
     else if (r.status === 'in_progress' || r.status === 'review') activeRegions++;
   }
@@ -219,6 +221,14 @@ function computeSummary() {
   let totalCryCarried = 0;
   let totalShulkersCarried = 0;
   let totalFireworksCarried = 0;
+  let pingSum = 0;
+  let pingCnt = 0;
+  let elytraSum = 0;
+  let elytraCnt = 0;
+  let minElytra = null;
+  let hpSum = 0;
+  let hpCnt = 0;
+  let lowSupplyBots = 0;
 
   for (const m of membersMap.values()) {
     if (!isBotOnlineServer(m, nowMs)) continue;
@@ -228,10 +238,41 @@ function computeSummary() {
     totalBpm += getTelemetryNum(m, 'bpm', 'speedBpm');
     totalObsCarried += getTelemetryNum(m, 'obs');
     totalCryCarried += getTelemetryNum(m, 'cry');
-    totalShulkersCarried += getTelemetryNum(m, 'shulkers');
-    totalFireworksCarried += getTelemetryNum(m, 'fireworks', 'fw');
+    const sh = getTelemetryNum(m, 'shulkers');
+    const fw = getTelemetryNum(m, 'fireworks', 'fw');
+    totalShulkersCarried += sh;
+    totalFireworksCarried += fw;
+    const t = m.telemetry || {};
+    if (t.ping !== undefined && Number.isFinite(Number(t.ping)) && Number(t.ping) >= 0) {
+      pingSum += Number(t.ping);
+      pingCnt++;
+    }
+    const ely = t.elytra !== undefined ? Number(t.elytra) : (t.elytraPct !== undefined ? Number(t.elytraPct) : NaN);
+    if (Number.isFinite(ely) && ely >= 0) {
+      elytraSum += ely;
+      elytraCnt++;
+      if (minElytra === null || ely < minElytra) minElytra = Math.round(ely);
+    }
+    if (t.hp !== undefined && Number.isFinite(Number(t.hp)) && Number(t.hp) > 0) {
+      hpSum += Number(t.hp);
+      hpCnt++;
+    }
+    const totems = t.totems !== undefined ? Number(t.totems) : NaN;
+    const echests = t.echests !== undefined ? Number(t.echests) : NaN;
+    const egaps = t.egaps !== undefined ? Number(t.egaps) : (t.egap !== undefined ? Number(t.egap) : NaN);
+    if ((Number.isFinite(totems) && totems === 0)
+      || (Number.isFinite(echests) && echests === 0)
+      || (t.shulkers !== undefined && sh <= 1)
+      || (t.fireworks !== undefined && fw < 16)
+      || (Number.isFinite(egaps) && egaps <= 2)
+      || (Number.isFinite(ely) && ely >= 0 && ely <= 20)
+      || (t.hp !== undefined && Number(t.hp) > 0 && Number(t.hp) <= 10)) {
+      lowSupplyBots++;
+    }
   }
 
+  const obsPlaced = Math.max(0, totalObs - obsRemaining);
+  const cryPlaced = Math.max(0, totalCry - cryRemaining);
   const remainingBlocks = Math.max(0, totalBlocks - placedBlocks);
   const roundedBpm = Math.round(totalBpm);
   const etaMinutes = roundedBpm > 0 && remainingBlocks > 0
@@ -245,8 +286,12 @@ function computeSummary() {
     percent: totalBlocks > 0 ? Number(((placedBlocks / totalBlocks) * 100).toFixed(2)) : 0,
     totalObs,
     totalCry,
+    obsPlaced,
+    cryPlaced,
     obsRemaining,
     cryRemaining,
+    obsPercent: totalObs > 0 ? Number(((obsPlaced / totalObs) * 100).toFixed(2)) : 0,
+    cryPercent: totalCry > 0 ? Number(((cryPlaced / totalCry) * 100).toFixed(2)) : 0,
     obsShulkersTotal: Math.ceil(totalObs / 1728),
     cryShulkersTotal: Math.ceil(totalCry / 1728),
     obsShulkersRemaining: Math.ceil(obsRemaining / 1728),
@@ -254,6 +299,7 @@ function computeSummary() {
     doneRegions,
     activeRegions,
     totalRegions: regionsList.length,
+    statusCounts,
     onlineBots,
     buildingBots,
     refillingBots,
@@ -263,11 +309,18 @@ function computeSummary() {
     totalCryCarried,
     totalShulkersCarried,
     totalFireworksCarried,
+    avgPing: pingCnt > 0 ? Math.round(pingSum / pingCnt) : null,
+    avgElytra: elytraCnt > 0 ? Math.round(elytraSum / elytraCnt) : null,
+    minElytra,
+    avgHp: hpCnt > 0 ? Number((hpSum / hpCnt).toFixed(1)) : null,
+    lowSupplyBots,
     builtCellsCount: builtCellMap.size,
   };
 }
 
 let speedHistory = [];
+const botHistoryMap = new Map();
+const BOT_HISTORY_MAX = 60;
 let lastDbSnapshotMs = 0;
 let lastPruneMs = 0;
 const discordAlertCooldowns = new Map();
@@ -435,6 +488,27 @@ function recordSpeedSample() {
     speedHistory.shift();
   }
   const nowMs = Date.now();
+  for (const m of membersMap.values()) {
+    if (!isBotOnlineServer(m, nowMs)) continue;
+    const t = m.telemetry || {};
+    let arr = botHistoryMap.get(m.name);
+    if (!arr) {
+      arr = [];
+      botHistoryMap.set(m.name, arr);
+    }
+    arr.push({
+      ts: sample.ts,
+      bpm: Math.round(getTelemetryNum(m, 'bpm', 'speedBpm')),
+      obs: Math.round(getTelemetryNum(m, 'obs')),
+      cry: Math.round(getTelemetryNum(m, 'cry')),
+      hp: t.hp !== undefined && Number.isFinite(Number(t.hp)) ? Number(t.hp) : null,
+      elytra: t.elytra !== undefined ? Number(t.elytra) : (t.elytraPct !== undefined ? Number(t.elytraPct) : null),
+      ping: t.ping !== undefined && Number.isFinite(Number(t.ping)) ? Number(t.ping) : null,
+      status: m.status,
+      region: m.current_region || '',
+    });
+    if (arr.length > BOT_HISTORY_MAX) arr.shift();
+  }
   if (nowMs - lastDbSnapshotMs >= SNAPSHOT_INTERVAL_MS && typeof db.insertSnapshot === 'function') {
     lastDbSnapshotMs = nowMs;
     longSnapshots.push(sample);
@@ -1022,6 +1096,50 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, buildHistoryResponse(url.searchParams.get('range') || '10m'), req);
     }
 
+    if (method === 'GET' && pathname.startsWith('/api/bot/') && pathname.endsWith('/history')) {
+      const rawName = pathname.slice('/api/bot/'.length, -'/history'.length);
+      const botName = safeDecodeSegment(rawName);
+      if (!botName) return sendJson(res, 400, { error: 'Invalid bot name' });
+      const member = membersMap.get(botName) || null;
+      const samples = botHistoryMap.get(botName) || [];
+      let sumBpm = 0;
+      let peakBpm = 0;
+      for (const s of samples) {
+        sumBpm += Number(s.bpm || 0);
+        if (Number(s.bpm || 0) > peakBpm) peakBpm = Number(s.bpm || 0);
+      }
+      return sendJson(res, 200, {
+        name: botName,
+        online: member ? isBotOnlineServer(member) : false,
+        member,
+        samples,
+        stats: {
+          avgBpm: samples.length > 0 ? Math.round(sumBpm / samples.length) : 0,
+          peakBpm,
+          count: samples.length,
+        },
+      }, req);
+    }
+
+    if (method === 'GET' && pathname === '/api/logs') {
+      const actionFilter = (url.searchParams.get('action') || '').trim().toUpperCase();
+      const actorFilter = (url.searchParams.get('actor') || '').trim().toLowerCase();
+      const regionFilter = (url.searchParams.get('region') || '').trim().toUpperCase();
+      const qFilter = (url.searchParams.get('q') || '').trim().toLowerCase();
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 100));
+      const filtered = logsCache.filter((l) => {
+        if (actionFilter && !String(l.action || '').toUpperCase().startsWith(actionFilter)) return false;
+        if (actorFilter && !String(l.actor || '').toLowerCase().includes(actorFilter)) return false;
+        if (regionFilter && String(l.region_id || '').toUpperCase() !== regionFilter) return false;
+        if (qFilter) {
+          const hay = `${l.actor || ''} ${l.action || ''} ${l.region_id || ''} ${l.detail || ''}`.toLowerCase();
+          if (!hay.includes(qFilter)) return false;
+        }
+        return true;
+      }).slice(0, limit);
+      return sendJson(res, 200, { logs: filtered, total: logsCache.length }, req);
+    }
+
     if (method === 'GET' && pathname === '/api/waypoints') {
       return sendJson(res, 200, { waypoints: waypointsCache }, req);
     }
@@ -1068,6 +1186,49 @@ const server = http.createServer(async (req, res) => {
       await addLog(createdBy, 'WAYPOINT_ADD', detectRegionFast(rx, rz), `Ghim ${name} (${rx}, ${ry}, ${rz})`);
       broadcastSync('waypoint', { waypoints: waypointsCache });
       return sendJson(res, 200, { ok: true, waypoint: wp });
+    }
+
+    if (method === 'PATCH' && pathname.startsWith('/api/waypoints/')) {
+      const id = Number(pathname.slice('/api/waypoints/'.length));
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid waypoint id' });
+      const existing = waypointsCache.find((w) => w.id === id);
+      if (!existing) return sendJson(res, 404, { error: 'Waypoint not found' });
+      const body = await readJsonBody(req);
+      const name = body.name !== undefined ? String(body.name || '').trim().slice(0, 48) : existing.name;
+      const validKinds = new Set(['stash', 'echest', 'landing', 'note']);
+      const kind = body.kind !== undefined
+        ? (validKinds.has(String(body.kind || '').toLowerCase()) ? String(body.kind).toLowerCase() : existing.kind)
+        : existing.kind;
+      const x = body.x !== undefined ? Number(body.x) : existing.x;
+      const y = body.y !== undefined ? Number(body.y) : existing.y;
+      const z = body.z !== undefined ? Number(body.z) : existing.z;
+      const note = body.note !== undefined ? String(body.note || '').trim().slice(0, 160) : existing.note;
+      if (!name || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+        return sendJson(res, 400, { error: 'Name and valid X/Y/Z coordinates are required' });
+      }
+      const rx = Math.round(x);
+      const ry = Math.max(-64, Math.min(384, Math.round(y)));
+      const rz = Math.round(z);
+      if (Math.abs(rx) > 30000000 || Math.abs(rz) > 30000000) {
+        return sendJson(res, 400, { error: 'Coordinates out of range' });
+      }
+      const saved = await db.updateWaypoint(id, { name, kind, x: rx, y: ry, z: rz, note });
+      if (!saved) return sendJson(res, 404, { error: 'Waypoint not found' });
+      const updated = {
+        id: Number(saved.id),
+        name: saved.name,
+        kind: saved.kind,
+        x: Number(saved.x),
+        y: Number(saved.y),
+        z: Number(saved.z),
+        note: saved.note || '',
+        created_by: saved.created_by || existing.created_by,
+        created_at: saved.created_at || existing.created_at,
+      };
+      waypointsCache = waypointsCache.map((w) => (w.id === id ? updated : w));
+      await addLog('Manager', 'WAYPOINT_EDIT', detectRegionFast(rx, rz), `Sửa ghim ${name} (${rx}, ${ry}, ${rz})`);
+      broadcastSync('waypoint', { waypoints: waypointsCache });
+      return sendJson(res, 200, { ok: true, waypoint: updated });
     }
 
     if (method === 'DELETE' && pathname.startsWith('/api/waypoints/')) {
@@ -1267,6 +1428,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (targetName) {
         seenOnlineBotsForAlert.delete(targetName);
+        botHistoryMap.delete(targetName);
         for (const k of discordAlertCooldowns.keys()) {
           if (k.startsWith(`${targetName}:`)) discordAlertCooldowns.delete(k);
         }

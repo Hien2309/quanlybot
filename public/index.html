@@ -8,8 +8,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="preload" as="image" href="/logo-preview.png?v=5" />
-  <link rel="stylesheet" href="/styles.css?v=5" />
+  <link rel="preload" as="image" href="/logo-preview.png?v=6" />
+  <link rel="stylesheet" href="/styles.css?v=6" />
 </head>
 <body>
   <header class="topbar">
@@ -118,7 +118,7 @@
 
       <div class="map-stage" id="mapStage">
         <div class="map-viewport" id="mapViewport">
-          <img src="/logo-preview.png?v=5" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
+          <img src="/logo-preview.png?v=6" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
           <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
           <canvas id="heatCanvas" width="704" height="464" class="built-canvas"></canvas>
           <canvas id="trailCanvas" width="704" height="464" class="built-canvas"></canvas>
@@ -137,7 +137,9 @@
         <div class="panel-header">
           <h2 id="inspTitle">Chọn 1 khu vực</h2>
           <div class="header-right">
-            <button type="button" class="btn-chip hidden" id="copyCoordBtn" title="Copy tọa độ tâm X Y Z">Copy tọa độ</button>
+            <button type="button" class="btn-chip hidden" id="jumpRegionBtn" title="Phóng to bản đồ tới tâm khu này">Tới khu</button>
+            <button type="button" class="btn-chip hidden" id="copyNetherBtn" title="Copy tọa độ Nether (÷8)">Nether</button>
+            <button type="button" class="btn-chip hidden" id="copyCoordBtn" title="Copy tọa độ tâm X Y Z">Copy</button>
             <span class="status-pill" id="inspStatusBadge">-</span>
           </div>
         </div>
@@ -145,8 +147,10 @@
         <div id="inspBody" class="insp-body hidden">
           <div class="info-tile mono" id="inspCoords"></div>
           <div class="mat-grid" id="inspMats"></div>
+          <div class="mat-ratio-wrap" id="inspRatioBar"></div>
           <div class="info-tile" id="inspProgressBox"></div>
           <div class="warn-box hidden" id="inspNoteBanner"></div>
+          <div class="insp-logs hidden" id="inspLogsBox"></div>
           <form id="regionQuickForm" class="quick-region-form">
             <select id="inspStatusSelect" title="Trạng thái khu vực">
               <option value="todo">Chưa làm</option>
@@ -170,12 +174,20 @@
 
         <div class="tab-pane active" id="tab-team">
           <div class="fleet-strip hidden" id="fleetStrip"></div>
+          <div class="chip-filter-row" id="botStatusFilters">
+            <button type="button" class="btn-mini active" data-bstatus="all">Tất cả</button>
+            <button type="button" class="btn-mini" data-bstatus="online">Online</button>
+            <button type="button" class="btn-mini" data-bstatus="building">Build</button>
+            <button type="button" class="btn-mini" data-bstatus="refilling">Refill</button>
+            <button type="button" class="btn-mini" data-bstatus="warn">Cảnh báo</button>
+          </div>
           <div class="team-filter-row">
             <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc mã khu (VD: R1C3)..." aria-label="Tìm bot" />
             <select id="botSortSelect" class="sort-select" aria-label="Sắp xếp bot">
               <option value="built">Tổng build</option>
               <option value="bpm">Tốc độ</option>
               <option value="name">Tên A–Z</option>
+              <option value="hp">HP thấp trước</option>
             </select>
             <button type="button" class="btn-chip" id="onlineOnlyBtn" aria-pressed="false" title="Chỉ hiển thị các bot đang online">Online</button>
           </div>
@@ -200,6 +212,19 @@
           </div>
 
           <div class="analytics-card">
+            <div class="analytics-head">
+              <strong>Tỷ lệ Obsidian / Crying Obs</strong>
+              <span class="item-sub">Ước tính theo tiến độ khu</span>
+            </div>
+            <div id="materialBreakdownBox"></div>
+          </div>
+
+          <div class="analytics-card">
+            <strong>Sức khỏe & sẵn sàng đội bot</strong>
+            <div class="readiness-grid" id="fleetReadinessBox"></div>
+          </div>
+
+          <div class="analytics-card">
             <strong>Dự trù hậu cần còn lại</strong>
             <div class="logistics-grid" id="logisticsBox"></div>
           </div>
@@ -217,17 +242,49 @@
           <div class="analytics-card">
             <div class="analytics-head">
               <strong>Điểm ghim chung (<span id="cntWaypoints">0</span>)</strong>
-              <span class="item-sub">Nhấn tên để tới</span>
+              <div class="range-pills" id="wpKindFilters">
+                <button type="button" class="btn-mini active" data-wpkind="all">Tất cả</button>
+                <button type="button" class="btn-mini" data-wpkind="stash">Stash</button>
+                <button type="button" class="btn-mini" data-wpkind="landing">Landing</button>
+                <button type="button" class="btn-mini" data-wpkind="echest">EChest</button>
+              </div>
             </div>
             <div class="wp-list" id="waypointsList"></div>
           </div>
         </div>
 
         <div class="tab-pane" id="tab-regions">
+          <div class="chip-filter-row" id="regionStatusFilters">
+            <button type="button" class="btn-mini active" data-rstatus="all">Tất cả</button>
+            <button type="button" class="btn-mini" data-rstatus="todo">Chưa làm</button>
+            <button type="button" class="btn-mini" data-rstatus="in_progress">Đang build</button>
+            <button type="button" class="btn-mini" data-rstatus="review">Chờ duyệt</button>
+            <button type="button" class="btn-mini" data-rstatus="done">Xong</button>
+          </div>
+          <div class="sub-toolbar">
+            <span class="item-sub" id="regionsCountLabel">16 / 16 khu vực</span>
+            <select id="regionSortSelect" class="sort-select" aria-label="Sắp xếp khu vực">
+              <option value="pct_desc">% cao → thấp</option>
+              <option value="pct_asc">% thấp → cao</option>
+              <option value="rem_desc">Còn lại nhiều</option>
+              <option value="total_desc">Tổng block lớn</option>
+              <option value="id">Mã khu (R1C1→R4C4)</option>
+            </select>
+          </div>
           <div class="list-box" id="regionsBreakdownList"></div>
         </div>
 
         <div class="tab-pane" id="tab-logs">
+          <div class="chip-filter-row" id="logActionFilters">
+            <button type="button" class="btn-mini active" data-laction="">Tất cả</button>
+            <button type="button" class="btn-mini" data-laction="REGION_">Khu vực</button>
+            <button type="button" class="btn-mini" data-laction="WAYPOINT_">Ghim</button>
+            <button type="button" class="btn-mini" data-laction="MEMBER_">Đội bot</button>
+            <button type="button" class="btn-mini" data-laction="SUPPLY_">Khác</button>
+          </div>
+          <div class="sub-toolbar">
+            <input type="text" id="logSearchInput" class="search-input" placeholder="Lọc tên, khu (R1C1), nội dung..." aria-label="Lọc nhật ký" />
+          </div>
           <div class="list-box" id="logsList"></div>
         </div>
       </section>
@@ -241,6 +298,11 @@
         <button type="button" class="btn-mini" id="wpCancelBtn">Đóng</button>
       </div>
       <div class="info-tile mono" id="wpCoordPreview">X: 0, Y: 319, Z: 0</div>
+      <div class="wp-coord-grid">
+        <label class="coord-field"><span>X</span><input type="number" id="wpXInput" min="-30000000" max="30000000" required /></label>
+        <label class="coord-field"><span>Y</span><input type="number" id="wpYInput" min="-64" max="384" required /></label>
+        <label class="coord-field"><span>Z</span><input type="number" id="wpZInput" min="-30000000" max="30000000" required /></label>
+      </div>
       <input type="text" id="wpNameInput" placeholder="Tên điểm (VD: Stash Bắc, EChest R2)..." maxlength="48" required />
       <select id="wpKindSelect" aria-label="Loại điểm ghim">
         <option value="stash">Stash (Kho chính)</option>
@@ -250,12 +312,43 @@
       </select>
       <input type="text" id="wpNoteInput" placeholder="Ghi chú ngắn (tùy chọn)..." maxlength="160" />
       <div class="wp-modal-actions">
-        <button type="submit" class="btn-primary">Lưu điểm ghim</button>
+        <button type="submit" class="btn-primary" id="wpSubmitBtn">Lưu điểm ghim</button>
       </div>
     </form>
   </div>
 
+  <div class="modal-backdrop hidden" id="botDetailModal" role="dialog" aria-modal="true" aria-labelledby="botModalTitle">
+    <div class="wp-modal bot-detail-modal">
+      <div class="panel-header">
+        <div class="bot-modal-heading">
+          <h2 id="botModalTitle">Chi tiết bot</h2>
+          <span class="status-pill" id="botModalStatus">-</span>
+        </div>
+        <button type="button" class="btn-mini" id="botModalCloseBtn">Đóng</button>
+      </div>
+      <div class="info-tile mono" id="botModalCoords">-</div>
+      <div class="bot-modal-bars" id="botModalBars"></div>
+      <div class="bot-detail-grid" id="botModalGrid"></div>
+      <div class="analytics-card bot-modal-chart-card">
+        <div class="analytics-head">
+          <strong>Tốc độ bot gần đây (10 phút)</strong>
+          <span class="item-sub mono" id="botModalChartStats">-</span>
+        </div>
+        <canvas id="botHistoryChart" width="460" height="96" class="history-canvas bot-history-canvas"></canvas>
+      </div>
+      <div class="analytics-card bot-modal-logs-card">
+        <strong>Hoạt động gần đây</strong>
+        <div class="insp-logs-inner" id="botModalLogs"></div>
+      </div>
+      <div class="bot-modal-actions">
+        <button type="button" class="btn-chip" id="botModalCopyOwBtn">Copy Overworld</button>
+        <button type="button" class="btn-chip" id="botModalCopyNetherBtn">Copy Nether</button>
+        <button type="button" class="btn-primary" id="botModalFollowBtn">Theo dõi trên bản đồ</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=5" defer></script>
+  <script src="/app.js?v=6" defer></script>
 </body>
 </html>
