@@ -101,13 +101,21 @@ let replayActive = false;
 let replayPlaying = false;
 let replayLoading = false;
 let replayData = null;
+let replayDataRaw = null;
 let replayIndex = 0;
 let replayDrawnIndex = 0;
 let replayBuilderFilter = '';
-let replayOnlyTimed = false;
-let replayMode = 'cells';
+let replayWindow = 'timed';
+let replayOnlyTimed = true;
+let replayMode = 'time';
+let replaySkipGaps = true;
 let replayColorMode = 'map';
 let replayCurrentTsMs = 0;
+let replaySkipNotice = '';
+let replaySkipNoticeUntil = 0;
+let replayHistBins = [];
+let replaySnapshots24h = [];
+let replaySnapshotsFetchedAt = 0;
 let replayDrawnColorMode = 'map';
 let replayRafId = null;
 let replayLastFrameMs = 0;
@@ -126,11 +134,12 @@ const REPLAY_CELL_SPEEDS = [
   ['4000', '200× (4000/s)'],
 ];
 const REPLAY_TIME_SPEEDS = [
+  ['1', '1× (thực)'],
+  ['10', '10× (10s/s)'],
   ['60', '60× (1p/s)'],
   ['300', '300× (5p/s)'],
-  ['1800', '1800× (30p/s)'],
-  ['7200', '7200× (2g/s)'],
-  ['28800', '28800× (8g/s)'],
+  ['900', '900× (15p/s)'],
+  ['3600', '3600× (1g/s)'],
 ];
 let lastHeatFrameMs = 0;
 let analyticsThrottleTimer = null;
@@ -3403,6 +3412,35 @@ function formatReplayTs(tsMs) {
   return new Date(tsMs).toLocaleString('vi-VN', { hour12: false });
 }
 
+function formatReplayShortTime(tsMs) {
+  if (!tsMs || tsMs <= 0) return '-';
+  const d = new Date(tsMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  return `${hh}:${mm}:${ss} ${dd}/${mo}`;
+}
+
+function formatGapShort(ms) {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m < 60) return s > 0 ? `${m}p ${s}s` : `${m}p`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `${h}g ${rm}p` : `${h}g`;
+}
+
+function toLocalDatetimeValue(tsMs) {
+  if (!tsMs || tsMs <= 0) return '';
+  const d = new Date(tsMs);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function getReplayBotColor(bIdx) {
   if (!bIdx || bIdx <= 0) return REPLAY_LEGACY_COLOR;
   return REPLAY_BOT_COLORS[(bIdx - 1) % REPLAY_BOT_COLORS.length];
@@ -3427,6 +3465,24 @@ function pixelToWorldCenter(px, pz) {
   };
 }
 
+function countBurstAt(clamped) {
+  if (!replayData || clamped <= 0) return 0;
+  const frames = replayData.frames || [];
+  const targetTs = frames[(clamped - 1) * 4 + 2];
+  if (!targetTs || targetTs <= 0) return 0;
+  let cnt = 1;
+  for (let i = clamped - 2; i >= 0 && cnt < 200; i--) {
+    if (frames[i * 4 + 2] === targetTs) cnt++;
+    else break;
+  }
+  const total = replayData.total || 0;
+  for (let i = clamped; i < total && cnt < 200; i++) {
+    if (frames[i * 4 + 2] === targetTs) cnt++;
+    else break;
+  }
+  return cnt;
+}
+
 function computeReplayInstantRate(clamped) {
   if (!replayData || clamped < 2) return 0;
   const frames = replayData.frames || [];
@@ -3447,6 +3503,65 @@ function computeReplayInstantRate(clamped) {
   return Math.round(count / spanMin);
 }
 
+function lookupSnapshotAt(tsMs) {
+  if (!tsMs || tsMs <= 0 || replaySnapshots24h.length === 0) return null;
+  let lo = 0;
+  let hi = replaySnapshots24h.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (replaySnapshots24h[mid].ms < tsMs) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = replaySnapshots24h[lo];
+  if (lo > 0) {
+    const prev = replaySnapshots24h[lo - 1];
+    if (Math.abs(prev.ms - tsMs) < Math.abs(best.ms - tsMs)) best = prev;
+  }
+  return Math.abs(best.ms - tsMs) <= 10 * 60 * 1000 ? best : null;
+}
+
+async function ensureReplaySnapshots() {
+  const now = Date.now();
+  if (replaySnapshots24h.length > 0 && now - replaySnapshotsFetchedAt < 10 * 60 * 1000) return;
+  try {
+    const res = await api('/api/history?range=24h', { timeoutMs: 10000 });
+    const list = Array.isArray(res?.samples) ? res.samples : [];
+    const parsed = [];
+    for (const s of list) {
+      const ms = Date.parse(s.ts || '');
+      if (!Number.isNaN(ms) && ms > 0) {
+        parsed.push({ ms, bpm: Number(s.bpm || 0), online: Number(s.online || 0), placed: Number(s.placed || 0) });
+      }
+    }
+    parsed.sort((a, b) => a.ms - b.ms);
+    replaySnapshots24h = parsed;
+    replaySnapshotsFetchedAt = now;
+    if (replayActive && replayData) {
+      renderReplayFrame(replayIndex, -1);
+    }
+  } catch {}
+}
+
+function countCellsUpToTime(targetTsMs) {
+  const frames = replayData?.frames || [];
+  const total = replayData?.total || 0;
+  const timedStart = replayData?.timed_start_idx ?? -1;
+  if (timedStart < 0 || total === 0) return 0;
+  let lo = timedStart;
+  let hi = total;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const ts = frames[mid * 4 + 2];
+    if (ts <= 0 || ts <= targetTsMs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function isTimeScrubActive() {
+  return Boolean(replayMode === 'time' && replayData && replayData.first_ts && replayData.last_ts && replayData.last_ts > replayData.first_ts);
+}
+
 function syncReplaySpeedOptions() {
   const sel = el('replaySpeedSelect');
   if (!sel) return;
@@ -3456,23 +3571,48 @@ function syncReplaySpeedOptions() {
   if (opts.some(([v]) => v === curVal)) {
     sel.value = curVal;
   } else {
-    sel.value = replayMode === 'time' ? '1800' : '400';
+    sel.value = replayMode === 'time' ? '300' : '400';
   }
+}
+
+function syncReplayWindowPills() {
+  document.querySelectorAll('#replayWindowPills .btn-mini').forEach((b) => {
+    b.classList.toggle('active', b.dataset.rwin === replayWindow);
+  });
+}
+
+function syncReplayJumpBounds() {
+  const inp = el('replayJumpInput');
+  if (!inp) return;
+  const src = replayDataRaw || replayData;
+  if (!src || !src.first_ts || !src.last_ts) {
+    inp.disabled = true;
+    inp.value = '';
+    return;
+  }
+  inp.disabled = false;
+  inp.min = toLocalDatetimeValue(src.first_ts);
+  inp.max = toLocalDatetimeValue(src.last_ts);
 }
 
 function updateReplayNewBadge() {
   const btn = el('replayRefreshBtn');
   if (!btn) return;
-  const hasNew = Boolean(replayData && lastCellsVersion > (replayData.cells_version || 0));
+  const refVer = replayDataRaw?.cells_version ?? replayData?.cells_version ?? 0;
+  const hasNew = Boolean(replayData && lastCellsVersion > refVer);
   btn.classList.toggle('has-new', hasNew);
   btn.title = hasNew
-    ? `Có dữ liệu mới (phiên bản ${lastCellsVersion} > ${replayData.cells_version}) — nhấn để tải lại`
+    ? `Có dữ liệu mới (phiên bản ${lastCellsVersion} > ${refVer}) — nhấn để tải lại`
     : 'Tải lại dữ liệu replay mới nhất';
 }
 
 function updateReplayTimedMarker() {
   const marker = el('replayTimedMarker');
   if (!marker) return;
+  if (isTimeScrubActive()) {
+    marker.classList.add('hidden');
+    return;
+  }
   const total = replayData?.total || 0;
   const startIdx = replayData?.timed_start_idx ?? -1;
   if (total <= 0 || startIdx <= 0 || startIdx >= total) {
@@ -3485,6 +3625,193 @@ function updateReplayTimedMarker() {
   marker.classList.remove('hidden');
 }
 
+function renderReplayHistogram() {
+  const canvas = el('replayHistCanvas');
+  const startEl = el('replayRangeStart');
+  const midEl = el('replayRangeMid');
+  const endEl = el('replayRangeEnd');
+  if (!canvas || !replayData) return;
+
+  const w = canvas.clientWidth || 720;
+  const h = 26;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const total = replayData.total || 0;
+  const frames = replayData.frames || [];
+  const timeMode = isTimeScrubActive();
+  const numBins = 120;
+  const bins = new Array(numBins);
+  for (let i = 0; i < numBins; i++) bins[i] = { timed: 0, legacy: 0, ts0: 0, ts1: 0, idx0: 0 };
+
+  if (total === 0) {
+    replayHistBins = [];
+    if (startEl) startEl.textContent = '-';
+    if (midEl) midEl.textContent = '';
+    if (endEl) endEl.textContent = '-';
+    return;
+  }
+
+  let maxCount = 1;
+  if (timeMode) {
+    const t0 = replayData.first_ts;
+    const span = Math.max(1, replayData.last_ts - t0);
+    for (let i = 0; i < numBins; i++) {
+      bins[i].ts0 = t0 + (i / numBins) * span;
+      bins[i].ts1 = t0 + ((i + 1) / numBins) * span;
+    }
+    const startIdx = Math.max(0, replayData.timed_start_idx ?? 0);
+    for (let i = startIdx; i < total; i++) {
+      const ts = frames[i * 4 + 2];
+      if (ts <= 0) continue;
+      const bi = Math.min(numBins - 1, Math.max(0, Math.floor(((ts - t0) / span) * numBins)));
+      bins[bi].timed++;
+      if (bins[bi].timed > maxCount) maxCount = bins[bi].timed;
+    }
+    if (startEl) startEl.textContent = formatReplayShortTime(t0);
+    if (midEl) midEl.textContent = `Khung ${formatGapShort(span)} • ${fmt(replayData.filtered_timed_count ?? total)} ô có giờ`;
+    if (endEl) endEl.textContent = formatReplayShortTime(replayData.last_ts);
+  } else {
+    for (let i = 0; i < numBins; i++) {
+      bins[i].idx0 = Math.floor((i / numBins) * total);
+    }
+    for (let i = 0; i < total; i++) {
+      const ts = frames[i * 4 + 2];
+      const bi = Math.min(numBins - 1, Math.floor((i / total) * numBins));
+      if (ts > 0) bins[bi].timed++;
+      else bins[bi].legacy++;
+      const sum = bins[bi].timed + bins[bi].legacy;
+      if (sum > maxCount) maxCount = sum;
+    }
+    if (startEl) startEl.textContent = `Ô #1`;
+    if (midEl) {
+      const fl = replayData.filtered_legacy_count ?? 0;
+      const ft = replayData.filtered_timed_count ?? 0;
+      midEl.textContent = `Ô cũ: ${fmt(fl)} • Có giờ: ${fmt(ft)}`;
+    }
+    if (endEl) endEl.textContent = `Ô #${fmt(total)}`;
+  }
+
+  replayHistBins = bins;
+  const bw = w / numBins;
+  for (let i = 0; i < numBins; i++) {
+    const b = bins[i];
+    const sum = b.timed + b.legacy;
+    if (sum === 0) continue;
+    const bh = Math.max(2, Math.round((sum / maxCount) * (h - 3)));
+    const x = i * bw;
+    if (b.legacy > 0 && b.timed === 0) ctx.fillStyle = 'rgba(245, 158, 11, 0.55)';
+    else if (b.legacy > 0 && b.timed > 0) ctx.fillStyle = 'rgba(192, 132, 252, 0.72)';
+    else ctx.fillStyle = 'rgba(34, 211, 238, 0.75)';
+    ctx.fillRect(x, h - bh, Math.max(1, bw - 0.8), bh);
+  }
+}
+
+function buildSlicedReplayView(raw) {
+  if (!raw) return null;
+  const totalRaw = raw.total || 0;
+  const framesRaw = raw.frames || [];
+  const hasTimed = (raw.timed_start_idx ?? -1) >= 0 && raw.last_ts > 0;
+  if (!hasTimed && replayWindow !== 'all') {
+    replayWindow = 'all';
+    replayOnlyTimed = false;
+    replayMode = 'cells';
+    syncReplayWindowPills();
+    syncReplaySpeedOptions();
+  }
+  let sliceStart = 0;
+  let sliceEnd = totalRaw;
+  if (replayWindow === 'timed' && hasTimed) {
+    sliceStart = raw.timed_start_idx;
+  } else if ((replayWindow === '1h' || replayWindow === '3h' || replayWindow === '6h') && hasTimed) {
+    const winMs = replayWindow === '1h' ? 3600000 : (replayWindow === '3h' ? 3 * 3600000 : 6 * 3600000);
+    const cutoff = raw.last_ts - winMs;
+    let lo = raw.timed_start_idx;
+    let hi = totalRaw;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const ts = framesRaw[mid * 4 + 2];
+      if (ts > 0 && ts < cutoff) lo = mid + 1;
+      else hi = mid;
+    }
+    sliceStart = lo;
+  }
+
+  if (sliceStart === 0 && sliceEnd === totalRaw) {
+    return raw;
+  }
+
+  const slicedFrames = framesRaw.slice(sliceStart * 4, sliceEnd * 4);
+  const slicedTotal = slicedFrames.length / 4;
+  let firstTs = 0;
+  let lastTs = 0;
+  let timedStartIdx = -1;
+  let fTimed = 0;
+  let fLegacy = 0;
+  const fCounts = {};
+  const builders = raw.builders || [''];
+  for (let i = 0; i < slicedTotal; i++) {
+    const base = i * 4;
+    const ts = slicedFrames[base + 2];
+    const bIdx = slicedFrames[base + 3];
+    if (ts > 0) {
+      fTimed++;
+      if (timedStartIdx === -1) timedStartIdx = i;
+      if (firstTs === 0 || ts < firstTs) firstTs = ts;
+      if (ts > lastTs) lastTs = ts;
+    } else {
+      fLegacy++;
+    }
+    if (bIdx > 0 && builders[bIdx]) {
+      fCounts[builders[bIdx]] = (fCounts[builders[bIdx]] || 0) + 1;
+    }
+  }
+  return {
+    ...raw,
+    total: slicedTotal,
+    frames: slicedFrames,
+    filtered_timed_count: fTimed,
+    filtered_legacy_count: fLegacy,
+    filtered_builder_counts: fCounts,
+    timed_start_idx: timedStartIdx,
+    first_ts: firstTs || null,
+    last_ts: lastTs || null,
+  };
+}
+
+function applyReplayViewSlice(autoPlay = false) {
+  stopReplayPlayback();
+  if (!replayDataRaw) return;
+  replayData = buildSlicedReplayView(replayDataRaw);
+  replayIndex = 0;
+  replayDrawnIndex = 0;
+  replaySkipNotice = '';
+  replaySkipNoticeUntil = 0;
+  replayCurrentTsMs = (replayMode === 'time' && replayData?.first_ts) ? replayData.first_ts : 0;
+  if (replayMode === 'time' && (replayData?.timed_start_idx ?? -1) > 0) {
+    replayIndex = replayData.timed_start_idx;
+    replayCurrentTsMs = replayData.frames[replayIndex * 4 + 2] || replayData.first_ts || 0;
+  }
+  syncReplayWindowPills();
+  syncReplaySpeedOptions();
+  syncReplayJumpBounds();
+  populateReplayBuilderSelect(replayDataRaw);
+  updateReplayTimedMarker();
+  renderReplayHistogram();
+  renderReplayLegend();
+  renderReplayFrame(replayIndex, -1);
+  updateReplayUiControls();
+  if (autoPlay && replayData.total > 0) {
+    startReplayPlayback();
+  }
+}
+
 function renderReplayLegend() {
   const box = el('replayLegend');
   if (!box) return;
@@ -3494,17 +3821,17 @@ function renderReplayLegend() {
   }
   const builders = replayData.builders || [''];
   const counts = replayData.filtered_builder_counts || replayData.builder_counts || {};
-  const legacyCnt = replayData.filtered_legacy_count ?? replayData.legacy_count ?? 0;
-  const total = Math.max(1, replayData.total_all || replayData.total || 1);
+  const legacyCnt = replayData.filtered_legacy_count ?? 0;
+  const total = Math.max(1, replayData.total || 1);
   const items = [];
-  if (!replayOnlyTimed && legacyCnt > 0) {
+  if (legacyCnt > 0) {
     items.push({ key: '__legacy__', label: 'Ô cũ', color: REPLAY_LEGACY_COLOR, count: legacyCnt });
   }
   for (let i = 1; i < builders.length; i++) {
     const b = builders[i];
     if (!b) continue;
     const c = Number(counts[b] || 0);
-    if (c <= 0 && replayOnlyTimed) continue;
+    if (c <= 0) continue;
     items.push({ key: b, label: b, color: getReplayBotColor(i), count: c });
   }
   if (items.length === 0) {
@@ -3536,10 +3863,11 @@ function updateReplayUiControls() {
     toggleBtn.classList.toggle('active', replayActive);
     toggleBtn.setAttribute('aria-pressed', String(replayActive));
   }
-  const timedBtn = el('replayTimedBtn');
-  if (timedBtn) {
-    timedBtn.classList.toggle('active', replayOnlyTimed);
-    timedBtn.setAttribute('aria-pressed', String(replayOnlyTimed));
+  const skipBtn = el('replaySkipGapsBtn');
+  if (skipBtn) {
+    skipBtn.classList.toggle('active', replaySkipGaps);
+    skipBtn.setAttribute('aria-pressed', String(replaySkipGaps));
+    skipBtn.disabled = replayMode !== 'time';
   }
   const modeSel = el('replayModeSelect');
   if (modeSel) modeSel.value = replayMode;
@@ -3565,21 +3893,36 @@ function stopReplayPlayback() {
   updateReplayUiControls();
 }
 
+function syncScrubberPosition(clamped) {
+  const scrubber = el('replayScrubber');
+  if (!scrubber || !replayData) return;
+  if (isTimeScrubActive()) {
+    scrubber.min = '0';
+    scrubber.max = '1000';
+    const t0 = replayData.first_ts;
+    const span = Math.max(1, replayData.last_ts - t0);
+    const cur = replayCurrentTsMs > 0 ? replayCurrentTsMs : (clamped > 0 ? (replayData.frames[(clamped - 1) * 4 + 2] || t0) : t0);
+    const norm = Math.max(0, Math.min(1000, Math.round(((cur - t0) / span) * 1000)));
+    scrubber.value = String(norm);
+  } else {
+    const total = replayData.total || 0;
+    scrubber.min = '0';
+    scrubber.max = String(total);
+    scrubber.value = String(clamped);
+  }
+}
+
 function renderReplayFrame(targetIdx, flashFromIdx = -1) {
   const canvas = el('builtCanvas');
   const hCanvas = el('heatCanvas');
   const img = el('mapBgImg');
   const meta = el('replayMeta');
-  const scrubber = el('replayScrubber');
   const total = replayData?.total || 0;
   const frames = replayData?.frames || [];
   const builders = replayData?.builders || [''];
   const clamped = Math.max(0, Math.min(total, Math.floor(targetIdx)));
 
-  if (scrubber) {
-    scrubber.max = String(total);
-    scrubber.value = String(clamped);
-  }
+  syncScrubberPosition(clamped);
 
   const colorChanged = replayDrawnColorMode !== replayColorMode;
   if (colorChanged) {
@@ -3735,58 +4078,85 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
     }
   }
 
-  if (meta) {
-    if (replayLoading) {
-      meta.innerHTML = '<span class="replay-stat-chip">Đang tải dữ liệu replay từ server...</span>';
-    } else if (total === 0) {
-      meta.innerHTML = `<span class="replay-stat-chip legacy">${replayOnlyTimed ? 'Chưa có ô có giờ đặt khớp bộ lọc. Tắt "Chỉ ô có giờ" để xem ô cũ.' : 'Chưa có ô nào để phát lại.'}</span>`;
-    } else if (clamped === 0) {
-      const fLegacy = replayData.filtered_legacy_count ?? replayData.legacy_count ?? 0;
-      const fTimed = replayData.filtered_timed_count ?? replayData.timed_count ?? 0;
-      meta.innerHTML = [
-        `<span class="replay-stat-chip">0 / ${fmt(total)} ô (0.0%)</span>`,
-        `<span class="replay-stat-chip legacy">Ô cũ: ${fmt(fLegacy)}</span>`,
-        `<span class="replay-stat-chip accurate">Ô có giờ: ${fmt(fTimed)}</span>`,
-        replayData.first_ts ? `<span class="replay-stat-chip">Mốc giờ từ: ${esc(formatReplayTs(replayData.first_ts))}</span>` : '',
-      ].filter(Boolean).join('');
-    } else {
-      const pct = ((clamped / total) * 100).toFixed(1);
-      const base = (clamped - 1) * 4;
-      const px = frames[base];
-      const pz = frames[base + 1];
-      const tsMs = frames[base + 2];
-      const bIdx = frames[base + 3];
-      const bName = builders[bIdx] || 'Ô cũ (chưa ghi bot)';
-      const regLabel = getReplayRegionLabel(px, pz);
-      const regSlot = getReplayRegionSlot(px, pz);
-      const { wx, wz } = pixelToWorldCenter(px, pz);
-      const isAccurate = tsMs > 0;
-      const rate = isAccurate ? computeReplayInstantRate(clamped) : 0;
-      const dotHtml = replayColorMode === 'bot' ? `<span class="replay-color-dot" style="background:${getReplayBotColor(bIdx)}"></span>` : '';
-      meta.innerHTML = [
-        `<span class="replay-stat-chip"><strong>${fmt(clamped)}</strong> / ${fmt(total)} ô (${pct}%)</span>`,
-        `<span class="replay-stat-chip ${isAccurate ? 'accurate' : 'legacy'}">${isAccurate ? 'Chính xác' : 'Ước lượng DB'} • ${esc(formatReplayTs(tsMs))}</span>`,
-        `<span class="replay-stat-chip">${dotHtml}${esc(bName)}</span>`,
-        `<span class="replay-stat-chip">${regLabel} (${fmt(replayRegionCounts[regSlot])} ô) • X:${wx} Z:${wz}</span>`,
-        rate > 0 ? `<span class="replay-stat-chip">~${fmt(rate)} ô/phút</span>` : '',
-      ].filter(Boolean).join('');
-    }
-  }
+  renderReplayMetaOnly(clamped);
 }
 
-function findNextIndexForTime(startIdx, targetTsMs) {
-  const frames = replayData?.frames || [];
+function renderReplayMetaOnly(clamped) {
+  const meta = el('replayMeta');
+  if (!meta) return;
   const total = replayData?.total || 0;
-  let lo = Math.max(0, startIdx);
-  let hi = total;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    const ts = frames[mid * 4 + 2];
-    if (ts > 0 && ts <= targetTsMs) lo = mid + 1;
-    else if (ts <= 0) lo = mid + 1;
-    else hi = mid;
+  const frames = replayData?.frames || [];
+  const builders = replayData?.builders || [''];
+
+  if (replayLoading) {
+    meta.innerHTML = '<span class="replay-stat-chip">Đang tải dữ liệu replay từ server...</span>';
+    return;
   }
-  return lo;
+  if (total === 0) {
+    meta.innerHTML = `<span class="replay-stat-chip legacy">${replayWindow !== 'all' ? 'Không có ô có giờ đặt trong khung này. Chọn "Toàn bộ" để xem ô cũ.' : 'Chưa có ô nào để phát lại.'}</span>`;
+    return;
+  }
+
+  const chips = [];
+  const pct = ((clamped / total) * 100).toFixed(1);
+  chips.push(`<span class="replay-stat-chip"><strong>${fmt(clamped)}</strong> / ${fmt(total)} ô (${pct}%)</span>`);
+
+  const clockTs = (isTimeScrubActive() && replayCurrentTsMs > 0)
+    ? replayCurrentTsMs
+    : (clamped > 0 ? frames[(clamped - 1) * 4 + 2] : 0);
+
+  if (clamped === 0) {
+    const fLegacy = replayData.filtered_legacy_count ?? 0;
+    const fTimed = replayData.filtered_timed_count ?? 0;
+    if (fLegacy > 0) chips.push(`<span class="replay-stat-chip legacy">Ô cũ (chưa có giờ): ${fmt(fLegacy)}</span>`);
+    if (fTimed > 0) chips.push(`<span class="replay-stat-chip accurate">Ô có giờ: ${fmt(fTimed)}</span>`);
+    if (replayData.first_ts) chips.push(`<span class="replay-stat-chip">Bắt đầu: ${esc(formatReplayTs(replayData.first_ts))}</span>`);
+    meta.innerHTML = chips.join('');
+    return;
+  }
+
+  const base = (clamped - 1) * 4;
+  const px = frames[base];
+  const pz = frames[base + 1];
+  const cellTs = frames[base + 2];
+  const bIdx = frames[base + 3];
+  const bName = builders[bIdx] || 'Ô cũ (chưa ghi bot)';
+  const regLabel = getReplayRegionLabel(px, pz);
+  const regSlot = getReplayRegionSlot(px, pz);
+  const { wx, wz } = pixelToWorldCenter(px, pz);
+  const isAccurate = cellTs > 0;
+
+  if (isTimeScrubActive()) {
+    chips.push(`<span class="replay-stat-chip accurate">Đồng hồ: <strong>${esc(formatReplayTs(clockTs))}</strong></span>`);
+    if (isAccurate && Math.abs(clockTs - cellTs) >= 3000) {
+      chips.push(`<span class="replay-stat-chip">Ô cuối: ${esc(formatReplayShortTime(cellTs))}</span>`);
+    }
+  } else {
+    chips.push(`<span class="replay-stat-chip ${isAccurate ? 'accurate' : 'legacy'}">${isAccurate ? 'Chính xác (±1.5s)' : 'Ước lượng DB'} • ${esc(formatReplayTs(cellTs))}</span>`);
+  }
+
+  const burstCnt = isAccurate ? countBurstAt(clamped) : 0;
+  if (burstCnt >= 3) {
+    chips.push(`<span class="replay-stat-chip burst" title="Server nhận ${burstCnt} ô trong cùng 1 gói heartbeat">Gói dồn (${burstCnt} ô)</span>`);
+  }
+
+  const dotHtml = replayColorMode === 'bot' ? `<span class="replay-color-dot" style="background:${getReplayBotColor(bIdx)}"></span>` : '';
+  chips.push(`<span class="replay-stat-chip">${dotHtml}${esc(bName)}</span>`);
+  chips.push(`<span class="replay-stat-chip">${regLabel} (${fmt(replayRegionCounts[regSlot])} ô) • X:${wx} Z:${wz}</span>`);
+
+  const snap = isAccurate ? lookupSnapshotAt(clockTs || cellTs) : null;
+  if (snap && snap.bpm > 0) {
+    chips.push(`<span class="replay-stat-chip" title="Số liệu thật từ snapshot 24g gần nhất">~${fmt(snap.bpm)} b/p • ${snap.online} bot</span>`);
+  } else if (isAccurate) {
+    const rate = computeReplayInstantRate(clamped);
+    if (rate > 0) chips.push(`<span class="replay-stat-chip" title="Mỗi ô = 8×8 block">~${fmt(rate)} ô/p</span>`);
+  }
+
+  if (replaySkipNotice && Date.now() < replaySkipNoticeUntil) {
+    chips.push(`<span class="replay-stat-chip skip">${esc(replaySkipNotice)}</span>`);
+  }
+
+  meta.innerHTML = chips.join('');
 }
 
 function replayTick(now) {
@@ -3800,7 +4170,7 @@ function replayTick(now) {
   if (!replayLastFrameMs) replayLastFrameMs = now;
   const dtSec = Math.min(0.1, Math.max(0, (now - replayLastFrameMs) / 1000));
   replayLastFrameMs = now;
-  const speed = Math.max(1, Number(el('replaySpeedSelect')?.value) || (replayMode === 'time' ? 1800 : 400));
+  const speed = Math.max(1, Number(el('replaySpeedSelect')?.value) || (replayMode === 'time' ? 300 : 400));
   const prevIdx = Math.floor(replayIndex);
 
   if (replayMode === 'time') {
@@ -3810,6 +4180,7 @@ function replayTick(now) {
       replayMode = 'cells';
       syncReplaySpeedOptions();
       updateReplayUiControls();
+      renderReplayHistogram();
       showToast('Chưa có ô có giờ đặt — chuyển về chế độ Theo ô.');
       replayRafId = requestAnimationFrame(replayTick);
       return;
@@ -3824,19 +4195,26 @@ function replayTick(now) {
     if (!replayCurrentTsMs || replayCurrentTsMs <= 0) {
       replayCurrentTsMs = frames[Math.max(0, prevIdx - 1) * 4 + 2] || frames[timedStart * 4 + 2];
     }
-    replayCurrentTsMs += speed * 1000 * dtSec;
-    let nextIdx = findNextIndexForTime(prevIdx, replayCurrentTsMs);
-    // Auto-skip long idle pauses (> 2 min) so replay never stalls overnight
-    if (nextIdx === prevIdx && prevIdx < total) {
+    const lastTs = replayData.last_ts || replayCurrentTsMs;
+    replayCurrentTsMs = Math.min(lastTs, replayCurrentTsMs + speed * 1000 * dtSec);
+    let nextIdx = countCellsUpToTime(replayCurrentTsMs);
+    // Auto-skip long idle pauses (> 2 min) when toggle is enabled so replay never stalls overnight
+    if (replaySkipGaps && nextIdx === prevIdx && prevIdx < total) {
       const nextTs = frames[prevIdx * 4 + 2];
       if (nextTs > replayCurrentTsMs + REPLAY_GAP_SKIP_MS) {
+        const skippedMs = nextTs - replayCurrentTsMs;
+        replaySkipNotice = `Đã tua qua lúc nghỉ +${formatGapShort(skippedMs)}`;
+        replaySkipNoticeUntil = Date.now() + 3000;
         replayCurrentTsMs = nextTs;
-        nextIdx = findNextIndexForTime(prevIdx, replayCurrentTsMs);
+        nextIdx = countCellsUpToTime(replayCurrentTsMs);
       }
     }
     replayIndex = Math.min(total, nextIdx);
     if (nextIdx !== prevIdx) {
       renderReplayFrame(nextIdx, prevIdx);
+    } else {
+      syncScrubberPosition(prevIdx);
+      renderReplayMetaOnly(prevIdx);
     }
     if (nextIdx >= total) {
       stopReplayPlayback();
@@ -3861,15 +4239,22 @@ function replayTick(now) {
 function startReplayPlayback() {
   if (!replayActive || !replayData || replayData.total === 0) return;
   if (Math.floor(replayIndex) >= replayData.total) {
-    replayIndex = 0;
+    replayIndex = replayMode === 'time' ? Math.max(0, replayData.timed_start_idx ?? 0) : 0;
     replayDrawnIndex = 0;
-    replayCurrentTsMs = 0;
-    renderReplayFrame(0, -1);
+    replayCurrentTsMs = replayMode === 'time' ? (replayData.first_ts || 0) : 0;
+    renderReplayFrame(replayIndex, -1);
   }
   if (replayMode === 'time') {
     const frames = replayData.frames || [];
     const idx = Math.floor(replayIndex);
-    replayCurrentTsMs = idx > 0 ? (frames[(idx - 1) * 4 + 2] || 0) : 0;
+    const timedStart = replayData.timed_start_idx ?? -1;
+    if (timedStart >= 0 && idx < timedStart) {
+      replayIndex = timedStart;
+      replayCurrentTsMs = frames[timedStart * 4 + 2] || replayData.first_ts || 0;
+      renderReplayFrame(timedStart, idx);
+    } else if (!replayCurrentTsMs || replayCurrentTsMs <= 0) {
+      replayCurrentTsMs = idx > 0 ? (frames[(idx - 1) * 4 + 2] || replayData.first_ts || 0) : (replayData.first_ts || 0);
+    }
   }
   replayPlaying = true;
   replayLastFrameMs = 0;
@@ -3907,12 +4292,44 @@ function populateReplayBuilderSelect(data) {
   }
 }
 
+function seekReplayToTime(targetTsMs, pauseAfter = false) {
+  if (!replayDataRaw) return;
+  const rawTimedStart = replayDataRaw.timed_start_idx ?? -1;
+  if (rawTimedStart < 0) {
+    showToast('Chưa có ô nào có giờ đặt thực.');
+    return;
+  }
+  if (replayMode !== 'time') {
+    replayMode = 'time';
+    syncReplaySpeedOptions();
+  }
+  if (replayData && replayData.first_ts && (targetTsMs < replayData.first_ts || targetTsMs > replayData.last_ts)) {
+    replayWindow = 'timed';
+    replayOnlyTimed = true;
+    replayData = buildSlicedReplayView(replayDataRaw);
+    syncReplayWindowPills();
+    updateReplayTimedMarker();
+    renderReplayHistogram();
+    renderReplayLegend();
+  }
+  if (!replayData || !replayData.first_ts) return;
+  if (pauseAfter) stopReplayPlayback();
+  const clampedTs = Math.max(replayData.first_ts, Math.min(replayData.last_ts, targetTsMs));
+  const prev = Math.floor(replayIndex);
+  replayCurrentTsMs = clampedTs;
+  const next = countCellsUpToTime(clampedTs);
+  replayIndex = next;
+  replaySkipNotice = '';
+  renderReplayFrame(next, next > prev ? prev : -1);
+  updateReplayUiControls();
+}
+
 async function loadReplayData(autoPlay = false) {
   stopReplayPlayback();
   replayLoading = true;
   replayDrawnIndex = 0;
   replayCurrentTsMs = 0;
-  renderReplayFrame(0, -1);
+  renderReplayMetaOnly(0);
   try {
     const params = new URLSearchParams();
     if (replayBuilderFilter && !(replayOnlyTimed && replayBuilderFilter === '__legacy__')) {
@@ -3924,19 +4341,9 @@ async function loadReplayData(autoPlay = false) {
     const qs = params.toString();
     const data = await api(`/api/replay${qs ? `?${qs}` : ''}`, { timeoutMs: 25000 });
     if (!replayActive) return;
-    replayData = data;
-    replayIndex = 0;
-    replayDrawnIndex = 0;
-    replayCurrentTsMs = 0;
+    replayDataRaw = data;
     replayLoading = false;
-    populateReplayBuilderSelect(data);
-    updateReplayTimedMarker();
-    renderReplayLegend();
-    renderReplayFrame(0, -1);
-    updateReplayUiControls();
-    if (autoPlay && data.total > 0) {
-      startReplayPlayback();
-    }
+    applyReplayViewSlice(autoPlay);
   } catch (err) {
     replayLoading = false;
     const meta = el('replayMeta');
@@ -3963,8 +4370,10 @@ function openReplay() {
   el('mapStage')?.classList.add('replay-open');
   el('mapPanel')?.classList.add('has-replay');
   el('replayBar')?.classList.remove('hidden');
+  syncReplayWindowPills();
   syncReplaySpeedOptions();
   updateReplayUiControls();
+  ensureReplaySnapshots();
   loadReplayData(true);
 }
 
@@ -4005,23 +4414,63 @@ function closeReplay() {
   });
   el('replayRestartBtn')?.addEventListener('click', () => {
     if (!replayData) return;
-    replayIndex = 0;
+    replaySkipNotice = '';
+    if (replayMode === 'time' && replayData.first_ts) {
+      replayIndex = Math.max(0, replayData.timed_start_idx ?? 0);
+      replayCurrentTsMs = replayData.first_ts;
+    } else {
+      replayIndex = 0;
+      replayCurrentTsMs = 0;
+    }
     replayDrawnIndex = 0;
-    replayCurrentTsMs = 0;
-    renderReplayFrame(0, -1);
+    renderReplayFrame(replayIndex, -1);
     updateReplayUiControls();
+  });
+  document.querySelectorAll('#replayWindowPills .btn-mini').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextWin = btn.dataset.rwin || 'timed';
+      const prevOnlyTimed = replayOnlyTimed;
+      replayWindow = nextWin;
+      replayOnlyTimed = nextWin !== 'all';
+      if (replayOnlyTimed && replayBuilderFilter === '__legacy__') {
+        replayBuilderFilter = '';
+      }
+      if (nextWin === 'all') {
+        replayMode = 'cells';
+      } else if (replayDataRaw && (replayDataRaw.timed_start_idx ?? -1) >= 0) {
+        replayMode = 'time';
+      }
+      syncReplayWindowPills();
+      syncReplaySpeedOptions();
+      if (replayActive) {
+        if (prevOnlyTimed !== replayOnlyTimed || !replayDataRaw) loadReplayData(false);
+        else applyReplayViewSlice(false);
+      }
+    });
   });
   el('replayScrubber')?.addEventListener('input', (e) => {
     if (!replayData) return;
-    const target = Number(e.target.value) || 0;
+    const val = Number(e.target.value) || 0;
     const prev = Math.floor(replayIndex);
-    replayIndex = target;
-    replayCurrentTsMs = target > 0 ? ((replayData.frames || [])[(target - 1) * 4 + 2] || 0) : 0;
-    renderReplayFrame(target, target > prev ? prev : -1);
+    replaySkipNotice = '';
+    if (isTimeScrubActive()) {
+      const t0 = replayData.first_ts;
+      const span = Math.max(1, replayData.last_ts - t0);
+      const targetTs = t0 + (val / 1000) * span;
+      replayCurrentTsMs = targetTs;
+      const next = countCellsUpToTime(targetTs);
+      replayIndex = next;
+      renderReplayFrame(next, next > prev ? prev : -1);
+    } else {
+      replayIndex = val;
+      replayCurrentTsMs = val > 0 ? ((replayData.frames || [])[(val - 1) * 4 + 2] || 0) : 0;
+      renderReplayFrame(val, val > prev ? prev : -1);
+    }
     updateReplayUiControls();
   });
   el('replayModeSelect')?.addEventListener('change', (e) => {
-    replayMode = e.target.value === 'time' ? 'time' : 'cells';
+    const nextMode = e.target.value === 'time' ? 'time' : 'cells';
+    replayMode = nextMode;
     syncReplaySpeedOptions();
     if (replayMode === 'time' && replayData && (replayData.timed_start_idx ?? -1) < 0) {
       replayMode = 'cells';
@@ -4029,9 +4478,33 @@ function closeReplay() {
       showToast('Chưa có ô nào có giờ đặt để phát theo thời gian thực.');
     } else if (replayMode === 'time' && replayData) {
       const idx = Math.floor(replayIndex);
-      replayCurrentTsMs = idx > 0 ? ((replayData.frames || [])[(idx - 1) * 4 + 2] || 0) : 0;
+      const timedStart = replayData.timed_start_idx ?? 0;
+      if (idx < timedStart) {
+        replayIndex = timedStart;
+        replayCurrentTsMs = replayData.frames[timedStart * 4 + 2] || replayData.first_ts || 0;
+        renderReplayFrame(timedStart, idx);
+        showToast(`Bắt đầu từ mốc có giờ chính xác: ${formatReplayShortTime(replayCurrentTsMs)}`);
+      } else {
+        replayCurrentTsMs = idx > 0 ? (replayData.frames[(idx - 1) * 4 + 2] || replayData.first_ts || 0) : (replayData.first_ts || 0);
+      }
     }
+    updateReplayTimedMarker();
+    renderReplayHistogram();
+    renderReplayMetaOnly(Math.floor(replayIndex));
     updateReplayUiControls();
+  });
+  el('replaySkipGapsBtn')?.addEventListener('click', () => {
+    replaySkipGaps = !replaySkipGaps;
+    updateReplayUiControls();
+    showToast(replaySkipGaps ? 'Đã bật tự bỏ qua lúc nghỉ > 2 phút' : 'Đã tắt bỏ qua lúc nghỉ (1:1 thời gian thực)');
+  });
+  el('replayJumpInput')?.addEventListener('change', (e) => {
+    const raw = (e.target.value || '').trim();
+    if (!raw) return;
+    const ms = Date.parse(raw);
+    if (Number.isNaN(ms) || ms <= 0) return;
+    seekReplayToTime(ms, true);
+    showToast(`Đã nhảy tới ${formatReplayShortTime(ms)}`);
   });
   el('replayColorSelect')?.addEventListener('change', (e) => {
     replayColorMode = e.target.value === 'bot' ? 'bot' : 'map';
@@ -4044,16 +4517,54 @@ function closeReplay() {
     replayBuilderFilter = e.target.value || '';
     if (replayActive) loadReplayData(false);
   });
-  el('replayTimedBtn')?.addEventListener('click', () => {
-    replayOnlyTimed = !replayOnlyTimed;
-    if (replayOnlyTimed && replayBuilderFilter === '__legacy__') {
-      replayBuilderFilter = '';
-    }
-    updateReplayUiControls();
-    if (replayActive) loadReplayData(false);
-  });
   el('replayRefreshBtn')?.addEventListener('click', () => {
-    if (replayActive) loadReplayData(false);
+    if (replayActive) {
+      ensureReplaySnapshots();
+      loadReplayData(false);
+    }
+  });
+  const histCanvas = el('replayHistCanvas');
+  const histTip = el('replayHistTip');
+  if (histCanvas) {
+    histCanvas.addEventListener('mousemove', (e) => {
+      if (!histTip || !replayData || replayHistBins.length === 0) return;
+      const rect = histCanvas.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const bi = Math.min(replayHistBins.length - 1, Math.floor(ratio * replayHistBins.length));
+      const b = replayHistBins[bi];
+      const pct = (ratio * 100).toFixed(0);
+      histTip.style.left = `${Math.max(14, Math.min(86, Number(pct)))}%`;
+      if (isTimeScrubActive()) {
+        const snap = lookupSnapshotAt((b.ts0 + b.ts1) / 2);
+        const snapTxt = snap ? ` • ~${fmt(snap.bpm)} b/p (${snap.online} bot)` : '';
+        histTip.textContent = `${formatReplayShortTime(b.ts0)} • ${fmt(b.timed)} ô${snapTxt}`;
+      } else {
+        histTip.textContent = `Ô #${fmt(b.idx0 + 1)} • cũ ${fmt(b.legacy)} / có giờ ${fmt(b.timed)}`;
+      }
+      histTip.classList.remove('hidden');
+    });
+    histCanvas.addEventListener('mouseleave', () => {
+      histTip?.classList.add('hidden');
+    });
+    histCanvas.addEventListener('click', (e) => {
+      if (!replayData) return;
+      const rect = histCanvas.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      if (isTimeScrubActive()) {
+        const targetTs = replayData.first_ts + ratio * (replayData.last_ts - replayData.first_ts);
+        seekReplayToTime(targetTs, false);
+      } else {
+        const target = Math.round(ratio * (replayData.total || 0));
+        const prev = Math.floor(replayIndex);
+        replayIndex = target;
+        replayCurrentTsMs = target > 0 ? ((replayData.frames || [])[(target - 1) * 4 + 2] || 0) : 0;
+        renderReplayFrame(target, target > prev ? prev : -1);
+        updateReplayUiControls();
+      }
+    });
+  }
+  window.addEventListener('resize', () => {
+    if (replayActive && replayData) renderReplayHistogram();
   });
 })();
 
@@ -4125,13 +4636,19 @@ document.addEventListener('keydown', (e) => {
   }
   else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && replayActive && replayData) {
     e.preventDefault();
-    const step = e.shiftKey ? 10 : 100;
-    const prev = Math.floor(replayIndex);
-    const next = Math.max(0, Math.min(replayData.total || 0, prev + (e.key === 'ArrowRight' ? step : -step)));
-    replayIndex = next;
-    replayCurrentTsMs = next > 0 ? ((replayData.frames || [])[(next - 1) * 4 + 2] || 0) : 0;
-    renderReplayFrame(next, next > prev ? prev : -1);
-    updateReplayUiControls();
+    if (isTimeScrubActive()) {
+      const deltaMs = (e.shiftKey ? 10 : 60) * 1000 * (e.key === 'ArrowRight' ? 1 : -1);
+      const baseTs = replayCurrentTsMs > 0 ? replayCurrentTsMs : (replayData.first_ts || 0);
+      seekReplayToTime(baseTs + deltaMs, false);
+    } else {
+      const step = e.shiftKey ? 10 : 100;
+      const prev = Math.floor(replayIndex);
+      const next = Math.max(0, Math.min(replayData.total || 0, prev + (e.key === 'ArrowRight' ? step : -step)));
+      replayIndex = next;
+      replayCurrentTsMs = next > 0 ? ((replayData.frames || [])[(next - 1) * 4 + 2] || 0) : 0;
+      renderReplayFrame(next, next > prev ? prev : -1);
+      updateReplayUiControls();
+    }
   }
   else if (e.key === '/') {
     e.preventDefault();
