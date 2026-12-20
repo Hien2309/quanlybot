@@ -1708,6 +1708,31 @@ function ensureBrightImg(img, w, h) {
   return brightImgCanvas;
 }
 
+function tryFillPinholeAt(px, pz, w, h, mctx, ctx, bright) {
+  if (px <= 0 || px >= w - 1 || pz <= 0 || pz >= h - 1) return;
+  const bi = pz * w + px;
+  if (builtDrawnBitmap[bi] !== 0) return;
+  // Visually heal isolated 1x1 dropped-heartbeat pinholes ONLY when all 4 cardinal neighbors are real (=== 1),
+  // so healed pixels (=== 2) never cascade into unbuilt edges or 2x2+ gaps.
+  if (builtDrawnBitmap[bi - 1] === 1
+      && builtDrawnBitmap[bi + 1] === 1
+      && builtDrawnBitmap[bi - w] === 1
+      && builtDrawnBitmap[bi + w] === 1) {
+    builtDrawnBitmap[bi] = 2;
+    mctx.fillRect(px, pz, 1, 1);
+    if (ctx && bright) {
+      ctx.drawImage(bright, px, pz, 1, 1, px, pz, 1, 1);
+    }
+  }
+}
+
+function fillNeighborsIfPinhole(px, pz, w, h, mctx, ctx, bright) {
+  tryFillPinholeAt(px - 1, pz, w, h, mctx, ctx, bright);
+  tryFillPinholeAt(px + 1, pz, w, h, mctx, ctx, bright);
+  tryFillPinholeAt(px, pz - 1, w, h, mctx, ctx, bright);
+  tryFillPinholeAt(px, pz + 1, w, h, mctx, ctx, bright);
+}
+
 function renderBuiltCanvas() {
   if (replayActive) return;
   const canvas = el('builtCanvas');
@@ -1750,10 +1775,14 @@ function renderBuiltCanvas() {
       const pz = c[1];
       if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
       const bi = pz * w + px;
-      if (builtDrawnBitmap[bi]) continue;
+      const prev = builtDrawnBitmap[bi];
+      if (prev === 1) continue;
       builtDrawnBitmap[bi] = 1;
-      mctx.fillRect(px, pz, 1, 1);
-      ctx.drawImage(bright, px, pz, 1, 1, px, pz, 1, 1);
+      if (prev === 0) {
+        mctx.fillRect(px, pz, 1, 1);
+        ctx.drawImage(bright, px, pz, 1, 1, px, pz, 1, 1);
+      }
+      fillNeighborsIfPinhole(px, pz, w, h, mctx, ctx, bright);
     }
     renderedCellCount = builtCells.length;
     return;
@@ -1781,9 +1810,23 @@ function renderBuiltCanvas() {
       const pz = c[1];
       if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
       const bi = pz * w + px;
-      if (builtDrawnBitmap[bi]) continue;
+      if (builtDrawnBitmap[bi] === 1) continue;
       builtDrawnBitmap[bi] = 1;
       mctx.fillRect(px, pz, 1, 1);
+    }
+    for (let pz = 1; pz < h - 1; pz++) {
+      const rowOff = pz * w;
+      for (let px = 1; px < w - 1; px++) {
+        const bi = rowOff + px;
+        if (builtDrawnBitmap[bi] !== 0) continue;
+        if (builtDrawnBitmap[bi - 1] === 1
+            && builtDrawnBitmap[bi + 1] === 1
+            && builtDrawnBitmap[bi - w] === 1
+            && builtDrawnBitmap[bi + w] === 1) {
+          builtDrawnBitmap[bi] = 2;
+          mctx.fillRect(px, pz, 1, 1);
+        }
+      }
     }
     builtCanvasDirty = false;
   } else {
@@ -1793,9 +1836,10 @@ function renderBuiltCanvas() {
       const pz = c[1];
       if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
       const bi = pz * w + px;
-      if (builtDrawnBitmap[bi]) continue;
+      if (builtDrawnBitmap[bi] === 1) continue;
       builtDrawnBitmap[bi] = 1;
       mctx.fillRect(px, pz, 1, 1);
+      fillNeighborsIfPinhole(px, pz, w, h, mctx, null, null);
     }
   }
   renderedCellCount = builtCells.length;
