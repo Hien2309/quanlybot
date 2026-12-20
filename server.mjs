@@ -13,7 +13,12 @@ const SEED_PATH = path.join(__dirname, 'data', 'regions_seed.json');
 
 const MAP_IMG_W = 704;
 const MAP_IMG_H = 464;
-const BOT_ONLINE_WINDOW_MS = 25000;
+const BOT_ONLINE_WINDOW_MS = 45000;
+const SSE_PING_INTERVAL_MS = 15000;
+const SSE_REPLAY_MAX_EVENTS = 180;
+const SSE_REPLAY_MAX_BYTES = 512 * 1024;
+const CELLS_LOG_MAX = 8000;
+const BODY_READ_TIMEOUT_MS = 15000;
 const SPEED_SAMPLE_INTERVAL_MS = 10000;
 const SPEED_HISTORY_MAX = 60;
 const SNAPSHOT_INTERVAL_MS = 60000;
@@ -76,6 +81,8 @@ const regionsList = [];
 const regionsMap = new Map();
 const membersMap = new Map();
 const builtCellMap = new Map();
+let cellsVersion = 0;
+const recentCellsLog = [];
 let suppliesCache = [];
 let logsCache = [];
 let waypointsCache = [];
@@ -142,9 +149,11 @@ async function hydrateMemoryFromDb() {
   logsCache = logsRows;
 
   builtCellMap.clear();
+  recentCellsLog.length = 0;
   for (const c of cellRows) {
     builtCellMap.set(Number(c.cell_key), [Number(c.px), Number(c.pz)]);
   }
+  cellsVersion = builtCellMap.size > 0 ? 1 : 0;
 
   waypointsCache = wpRows.map((w) => ({
     id: Number(w.id),
@@ -521,13 +530,11 @@ function recordSpeedSample() {
     }
   }
   checkDiscordFleetAlerts();
-  if (sseClients.size > 0) {
-    writeSse(`data: ${JSON.stringify({
-      type: 'speed',
-      sample,
-      summary: s,
-    })}\n\n`);
-  }
+  pushSseEvent({
+    type: 'speed',
+    sample,
+    summary: s,
+  });
 }
 
 function getMemoryState() {
@@ -551,6 +558,43 @@ function getFlatBuiltCells() {
     flat[i++] = pz;
   }
   return flat;
+}
+
+function recordBuiltCell(px, pz) {
+  const key = (px << 10) | pz;
+  if (builtCellMap.has(key)) return null;
+  const pt = [px, pz];
+  builtCellMap.set(key, pt);
+  dirtyCells.set(key, pt);
+  cellsVersion++;
+  recentCellsLog.push({ v: cellsVersion, px, pz });
+  if (recentCellsLog.length > CELLS_LOG_MAX) {
+    recentCellsLog.splice(0, recentCellsLog.length - CELLS_LOG_MAX);
+  }
+  return pt;
+}
+
+function getBuiltCellsPayload(sinceRaw) {
+  if (sinceRaw === null || sinceRaw === undefined || sinceRaw === '') {
+    return { cells_mode: 'full', cells_version: cellsVersion, cells_flat: getFlatBuiltCells() };
+  }
+  const since = Number(sinceRaw);
+  if (!Number.isInteger(since) || since < 0 || since > cellsVersion) {
+    return { cells_mode: 'full', cells_version: cellsVersion, cells_flat: getFlatBuiltCells() };
+  }
+  if (since === cellsVersion) {
+    return { cells_mode: 'delta', cells_version: cellsVersion, cells_flat: [] };
+  }
+  if (recentCellsLog.length === 0 || since < recentCellsLog[0].v - 1) {
+    return { cells_mode: 'full', cells_version: cellsVersion, cells_flat: getFlatBuiltCells() };
+  }
+  const flat = [];
+  for (const entry of recentCellsLog) {
+    if (entry.v > since) {
+      flat.push(entry.px, entry.pz);
+    }
+  }
+  return { cells_mode: 'delta', cells_version: cellsVersion, cells_flat: flat };
 }
 
 async function addLog(actor, action, regionId, detail) {
@@ -728,6 +772,9 @@ function advanceSessionSeq(sessionId, seq) {
 // ==================== INSTANT SSE PATCH STREAM (100ms COALESCE, ZERO EXTRA HTTP FETCHES) ====================
 
 const sseClients = new Set();
+const sseReplayBuffer = [];
+let sseReplayBytes = 0;
+let sseEventId = 0;
 let pendingPatchTimer = null;
 const pendingPatchMembers = new Set();
 const pendingPatchRegions = new Set();
@@ -737,9 +784,10 @@ speedSampleTimer = setInterval(recordSpeedSample, SPEED_SAMPLE_INTERVAL_MS);
 speedSampleTimer.unref();
 ssePingTimer = setInterval(() => {
   if (sseClients.size > 0) {
-    writeSse(`: ping ${Date.now()}\n\n`);
+    const pingData = JSON.stringify({ ts: Date.now(), event_id: sseEventId, cells_version: cellsVersion });
+    writeSse(`event: ping\ndata: ${pingData}\n\n`);
   }
-}, 25000);
+}, SSE_PING_INTERVAL_MS);
 ssePingTimer.unref();
 recordSpeedSample();
 
@@ -758,8 +806,30 @@ function writeSse(payload) {
   }
 }
 
+function pushSseEvent(eventObj) {
+  const id = ++sseEventId;
+  const enriched = { ...eventObj, event_id: id, cells_version: cellsVersion };
+  const json = JSON.stringify(enriched);
+  const frame = `id: ${id}\ndata: ${json}\n\n`;
+  const byteLen = Buffer.byteLength(frame, 'utf8');
+  if (byteLen <= SSE_REPLAY_MAX_BYTES) {
+    sseReplayBuffer.push({ id, frame, bytes: byteLen });
+    sseReplayBytes += byteLen;
+    while (sseReplayBuffer.length > SSE_REPLAY_MAX_EVENTS || sseReplayBytes > SSE_REPLAY_MAX_BYTES) {
+      const dropped = sseReplayBuffer.shift();
+      if (dropped) sseReplayBytes -= dropped.bytes;
+    }
+  } else {
+    sseReplayBuffer.length = 0;
+    sseReplayBytes = 0;
+  }
+  if (sseClients.size > 0) {
+    writeSse(frame);
+  }
+  return id;
+}
+
 function queueHeartbeatPatch(memberName, regionId, newPairs) {
-  if (sseClients.size === 0) return;
   if (memberName) pendingPatchMembers.add(memberName);
   if (regionId) pendingPatchRegions.add(regionId);
   if (newPairs && newPairs.length > 0) {
@@ -787,28 +857,25 @@ function queueHeartbeatPatch(memberName, regionId, newPairs) {
       const cellsFlat = pendingPatchCellsFlat;
       pendingPatchCellsFlat = [];
 
-      const payload = `data: ${JSON.stringify({
+      pushSseEvent({
         type: 'patch',
         ts: nowIso(),
         members,
         regions,
         summary: computeSummary(),
         ...(cellsFlat.length > 0 ? { cells_flat: cellsFlat } : {}),
-      })}\n\n`;
-      writeSse(payload);
+      });
     }, 100);
   }
 }
 
 function broadcastSync(reason = 'update', extra = null) {
-  if (sseClients.size === 0) return;
-  const payload = `data: ${JSON.stringify({
+  pushSseEvent({
     type: 'sync',
     reason,
     ts: nowIso(),
     ...(extra || {}),
-  })}\n\n`;
-  writeSse(payload);
+  });
 }
 
 // ==================== HTTP COMPRESSION (BROTLI + GZIP) & STATIC CACHE ====================
@@ -854,26 +921,39 @@ function sendJson(res, status, data, req = null) {
   res.end(bodyBuf);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
-    req.on('data', (chunk) => {
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const err = new Error('Request timeout');
+      err.code = 'REQUEST_TIMEOUT';
+      req.pause();
+      reject(err);
+    }, timeoutMs);
+    timer.unref?.();
+
+    const onData = (chunk) => {
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > 1024 * 1024) {
         settled = true;
+        cleanup();
         req.pause();
         reject(new Error('Body too large'));
         return;
       }
       chunks.push(buf);
-    });
-    req.on('end', () => {
+    };
+    const onEnd = () => {
       if (settled) return;
       settled = true;
+      cleanup();
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) return resolve({});
       try {
@@ -881,12 +961,22 @@ function readJsonBody(req) {
       } catch (e) {
         reject(e);
       }
-    });
-    req.on('error', (err) => {
+    };
+    const onError = (err) => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err);
-    });
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
@@ -1043,6 +1133,13 @@ const server = http.createServer(async (req, res) => {
       db: db.mode,
       uptime: Math.floor(process.uptime()),
       sseClients: sseClients.size,
+      eventId: sseEventId,
+      cellsVersion,
+      replayBufferSize: sseReplayBuffer.length,
+      dirtyMembers: dirtyMembers.size,
+      dirtyRegions: dirtyRegions.size,
+      dirtyCells: dirtyCells.size,
+      flushInFlight,
       snapshots: longSnapshots.length,
       waypoints: waypointsCache.length,
       discordAlerts: Boolean(DISCORD_WEBHOOK_URL),
@@ -1073,7 +1170,28 @@ const server = http.createServer(async (req, res) => {
         'Access-Control-Allow-Origin': '*',
       });
       res.flushHeaders?.();
-      res.write(`data: ${JSON.stringify({ type: 'connected', ts: nowIso() })}\n\n`);
+      res.write('retry: 3000\n');
+      res.write(`data: ${JSON.stringify({ type: 'connected', ts: nowIso(), event_id: sseEventId, cells_version: cellsVersion })}\n\n`);
+      const sinceHeader = req.headers['last-event-id'];
+      const sinceRaw = sinceHeader !== undefined && String(sinceHeader).trim() !== ''
+        ? String(sinceHeader).trim()
+        : (url.searchParams.get('since') || '').trim();
+      if (sinceRaw !== '') {
+        const sinceId = Number(sinceRaw);
+        if (Number.isInteger(sinceId) && sinceId > 0) {
+          if (sinceId === sseEventId) {
+            // Already up-to-date
+          } else if (sseReplayBuffer.length > 0 && sinceId >= sseReplayBuffer[0].id - 1 && sinceId < sseEventId) {
+            for (const entry of sseReplayBuffer) {
+              if (entry.id > sinceId) {
+                res.write(entry.frame);
+              }
+            }
+          } else {
+            res.write(`data: ${JSON.stringify({ type: 'resync', ts: nowIso(), event_id: sseEventId, cells_version: cellsVersion })}\n\n`);
+          }
+        }
+      }
       sseClients.add(res);
       const cleanup = () => sseClients.delete(res);
       req.on('close', cleanup);
@@ -1082,14 +1200,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/bootstrap') {
+      const cellsPayload = getBuiltCellsPayload(url.searchParams.get('cells_since'));
       return sendJson(res, 200, {
         ...getMemoryState(),
-        cells_flat: getFlatBuiltCells(),
+        event_id: sseEventId,
+        ...cellsPayload,
       }, req);
     }
 
     if (method === 'GET' && pathname === '/api/state') {
-      return sendJson(res, 200, getMemoryState(), req);
+      return sendJson(res, 200, {
+        ...getMemoryState(),
+        event_id: sseEventId,
+        cells_version: cellsVersion,
+      }, req);
     }
 
     if (method === 'GET' && pathname === '/api/history') {
@@ -1296,9 +1420,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/built-cells') {
+      const sinceRaw = url.searchParams.get('since');
+      const cellsPayload = getBuiltCellsPayload(sinceRaw);
+      const includePairs = cellsPayload.cells_mode === 'full';
       return sendJson(res, 200, {
-        cells: Array.from(builtCellMap.values()),
-        cells_flat: getFlatBuiltCells(),
+        ...(includePairs ? { cells: Array.from(builtCellMap.values()) } : {}),
+        ...cellsPayload,
       }, req);
     }
 
@@ -1561,12 +1688,9 @@ const server = http.createServer(async (req, res) => {
           const px = Number(pair[0]);
           const pz = Number(pair[1]);
           if (Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < MAP_IMG_W && pz >= 0 && pz < MAP_IMG_H) {
-            const key = (px << 10) | pz;
-            if (!builtCellMap.has(key)) {
-              const pt = [px, pz];
-              builtCellMap.set(key, pt);
+            const pt = recordBuiltCell(px, pz);
+            if (pt) {
               newPairs.push(pt);
-              dirtyCells.set(key, pt);
             }
           }
         }
@@ -1662,7 +1786,19 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: 'Endpoint not found' });
   } catch (err) {
-    if (err instanceof SyntaxError || err?.message === 'Body too large') {
+    if (err instanceof SyntaxError || err?.message === 'Body too large' || err?.code === 'REQUEST_TIMEOUT') {
+      if (err?.code === 'REQUEST_TIMEOUT') {
+        const body = Buffer.from(JSON.stringify({ error: 'Request timeout' }), 'utf8');
+        res.writeHead(408, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length,
+          Connection: 'close',
+        });
+        res.end(body);
+        req.resume();
+        return;
+      }
       const isTooLarge = err?.message === 'Body too large';
       if (isTooLarge) {
         const body = Buffer.from(JSON.stringify({ error: err.message }), 'utf8');

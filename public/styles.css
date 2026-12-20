@@ -186,6 +186,28 @@ select:focus-visible {
   box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
 }
 
+.live-badge.warn {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(120, 53, 15, 0.28);
+}
+
+.live-badge.warn .pulse {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+}
+
+.live-badge.bad {
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(127, 29, 29, 0.28);
+}
+
+.live-badge.bad .pulse {
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22);
+}
+
 /* ==================== TELEMETRY STRIP ==================== */
 
 .telemetry-strip {

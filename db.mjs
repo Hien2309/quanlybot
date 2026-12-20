@@ -19,6 +19,9 @@ export async function createDb({ dataDir }) {
       max: 10,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
+      statement_timeout: 10000,
+      query_timeout: 12000,
+      keepAlive: true,
     });
     pool.on('error', (err) => {
       console.error('Postgres pool error:', err?.message || err);

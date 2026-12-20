@@ -4,7 +4,13 @@ const MAP_W = 5632;
 const MAP_H = 3712;
 const MAP_IMG_W = 704;
 const MAP_IMG_H = 464;
-const BOT_ONLINE_MS = 25000;
+const BOT_ONLINE_MS = 45000;
+const BOT_DELAYED_MS = 15000;
+const SSE_WATCHDOG_MS = 38000;
+const SSE_MAX_FAILS_BEFORE_POLL = 3;
+const POLL_VISIBLE_MS = 5000;
+const POLL_HIDDEN_MS = 15000;
+const SSE_PROBE_MS = 25000;
 const SPEED_HISTORY_MAX = 60;
 const PREFS_KEY = 'eye_logo_prefs_v2';
 const STATE_CACHE_KEY = 'eye_logo_state_v1';
@@ -78,6 +84,19 @@ let pendingDeleteId = null;
 let pendingDeleteTimer = null;
 let eventSource = null;
 let hadSseDisconnect = false;
+let lastEventId = 0;
+let lastCellsVersion = 0;
+let lastSyncAt = 0;
+let lastSseActivityAt = 0;
+let sseFailCount = 0;
+let usingPolling = false;
+let isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+let sseRetryTimer = null;
+let pollingTimer = null;
+let sseProbeTimer = null;
+let bootstrapRetryTimer = null;
+let bootstrapFailCount = 0;
+let detailInFlight = false;
 let hoveredSparkIdx = -1;
 let hoveredHistoryIdx = -1;
 let wpPendingDeleteId = null;
@@ -194,15 +213,46 @@ async function copyText(text, okMsg) {
 }
 
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
+  const { timeoutMs = 10000, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(path, {
+      headers: { 'Content-Type': 'application/json' },
+      ...fetchOptions,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Quá thời gian chờ mạng, thử lại sau');
+    }
+    throw new Error('Không thể kết nối máy chủ');
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `HTTP ${res.status}`);
   }
   return res.json();
+}
+
+function trackEventMeta(msg, allowReset = false) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.event_id !== undefined && msg.event_id !== null) {
+    const evId = Number(msg.event_id);
+    if (Number.isInteger(evId) && evId >= 0 && (allowReset || evId > lastEventId)) {
+      lastEventId = evId;
+    }
+  }
+  if (msg.cells_version !== undefined && msg.cells_version !== null) {
+    const cv = Number(msg.cells_version);
+    if (Number.isInteger(cv) && cv >= 0 && (allowReset || cv > lastCellsVersion)) {
+      lastCellsVersion = cv;
+    }
+  }
+  lastSyncAt = Date.now();
 }
 
 function cellKey(px, pz) {
@@ -349,24 +399,48 @@ async function loadState(includeCells = true) {
   reloadInFlight = true;
   try {
     if (includeCells) {
-      const boot = await api('/api/bootstrap');
+      const canDelta = lastCellsVersion > 0 && builtCells.length > 0;
+      const bootUrl = canDelta ? `/api/bootstrap?cells_since=${lastCellsVersion}` : '/api/bootstrap';
+      const boot = await api(bootUrl, { timeoutMs: 15000 });
+      const isDelta = boot.cells_mode === 'delta';
+      trackEventMeta(boot, !isDelta);
       if (Array.isArray(boot.cells_flat)) {
-        replaceBuiltCellsFromFlat(boot.cells_flat);
+        if (isDelta) {
+          if (boot.cells_flat.length > 0) {
+            appendFlatCells(boot.cells_flat);
+            pushHeatCells(boot.cells_flat);
+          }
+        } else {
+          replaceBuiltCellsFromFlat(boot.cells_flat);
+        }
         delete boot.cells_flat;
       } else if (Array.isArray(boot.cells)) {
         const flat = [];
         for (const pair of boot.cells) {
           if (Array.isArray(pair) && pair.length >= 2) flat.push(pair[0], pair[1]);
         }
-        replaceBuiltCellsFromFlat(flat);
+        if (isDelta) {
+          if (flat.length > 0) {
+            appendFlatCells(flat);
+            pushHeatCells(flat);
+          }
+        } else {
+          replaceBuiltCellsFromFlat(flat);
+        }
         delete boot.cells;
       }
       mergeSpeedHistory(boot.speed_history);
       state = boot;
     } else {
-      const next = await api('/api/state');
+      const next = await api('/api/state', { timeoutMs: 10000 });
+      trackEventMeta(next);
       mergeSpeedHistory(next.speed_history);
       state = next;
+    }
+    bootstrapFailCount = 0;
+    if (bootstrapRetryTimer) {
+      clearTimeout(bootstrapRetryTimer);
+      bootstrapRetryTimer = null;
     }
     if (!state.regions.some((r) => r.id === selectedId) && state.regions.length > 0) {
       selectedId = state.regions[0].id;
@@ -381,7 +455,19 @@ async function loadState(includeCells = true) {
         speed_history: speedHistory,
       }));
     } catch {}
+    updateLiveBadge();
     scheduleRender('all');
+  } catch (err) {
+    if (includeCells && !bootstrapRetryTimer && !isOffline) {
+      const base = Math.min(15000, 2000 * (2 ** Math.min(3, bootstrapFailCount++)));
+      const delay = Math.round(base * (0.85 + Math.random() * 0.3));
+      bootstrapRetryTimer = setTimeout(() => {
+        bootstrapRetryTimer = null;
+        if (!isOffline) loadState(true).catch(() => {});
+      }, delay);
+    }
+    updateLiveBadge();
+    throw err;
   } finally {
     reloadInFlight = false;
     if (reloadQueued) {
@@ -565,7 +651,7 @@ function hasBotWarning(m) {
   if (!m) return false;
   const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
   const staleSec = Number.isNaN(ts) ? 9999 : Math.floor((Date.now() - ts) / 1000);
-  if (m.status !== 'offline' && staleSec >= 25 && staleSec < 600) return true;
+  if (m.status !== 'offline' && staleSec >= Math.floor(BOT_DELAYED_MS / 1000) && staleSec < 600) return true;
   if (!isBotOnline(m)) return false;
   const t = getTele(m);
   if (t.hp !== undefined && Number(t.hp) > 0 && Number(t.hp) <= 10) return true;
@@ -1707,7 +1793,10 @@ function renderMembers() {
     const isFollowing = followBotEnabled && isFocused;
     const statusLabel = !online ? 'Offline' : (t.state_text || BOT_STATUS_LABEL[m.status] || m.status);
     const seenLabel = formatLastSeen(m.last_seen);
-    const sig = JSON.stringify([idx, m.id, online, statusLabel, posText, m.current_region, m.total_built, seenLabel, t, isConfirmingDel, isFocused, isFollowing]);
+    const lastTs = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    const staleSec = Number.isNaN(lastTs) ? 0 : Math.max(0, Math.floor((Date.now() - lastTs) / 1000));
+    const delayedBucket = (online && staleSec >= Math.floor(BOT_DELAYED_MS / 1000)) ? Math.floor(staleSec / 5) : 0;
+    const sig = JSON.stringify([idx, m.id, online, delayedBucket, statusLabel, posText, m.current_region, m.total_built, seenLabel, t, isConfirmingDel, isFocused, isFollowing]);
 
     let card = memberNodeMap.get(m.name);
     if (!card) {
@@ -1755,6 +1844,9 @@ function renderMembers() {
       }
       if (online && m.status === 'building' && t.bpm === 0) {
         chips.push(`<span class="stat-chip warn">Đứng yên</span>`);
+      }
+      if (online && staleSec >= Math.floor(BOT_DELAYED_MS / 1000)) {
+        chips.push(`<span class="stat-chip warn" title="Bot tạm trễ nhịp cập nhật, vẫn giữ online tới 45s">Trễ ${staleSec}s</span>`);
       }
       const invLoose = Number(t.obs || 0) + Number(t.cry || 0);
       if (online && t.bpm > 0 && invLoose > 0) {
@@ -2029,34 +2121,181 @@ document.querySelectorAll('#legendFilter .filter-pill').forEach((pill) => {
   });
 });
 
-// ==================== SSE CONNECTION ====================
+// ==================== SSE CONNECTION, WATCHDOG & POLLING FALLBACK ====================
 
-function connectSSE() {
+function updateLiveBadge() {
+  const badge = el('liveBadge');
+  const text = el('liveText');
+  if (!badge || !text) return;
+  badge.classList.remove('ok', 'warn', 'bad');
+  if (isOffline) {
+    badge.classList.add('bad');
+    text.textContent = 'Ngoại tuyến (chờ mạng)';
+    return;
+  }
+  if (usingPolling) {
+    const lagSec = lastSyncAt > 0 ? Math.max(0, Math.floor((Date.now() - lastSyncAt) / 1000)) : 0;
+    badge.classList.add('warn');
+    text.textContent = lagSec >= 15 ? `Dự phòng • trễ ${lagSec}s` : 'Dự phòng (Polling)';
+    return;
+  }
+  if (hadSseDisconnect || !eventSource || eventSource.readyState !== EventSource.OPEN) {
+    badge.classList.add('bad');
+    text.textContent = 'Mất kết nối, đang thử lại...';
+    return;
+  }
+  const lagSec = lastSseActivityAt > 0 ? Math.max(0, Math.floor((Date.now() - lastSseActivityAt) / 1000)) : 0;
+  if (lagSec >= 15) {
+    badge.classList.add('warn');
+    text.textContent = `Live • trễ ${lagSec}s`;
+  } else {
+    badge.classList.add('ok');
+    text.textContent = 'Live Sync';
+  }
+}
+
+function clearSseRetry() {
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = null;
+  }
+}
+
+function stopPollingFallback() {
+  usingPolling = false;
+  if (pollingTimer) {
+    clearTimeout(pollingTimer);
+    pollingTimer = null;
+  }
+  if (sseProbeTimer) {
+    clearInterval(sseProbeTimer);
+    sseProbeTimer = null;
+  }
+}
+
+async function runPollCycle() {
+  if (!usingPolling || isOffline) return;
+  try {
+    if (state.regions.length === 0) {
+      await loadState(true);
+    } else {
+      await loadState(false);
+      if (lastCellsVersion > 0) {
+        const delta = await api(`/api/built-cells?since=${lastCellsVersion}`, { timeoutMs: 10000 });
+        trackEventMeta(delta);
+        if (Array.isArray(delta.cells_flat) && delta.cells_flat.length > 0) {
+          if (delta.cells_mode === 'delta') {
+            appendFlatCells(delta.cells_flat);
+            pushHeatCells(delta.cells_flat);
+          } else {
+            replaceBuiltCellsFromFlat(delta.cells_flat);
+          }
+          scheduleRender('live');
+        }
+      }
+    }
+  } catch {}
+  updateLiveBadge();
+  if (usingPolling && !isOffline) {
+    if (pollingTimer) clearTimeout(pollingTimer);
+    pollingTimer = setTimeout(runPollCycle, document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS);
+  }
+}
+
+function startPollingFallback() {
+  if (usingPolling) return;
+  usingPolling = true;
+  clearSseRetry();
+  updateLiveBadge();
+  runPollCycle();
+  if (!sseProbeTimer) {
+    sseProbeTimer = setInterval(() => {
+      if (usingPolling && !isOffline && !document.hidden) {
+        connectSSE(true);
+      }
+    }, SSE_PROBE_MS);
+  }
+}
+
+function scheduleSseReconnect() {
+  if (isOffline || sseRetryTimer) return;
+  if (sseFailCount >= SSE_MAX_FAILS_BEFORE_POLL) {
+    startPollingFallback();
+    return;
+  }
+  const base = Math.min(20000, 1500 * (2 ** Math.max(0, sseFailCount - 1)));
+  const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+  sseRetryTimer = setTimeout(() => {
+    sseRetryTimer = null;
+    if (!isOffline && !usingPolling) {
+      connectSSE(false);
+    }
+  }, delay);
+}
+
+function connectSSE(isProbe = false) {
+  if (isOffline) return;
+  clearSseRetry();
   if (eventSource) {
     try { eventSource.close(); } catch {}
     eventSource = null;
   }
-  const es = new EventSource('/api/events');
+  const qs = lastEventId > 0 ? `?since=${lastEventId}` : '';
+  const es = new EventSource(`/api/events${qs}`);
   eventSource = es;
 
   es.onopen = () => {
-    el('liveBadge').classList.add('ok');
-    el('liveText').textContent = 'Live Sync';
-    if (hadSseDisconnect) {
-      hadSseDisconnect = false;
+    if (eventSource !== es) return;
+    sseFailCount = 0;
+    lastSseActivityAt = Date.now();
+    const wasFallback = usingPolling;
+    stopPollingFallback();
+    const needCatchup = hadSseDisconnect || wasFallback || state.regions.length === 0;
+    hadSseDisconnect = false;
+    updateLiveBadge();
+    if (needCatchup && lastEventId === 0) {
+      loadState(true).catch(() => {});
+    } else if (state.regions.length === 0) {
       loadState(true).catch(() => {});
     }
   };
 
+  es.addEventListener('ping', (ev) => {
+    if (eventSource !== es) return;
+    lastSseActivityAt = Date.now();
+    try {
+      trackEventMeta(JSON.parse(ev.data));
+    } catch {}
+    updateLiveBadge();
+  });
+
   es.onmessage = (ev) => {
+    if (eventSource !== es) return;
+    lastSseActivityAt = Date.now();
     let msg;
     try {
       msg = JSON.parse(ev.data);
     } catch {
       return;
     }
+    if (msg.type === 'connected') {
+      if (Number.isInteger(Number(msg.event_id)) && lastEventId === 0) {
+        trackEventMeta(msg);
+      } else {
+        lastSyncAt = Date.now();
+      }
+      updateLiveBadge();
+      return;
+    }
+    if (msg.type === 'resync') {
+      trackEventMeta(msg, true);
+      loadState(true).catch(() => {});
+      return;
+    }
+    trackEventMeta(msg);
     if (msg.type === 'patch') {
       applyLivePatch(msg);
+      updateLiveBadge();
       return;
     }
     if (msg.type === 'speed') {
@@ -2064,6 +2303,7 @@ function connectSSE() {
       if (msg.summary) state.summary = msg.summary;
       renderSummary();
       if (activeTab === 'analytics') renderHistoryChart();
+      updateLiveBadge();
       return;
     }
     if (msg.type === 'sync') {
@@ -2094,15 +2334,73 @@ function connectSSE() {
   };
 
   es.onerror = () => {
+    if (eventSource !== es) return;
+    try { es.close(); } catch {}
+    eventSource = null;
     hadSseDisconnect = true;
-    el('liveBadge').classList.remove('ok');
-    el('liveText').textContent = 'Mất kết nối, đang thử lại...';
+    if (!isProbe) {
+      sseFailCount++;
+    }
+    updateLiveBadge();
+    if (!isProbe) {
+      scheduleSseReconnect();
+    }
   };
 }
 
+setInterval(() => {
+  updateLiveBadge();
+  if (isOffline || usingPolling || !eventSource) return;
+  if (lastSseActivityAt > 0 && (Date.now() - lastSseActivityAt) > SSE_WATCHDOG_MS) {
+    try { eventSource.close(); } catch {}
+    eventSource = null;
+    hadSseDisconnect = true;
+    sseFailCount++;
+    updateLiveBadge();
+    scheduleSseReconnect();
+  }
+}, 5000);
+
+window.addEventListener('offline', () => {
+  isOffline = true;
+  clearSseRetry();
+  if (pollingTimer) {
+    clearTimeout(pollingTimer);
+    pollingTimer = null;
+  }
+  if (bootstrapRetryTimer) {
+    clearTimeout(bootstrapRetryTimer);
+    bootstrapRetryTimer = null;
+  }
+  if (eventSource) {
+    try { eventSource.close(); } catch {}
+    eventSource = null;
+  }
+  hadSseDisconnect = true;
+  updateLiveBadge();
+});
+
 window.addEventListener('online', () => {
-  connectSSE();
+  isOffline = false;
+  sseFailCount = 0;
+  stopPollingFallback();
+  updateLiveBadge();
+  connectSSE(false);
   loadState(true).catch(() => {});
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || isOffline) return;
+  if (usingPolling) {
+    if (pollingTimer) clearTimeout(pollingTimer);
+    runPollCycle();
+    return;
+  }
+  const staleMs = lastSseActivityAt > 0 ? Date.now() - lastSseActivityAt : Infinity;
+  if (!eventSource || eventSource.readyState !== EventSource.OPEN || staleMs > 20000) {
+    connectSSE(false);
+    loadState(true).catch(() => {});
+  }
 });
 
 // ==================== MAP ZOOM, PAN & TOUCH PINCH ====================
@@ -2656,6 +2954,8 @@ async function refreshBotDetail(name) {
       ? '<div class="empty-state">Chưa có log riêng cho bot này.</div>'
       : botLogs.map((l) => `<div class="mini-log-row"><span>${l.region_id ? `<strong>[${esc(l.region_id)}]</strong> ` : ''}${esc(l.detail)}</span><span class="mono">${esc(formatClock(l.created_at))}</span></div>`).join('');
   }
+  if (detailInFlight) return;
+  detailInFlight = true;
   try {
     const res = await api(`/api/bot/${encodeURIComponent(m.name)}/history`);
     if (detailBotName !== name) return;
@@ -2665,6 +2965,8 @@ async function refreshBotDetail(name) {
     drawBotSpeedChart(res.samples || []);
   } catch {
     drawBotSpeedChart([]);
+  } finally {
+    detailInFlight = false;
   }
 }
 
@@ -2674,7 +2976,7 @@ function openBotDetail(name) {
   refreshBotDetail(name);
   if (detailRefreshTimer) clearInterval(detailRefreshTimer);
   detailRefreshTimer = setInterval(() => {
-    if (detailBotName) refreshBotDetail(detailBotName);
+    if (detailBotName && !document.hidden) refreshBotDetail(detailBotName);
   }, 10000);
 }
 
@@ -2893,12 +3195,19 @@ el('regionQuickForm')?.addEventListener('submit', async (e) => {
   const status = el('inspStatusSelect')?.value || 'todo';
   const note = (el('inspNoteInput')?.value || '').trim();
   try {
-    await api(`/api/regions/${encodeURIComponent(selectedId)}`, {
+    const res = await api(`/api/regions/${encodeURIComponent(selectedId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ status, note, actor: 'Manager' }),
     });
+    if (res?.region) {
+      const idx = state.regions.findIndex((r) => r.id === res.region.id);
+      if (idx >= 0) state.regions[idx] = res.region;
+      builtCanvasDirty = true;
+      scheduleRender('all');
+    } else {
+      await loadState(false);
+    }
     showToast(`Đã cập nhật ${selectedId} → ${STATUS_LABEL[status] || status}`);
-    await loadState(false);
   } catch (err) {
     showToast(`Lỗi lưu ${selectedId}: ${err.message}`);
   }
