@@ -728,6 +728,14 @@ select:focus-visible {
   bottom: 78px;
 }
 
+.map-stage.replay-open #markersLayer,
+.map-stage.replay-open #waypointsLayer,
+.map-stage.replay-open #trailCanvas,
+.map-stage.replay-open #measureCanvas,
+.map-stage.replay-open #measureBadge {
+  display: none !important;
+}
+
 .replay-bar {
   position: absolute;
   left: 10px;
