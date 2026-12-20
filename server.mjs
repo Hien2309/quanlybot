@@ -651,38 +651,80 @@ function recordBuiltCell(px, pz, builderName = '', builtAtIso = nowIso()) {
 function buildReplayResponse(builderFilter = '', onlyTimed = false) {
   const targetBuilder = builderFilter ? String(builderFilter).trim().toLowerCase() : '';
   const builderCounts = Object.fromEntries(builderCountsMap.entries());
+  const totalAll = builtTimelineFlat.length / 4;
+  const sourceNote = 'Ô cũ chưa có giờ đặt được xếp theo thứ tự lưu DB (ctid/rowid); ô mới ghi chính xác thời gian & tên bot.';
+
+  const filteredBuilderCounts = {};
+  let filteredTimedCount = 0;
+  let filteredLegacyCount = 0;
+  let timedStartIdx = -1;
+
   if (!targetBuilder && !onlyTimed) {
+    for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
+      const ts = builtTimelineFlat[i + 2];
+      const bIdx = builtTimelineFlat[i + 3];
+      if (ts > 0) {
+        filteredTimedCount++;
+        if (timedStartIdx === -1) timedStartIdx = i / 4;
+        const bName = bIdx > 0 ? builderDict[bIdx] : '';
+        if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
+      } else {
+        filteredLegacyCount++;
+        const bName = bIdx > 0 ? builderDict[bIdx] : '';
+        if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
+      }
+    }
     return {
-      total: builtTimelineFlat.length / 4,
+      total: totalAll,
+      total_all: totalAll,
       timed_count: timelineTimedCount,
       legacy_count: timelineLegacyCount,
+      filtered_timed_count: filteredTimedCount,
+      filtered_legacy_count: filteredLegacyCount,
+      timed_start_idx: timedStartIdx,
       builders: builderDict,
       builder_counts: builderCounts,
+      filtered_builder_counts: filteredBuilderCounts,
       first_ts: timelineFirstTs || null,
       last_ts: timelineLastTs || null,
-      source_note: 'Ô cũ chưa có giờ đặt được xếp theo thứ tự lưu DB (ctid/rowid); ô mới ghi chính xác thời gian & tên bot.',
+      source_note: sourceNote,
       cells_version: cellsVersion,
       frames: builtTimelineFlat,
     };
   }
+
+  // Always compute filtered_builder_counts matching onlyTimed so dropdown counts stay exact
+  for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
+    const ts = builtTimelineFlat[i + 2];
+    if (onlyTimed && ts <= 0) continue;
+    const bIdx = builtTimelineFlat[i + 3];
+    const bName = bIdx > 0 ? builderDict[bIdx] : '';
+    if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
+  }
+
   const matchIdx = targetBuilder
     ? builderDict.findIndex((b, idx) => idx > 0 && b.toLowerCase() === targetBuilder)
     : -1;
-  if (targetBuilder && targetBuilder !== '__legacy__' && matchIdx === -1) {
+  const wantLegacy = targetBuilder === '__legacy__';
+  if ((targetBuilder && !wantLegacy && matchIdx === -1) || (wantLegacy && onlyTimed)) {
     return {
       total: 0,
+      total_all: totalAll,
       timed_count: timelineTimedCount,
       legacy_count: timelineLegacyCount,
+      filtered_timed_count: 0,
+      filtered_legacy_count: 0,
+      timed_start_idx: -1,
       builders: builderDict,
       builder_counts: builderCounts,
-      first_ts: timelineFirstTs || null,
-      last_ts: timelineLastTs || null,
-      source_note: 'Ô cũ chưa có giờ đặt được xếp theo thứ tự lưu DB (ctid/rowid); ô mới ghi chính xác thời gian & tên bot.',
+      filtered_builder_counts: filteredBuilderCounts,
+      first_ts: null,
+      last_ts: null,
+      source_note: sourceNote,
       cells_version: cellsVersion,
       frames: [],
     };
   }
-  const wantLegacy = targetBuilder === '__legacy__';
   const frames = [];
   let firstTs = 0;
   let lastTs = 0;
@@ -694,21 +736,31 @@ function buildReplayResponse(builderFilter = '', onlyTimed = false) {
     if (onlyTimed && ts <= 0) continue;
     if (wantLegacy && bIdx !== 0) continue;
     if (!wantLegacy && targetBuilder && bIdx !== matchIdx) continue;
+    const frameIdx = frames.length / 4;
     frames.push(px, pz, ts, bIdx);
     if (ts > 0) {
+      filteredTimedCount++;
+      if (timedStartIdx === -1) timedStartIdx = frameIdx;
       if (firstTs === 0 || ts < firstTs) firstTs = ts;
       if (ts > lastTs) lastTs = ts;
+    } else {
+      filteredLegacyCount++;
     }
   }
   return {
     total: frames.length / 4,
+    total_all: totalAll,
     timed_count: timelineTimedCount,
     legacy_count: timelineLegacyCount,
+    filtered_timed_count: filteredTimedCount,
+    filtered_legacy_count: filteredLegacyCount,
+    timed_start_idx: timedStartIdx,
     builders: builderDict,
     builder_counts: builderCounts,
+    filtered_builder_counts: filteredBuilderCounts,
     first_ts: firstTs || null,
     last_ts: lastTs || null,
-    source_note: 'Ô cũ chưa có giờ đặt được xếp theo thứ tự lưu DB (ctid/rowid); ô mới ghi chính xác thời gian & tên bot.',
+    source_note: sourceNote,
     cells_version: cellsVersion,
     frames,
   };

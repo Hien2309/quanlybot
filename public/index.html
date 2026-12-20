@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="preload" as="image" href="/logo-preview.png?v=10" />
-  <link rel="stylesheet" href="/styles.css?v=10" />
+  <link rel="stylesheet" href="/styles.css?v=11" />
 </head>
 <body>
   <header class="topbar">
@@ -129,28 +129,41 @@
           <div class="markers-layer" id="markersLayer"></div>
         </div>
         <div class="measure-badge mono hidden" id="measureBadge" title="Nhấn để xóa đường đo"></div>
-        <div class="replay-bar hidden" id="replayBar" role="region" aria-label="Phát lại tiến độ xây dựng">
-          <div class="replay-row">
-            <button type="button" class="btn-mini replay-play-btn" id="replayPlayBtn" title="Phát / Tạm dừng (Space)">Phát</button>
-            <button type="button" class="btn-mini" id="replayRestartBtn" title="Xem lại từ đầu">↺</button>
-            <input type="range" id="replayScrubber" class="replay-scrubber" min="0" max="0" value="0" aria-label="Thanh tua tiến độ" />
-            <select id="replaySpeedSelect" class="replay-select" title="Tốc độ phát (ô/giây)">
-              <option value="20">1× (20/s)</option>
-              <option value="100">5× (100/s)</option>
-              <option value="400" selected>20× (400/s)</option>
-              <option value="1500">75× (1500/s)</option>
-              <option value="4000">200× (4000/s)</option>
-            </select>
-            <select id="replayBuilderSelect" class="replay-select" title="Lọc theo bot">
-              <option value="">Tất cả bot</option>
-            </select>
-            <button type="button" class="btn-mini" id="replayTimedBtn" aria-pressed="false" title="Chỉ xem các ô mới có giờ đặt chính xác">Chỉ ô có giờ</button>
-            <button type="button" class="btn-mini" id="replayRefreshBtn" title="Tải lại dữ liệu replay mới nhất">↻</button>
-            <button type="button" class="btn-mini" id="replayCloseBtn" title="Đóng Replay (Esc)">Đóng</button>
-          </div>
-          <div class="replay-meta mono" id="replayMeta">Đang chờ tải dữ liệu replay...</div>
-        </div>
         <div class="map-hud-float mono" id="mapHud">Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Phím G/L/T/M/P/R/F</div>
+      </div>
+
+      <div class="replay-bar hidden" id="replayBar" role="region" aria-label="Phát lại tiến độ xây dựng">
+        <div class="replay-row">
+          <button type="button" class="btn-mini replay-play-btn" id="replayPlayBtn" title="Phát / Tạm dừng (Space)">Phát</button>
+          <button type="button" class="btn-mini" id="replayRestartBtn" title="Xem lại từ đầu">↺</button>
+          <div class="replay-scrub-wrap">
+            <input type="range" id="replayScrubber" class="replay-scrubber" min="0" max="0" value="0" aria-label="Thanh tua tiến độ" />
+            <div class="replay-timed-marker hidden" id="replayTimedMarker" title="Ranh giới bắt đầu ô có giờ đặt chính xác"></div>
+          </div>
+          <select id="replayModeSelect" class="replay-select" title="Chế độ phát lại">
+            <option value="cells" selected>Theo ô</option>
+            <option value="time">Theo giờ thực</option>
+          </select>
+          <select id="replaySpeedSelect" class="replay-select" title="Tốc độ phát">
+            <option value="20">1× (20/s)</option>
+            <option value="100">5× (100/s)</option>
+            <option value="400" selected>20× (400/s)</option>
+            <option value="1500">75× (1500/s)</option>
+            <option value="4000">200× (4000/s)</option>
+          </select>
+          <select id="replayColorSelect" class="replay-select" title="Chế độ màu bản đồ">
+            <option value="map" selected>Màu gốc</option>
+            <option value="bot">Màu theo bot</option>
+          </select>
+          <select id="replayBuilderSelect" class="replay-select" title="Lọc theo bot">
+            <option value="">Tất cả bot</option>
+          </select>
+          <button type="button" class="btn-mini" id="replayTimedBtn" aria-pressed="false" title="Chỉ xem các ô mới có giờ đặt chính xác">Chỉ ô có giờ</button>
+          <button type="button" class="btn-mini replay-refresh-btn" id="replayRefreshBtn" title="Tải lại dữ liệu replay mới nhất">↻</button>
+          <button type="button" class="btn-mini" id="replayCloseBtn" title="Đóng Replay (Esc)">Đóng</button>
+        </div>
+        <div class="replay-meta-grid mono" id="replayMeta">Đang chờ tải dữ liệu replay...</div>
+        <div class="replay-legend hidden" id="replayLegend" aria-label="Chú thích màu bot"></div>
       </div>
     </section>
 
@@ -371,6 +384,6 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=10" defer></script>
+  <script src="/app.js?v=11" defer></script>
 </body>
 </html>

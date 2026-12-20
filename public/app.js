@@ -105,11 +105,33 @@ let replayIndex = 0;
 let replayDrawnIndex = 0;
 let replayBuilderFilter = '';
 let replayOnlyTimed = false;
+let replayMode = 'cells';
+let replayColorMode = 'map';
+let replayCurrentTsMs = 0;
+let replayDrawnColorMode = 'map';
 let replayRafId = null;
 let replayLastFrameMs = 0;
 let replayMaskCanvas = null;
 let replayDrawnBitmap = null;
 let replayFlashBox = null;
+const replayRegionCounts = new Uint32Array(16);
+const REPLAY_BOT_COLORS = ['#22d3ee', '#e879f9', '#fbbf24', '#4ade80', '#fb7185', '#60a5fa', '#a3e635', '#fb923c', '#2dd4bf', '#f472b6'];
+const REPLAY_LEGACY_COLOR = '#64748b';
+const REPLAY_GAP_SKIP_MS = 120000;
+const REPLAY_CELL_SPEEDS = [
+  ['20', '1× (20/s)'],
+  ['100', '5× (100/s)'],
+  ['400', '20× (400/s)'],
+  ['1500', '75× (1500/s)'],
+  ['4000', '200× (4000/s)'],
+];
+const REPLAY_TIME_SPEEDS = [
+  ['60', '60× (1p/s)'],
+  ['300', '300× (5p/s)'],
+  ['1800', '1800× (30p/s)'],
+  ['7200', '7200× (2g/s)'],
+  ['28800', '28800× (8g/s)'],
+];
 let lastHeatFrameMs = 0;
 let analyticsThrottleTimer = null;
 let lastAnalyticsRenderAt = 0;
@@ -273,6 +295,7 @@ function trackEventMeta(msg, allowReset = false) {
     const cv = Number(msg.cells_version);
     if (Number.isInteger(cv) && cv >= 0 && (allowReset || cv > lastCellsVersion)) {
       lastCellsVersion = cv;
+      if (replayActive && typeof updateReplayNewBadge === 'function') updateReplayNewBadge();
     }
   }
   lastSyncAt = Date.now();
@@ -798,6 +821,24 @@ function renderWaypointsList() {
   }
 }
 
+function updateWpCoordPreview() {
+  const x = Number(el('wpXInput')?.value ?? pendingPinCoord?.x ?? 0);
+  const y = Number(el('wpYInput')?.value ?? pendingPinCoord?.y ?? 319);
+  const z = Number(el('wpZInput')?.value ?? pendingPinCoord?.z ?? 0);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+  const rx = Math.round(x);
+  const ry = Math.round(y);
+  const rz = Math.round(z);
+  pendingPinCoord = { x: rx, y: ry, z: rz };
+  if (el('wpCoordPreview')) {
+    el('wpCoordPreview').textContent = `X: ${rx}, Y: ${ry}, Z: ${rz} (Nether ${Math.round(rx / 8)}, ${Math.round(rz / 8)})`;
+  }
+}
+
+['wpXInput', 'wpYInput', 'wpZInput'].forEach((id) => {
+  el(id)?.addEventListener('input', updateWpCoordPreview);
+});
+
 function openWaypointModal(wp = null, coord = null) {
   const modal = el('waypointModal');
   if (!modal) return;
@@ -808,10 +849,10 @@ function openWaypointModal(wp = null, coord = null) {
   pendingPinCoord = { x, y, z };
   if (el('wpModalTitle')) el('wpModalTitle').textContent = wp ? `Sửa ghim: ${wp.name}` : 'Ghim tọa độ mới';
   if (el('wpSubmitBtn')) el('wpSubmitBtn').textContent = wp ? 'Cập nhật ghim' : 'Lưu điểm ghim';
-  if (el('wpCoordPreview')) el('wpCoordPreview').textContent = `X: ${x}, Y: ${y}, Z: ${z} (Nether ${Math.round(x / 8)}, ${Math.round(z / 8)})`;
   if (el('wpXInput')) el('wpXInput').value = String(x);
   if (el('wpYInput')) el('wpYInput').value = String(y);
   if (el('wpZInput')) el('wpZInput').value = String(z);
+  updateWpCoordPreview();
   if (el('wpNameInput')) el('wpNameInput').value = wp ? (wp.name || '') : '';
   if (el('wpKindSelect')) el('wpKindSelect').value = wp ? (wp.kind || 'note') : 'note';
   if (el('wpNoteInput')) el('wpNoteInput').value = wp ? (wp.note || '') : '';
@@ -2849,15 +2890,20 @@ function syncFollowButton() {
 el('mapBgImg')?.addEventListener('load', () => {
   brightImgCanvas = null;
   builtCanvasDirty = true;
-  renderBuiltCanvas();
+  if (replayActive) {
+    replayDrawnIndex = 0;
+    renderReplayFrame(replayIndex, -1);
+  } else {
+    renderBuiltCanvas();
+  }
 });
 
 el('exportToggleBtn')?.addEventListener('click', (e) => {
   e.stopPropagation();
   const menu = el('exportMenu');
   if (!menu) return;
-  const open = menu.classList.toggle('hidden');
-  el('exportToggleBtn')?.setAttribute('aria-expanded', String(!open));
+  const isHidden = menu.classList.toggle('hidden');
+  el('exportToggleBtn')?.setAttribute('aria-expanded', String(!isHidden));
 });
 
 el('soundToggleBtn')?.addEventListener('click', () => {
@@ -2874,6 +2920,7 @@ el('tvModeBtn')?.addEventListener('click', () => {
 });
 
 el('measureToggleBtn')?.addEventListener('click', () => {
+  if (replayActive) closeReplay();
   measureMode = !measureMode;
   if (measureMode) pinMode = false;
   else {
@@ -2885,6 +2932,7 @@ el('measureToggleBtn')?.addEventListener('click', () => {
 });
 
 el('pinToggleBtn')?.addEventListener('click', () => {
+  if (replayActive) closeReplay();
   pinMode = !pinMode;
   if (pinMode) {
     measureMode = false;
@@ -3262,6 +3310,7 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
   });
 
   el('followBotBtn')?.addEventListener('click', () => {
+    if (replayActive) closeReplay();
     if (followBotEnabled) {
       followBotEnabled = false;
       syncFollowButton();
@@ -3350,8 +3399,135 @@ el('regionQuickForm')?.addEventListener('submit', async (e) => {
 // ==================== TIMELAPSE REPLAY PLAYER ====================
 
 function formatReplayTs(tsMs) {
-  if (!tsMs || tsMs <= 0) return 'Ước lượng (ctid)';
+  if (!tsMs || tsMs <= 0) return 'Ước lượng DB (ctid)';
   return new Date(tsMs).toLocaleString('vi-VN', { hour12: false });
+}
+
+function getReplayBotColor(bIdx) {
+  if (!bIdx || bIdx <= 0) return REPLAY_LEGACY_COLOR;
+  return REPLAY_BOT_COLORS[(bIdx - 1) % REPLAY_BOT_COLORS.length];
+}
+
+function getReplayRegionSlot(px, pz) {
+  const col = Math.min(3, Math.max(0, Math.floor((px / MAP_IMG_W) * 4)));
+  const row = Math.min(3, Math.max(0, Math.floor((pz / MAP_IMG_H) * 4)));
+  return row * 4 + col;
+}
+
+function getReplayRegionLabel(px, pz) {
+  const col = Math.min(4, Math.max(1, Math.floor((px / MAP_IMG_W) * 4) + 1));
+  const row = Math.min(4, Math.max(1, Math.floor((pz / MAP_IMG_H) * 4) + 1));
+  return `R${row}C${col}`;
+}
+
+function pixelToWorldCenter(px, pz) {
+  return {
+    wx: Math.round(MAP_MIN_X + (px + 0.5) * (MAP_W / MAP_IMG_W)),
+    wz: Math.round(MAP_MIN_Z + (pz + 0.5) * (MAP_H / MAP_IMG_H)),
+  };
+}
+
+function computeReplayInstantRate(clamped) {
+  if (!replayData || clamped < 2) return 0;
+  const frames = replayData.frames || [];
+  const endTs = frames[(clamped - 1) * 4 + 2];
+  if (!endTs || endTs <= 0) return 0;
+  const windowStart = Math.max(0, clamped - 240);
+  let count = 0;
+  let startTs = endTs;
+  for (let i = clamped - 1; i >= windowStart; i--) {
+    const ts = frames[i * 4 + 2];
+    if (!ts || ts <= 0) break;
+    if (endTs - ts > 60000 && count >= 12) break;
+    startTs = ts;
+    count++;
+  }
+  const spanMin = (endTs - startTs) / 60000;
+  if (count < 2 || spanMin <= 0.02) return 0;
+  return Math.round(count / spanMin);
+}
+
+function syncReplaySpeedOptions() {
+  const sel = el('replaySpeedSelect');
+  if (!sel) return;
+  const opts = replayMode === 'time' ? REPLAY_TIME_SPEEDS : REPLAY_CELL_SPEEDS;
+  const curVal = sel.value;
+  sel.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+  if (opts.some(([v]) => v === curVal)) {
+    sel.value = curVal;
+  } else {
+    sel.value = replayMode === 'time' ? '1800' : '400';
+  }
+}
+
+function updateReplayNewBadge() {
+  const btn = el('replayRefreshBtn');
+  if (!btn) return;
+  const hasNew = Boolean(replayData && lastCellsVersion > (replayData.cells_version || 0));
+  btn.classList.toggle('has-new', hasNew);
+  btn.title = hasNew
+    ? `Có dữ liệu mới (phiên bản ${lastCellsVersion} > ${replayData.cells_version}) — nhấn để tải lại`
+    : 'Tải lại dữ liệu replay mới nhất';
+}
+
+function updateReplayTimedMarker() {
+  const marker = el('replayTimedMarker');
+  if (!marker) return;
+  const total = replayData?.total || 0;
+  const startIdx = replayData?.timed_start_idx ?? -1;
+  if (total <= 0 || startIdx <= 0 || startIdx >= total) {
+    marker.classList.add('hidden');
+    return;
+  }
+  const pct = (startIdx / total) * 100;
+  marker.style.left = `${pct.toFixed(2)}%`;
+  marker.title = `Bắt đầu ô có giờ đặt chính xác từ ô #${fmt(startIdx + 1)} (${pct.toFixed(1)}%)`;
+  marker.classList.remove('hidden');
+}
+
+function renderReplayLegend() {
+  const box = el('replayLegend');
+  if (!box) return;
+  if (!replayActive || replayColorMode !== 'bot' || !replayData) {
+    box.classList.add('hidden');
+    return;
+  }
+  const builders = replayData.builders || [''];
+  const counts = replayData.filtered_builder_counts || replayData.builder_counts || {};
+  const legacyCnt = replayData.filtered_legacy_count ?? replayData.legacy_count ?? 0;
+  const total = Math.max(1, replayData.total_all || replayData.total || 1);
+  const items = [];
+  if (!replayOnlyTimed && legacyCnt > 0) {
+    items.push({ key: '__legacy__', label: 'Ô cũ', color: REPLAY_LEGACY_COLOR, count: legacyCnt });
+  }
+  for (let i = 1; i < builders.length; i++) {
+    const b = builders[i];
+    if (!b) continue;
+    const c = Number(counts[b] || 0);
+    if (c <= 0 && replayOnlyTimed) continue;
+    items.push({ key: b, label: b, color: getReplayBotColor(i), count: c });
+  }
+  if (items.length === 0) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  box.innerHTML = '';
+  for (const it of items) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `replay-legend-chip${replayBuilderFilter === it.key ? ' active' : ''}`;
+    const pct = ((it.count / total) * 100).toFixed(1);
+    chip.innerHTML = `<span class="replay-color-dot" style="background:${it.color}"></span><span>${esc(it.label)}</span><span class="mono item-sub">${fmt(it.count)} (${pct}%)</span>`;
+    chip.title = replayBuilderFilter === it.key ? 'Nhấn để bỏ lọc bot này' : `Lọc chỉ xem ${it.label}`;
+    chip.addEventListener('click', () => {
+      replayBuilderFilter = replayBuilderFilter === it.key ? '' : it.key;
+      const sel = el('replayBuilderSelect');
+      if (sel) sel.value = replayBuilderFilter;
+      loadReplayData(false);
+    });
+    box.appendChild(chip);
+  }
 }
 
 function updateReplayUiControls() {
@@ -3365,6 +3541,10 @@ function updateReplayUiControls() {
     timedBtn.classList.toggle('active', replayOnlyTimed);
     timedBtn.setAttribute('aria-pressed', String(replayOnlyTimed));
   }
+  const modeSel = el('replayModeSelect');
+  if (modeSel) modeSel.value = replayMode;
+  const colorSel = el('replayColorSelect');
+  if (colorSel) colorSel.value = replayColorMode;
   const playBtn = el('replayPlayBtn');
   if (playBtn) {
     const total = replayData?.total || 0;
@@ -3372,6 +3552,7 @@ function updateReplayUiControls() {
     else if (total > 0 && Math.floor(replayIndex) >= total) playBtn.textContent = 'Phát lại';
     else playBtn.textContent = 'Phát';
   }
+  updateReplayNewBadge();
 }
 
 function stopReplayPlayback() {
@@ -3400,7 +3581,14 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
     scrubber.value = String(clamped);
   }
 
-  if (canvas && img && img.complete && img.naturalWidth > 0) {
+  const colorChanged = replayDrawnColorMode !== replayColorMode;
+  if (colorChanged) {
+    replayDrawnColorMode = replayColorMode;
+    replayDrawnIndex = 0;
+  }
+
+  const canDrawMap = Boolean(canvas && (replayColorMode === 'bot' || (img && img.complete && img.naturalWidth > 0)));
+  if (canDrawMap) {
     const w = canvas.width;
     const h = canvas.height;
     if (!replayMaskCanvas) {
@@ -3412,28 +3600,14 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
       replayDrawnBitmap = new Uint8Array(w * h);
       replayDrawnIndex = 0;
     }
-    const mctx = replayMaskCanvas.getContext('2d');
-    const bright = ensureBrightImg(img, w, h);
     const ctx = canvas.getContext('2d');
-    mctx.fillStyle = '#ffffff';
     const stepDelta = clamped - replayDrawnIndex;
-    if (replayDrawnIndex > 0 && stepDelta > 0 && stepDelta <= 256) {
-      for (let i = replayDrawnIndex; i < clamped; i++) {
-        const base = i * 4;
-        const px = frames[base];
-        const pz = frames[base + 1];
-        if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
-        const bi = pz * w + px;
-        if (replayDrawnBitmap[bi]) continue;
-        replayDrawnBitmap[bi] = 1;
-        mctx.fillRect(px, pz, 1, 1);
-        ctx.drawImage(bright, px, pz, 1, 1, px, pz, 1, 1);
-      }
-      replayDrawnIndex = clamped;
-    } else {
-      if (clamped < replayDrawnIndex || replayDrawnIndex === 0) {
+
+    if (replayColorMode === 'bot') {
+      if (clamped < replayDrawnIndex || replayDrawnIndex === 0 || colorChanged) {
         replayDrawnBitmap.fill(0);
-        mctx.clearRect(0, 0, w, h);
+        replayRegionCounts.fill(0);
+        ctx.clearRect(0, 0, w, h);
         for (let i = 0; i < clamped; i++) {
           const base = i * 4;
           const px = frames[base];
@@ -3442,7 +3616,9 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
           const bi = pz * w + px;
           if (replayDrawnBitmap[bi]) continue;
           replayDrawnBitmap[bi] = 1;
-          mctx.fillRect(px, pz, 1, 1);
+          replayRegionCounts[getReplayRegionSlot(px, pz)]++;
+          ctx.fillStyle = getReplayBotColor(frames[base + 3]);
+          ctx.fillRect(px, pz, 1, 1);
         }
       } else if (clamped > replayDrawnIndex) {
         for (let i = replayDrawnIndex; i < clamped; i++) {
@@ -3453,17 +3629,68 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
           const bi = pz * w + px;
           if (replayDrawnBitmap[bi]) continue;
           replayDrawnBitmap[bi] = 1;
-          mctx.fillRect(px, pz, 1, 1);
+          replayRegionCounts[getReplayRegionSlot(px, pz)]++;
+          ctx.fillStyle = getReplayBotColor(frames[base + 3]);
+          ctx.fillRect(px, pz, 1, 1);
         }
       }
       replayDrawnIndex = clamped;
-      ctx.clearRect(0, 0, w, h);
-      if (clamped > 0) {
-        ctx.save();
-        ctx.drawImage(replayMaskCanvas, 0, 0);
-        ctx.globalCompositeOperation = 'source-in';
-        ctx.drawImage(bright, 0, 0);
-        ctx.restore();
+    } else {
+      const mctx = replayMaskCanvas.getContext('2d');
+      const bright = ensureBrightImg(img, w, h);
+      mctx.fillStyle = '#ffffff';
+      if (replayDrawnIndex > 0 && stepDelta > 0 && stepDelta <= 256) {
+        for (let i = replayDrawnIndex; i < clamped; i++) {
+          const base = i * 4;
+          const px = frames[base];
+          const pz = frames[base + 1];
+          if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+          const bi = pz * w + px;
+          if (replayDrawnBitmap[bi]) continue;
+          replayDrawnBitmap[bi] = 1;
+          replayRegionCounts[getReplayRegionSlot(px, pz)]++;
+          mctx.fillRect(px, pz, 1, 1);
+          ctx.drawImage(bright, px, pz, 1, 1, px, pz, 1, 1);
+        }
+        replayDrawnIndex = clamped;
+      } else {
+        if (clamped < replayDrawnIndex || replayDrawnIndex === 0 || colorChanged) {
+          replayDrawnBitmap.fill(0);
+          replayRegionCounts.fill(0);
+          mctx.clearRect(0, 0, w, h);
+          for (let i = 0; i < clamped; i++) {
+            const base = i * 4;
+            const px = frames[base];
+            const pz = frames[base + 1];
+            if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+            const bi = pz * w + px;
+            if (replayDrawnBitmap[bi]) continue;
+            replayDrawnBitmap[bi] = 1;
+            replayRegionCounts[getReplayRegionSlot(px, pz)]++;
+            mctx.fillRect(px, pz, 1, 1);
+          }
+        } else if (clamped > replayDrawnIndex) {
+          for (let i = replayDrawnIndex; i < clamped; i++) {
+            const base = i * 4;
+            const px = frames[base];
+            const pz = frames[base + 1];
+            if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+            const bi = pz * w + px;
+            if (replayDrawnBitmap[bi]) continue;
+            replayDrawnBitmap[bi] = 1;
+            replayRegionCounts[getReplayRegionSlot(px, pz)]++;
+            mctx.fillRect(px, pz, 1, 1);
+          }
+        }
+        replayDrawnIndex = clamped;
+        ctx.clearRect(0, 0, w, h);
+        if (clamped > 0) {
+          ctx.save();
+          ctx.drawImage(replayMaskCanvas, 0, 0);
+          ctx.globalCompositeOperation = 'source-in';
+          ctx.drawImage(bright, 0, 0);
+          ctx.restore();
+        }
       }
     }
   }
@@ -3487,7 +3714,7 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
         const px = frames[base];
         const pz = frames[base + 1];
         const isHead = i >= clamped - 3;
-        hctx.fillStyle = isHead ? 'rgba(103, 232, 249, 0.95)' : 'rgba(192, 132, 252, 0.72)';
+        hctx.fillStyle = isHead ? 'rgba(255, 255, 255, 0.96)' : (replayColorMode === 'bot' ? getReplayBotColor(frames[base + 3]) : 'rgba(192, 132, 252, 0.78)');
         const sz = isHead ? 4 : 2;
         const rx = px - (sz > 1 ? 1 : 0);
         const ry = pz - (sz > 1 ? 1 : 0);
@@ -3510,23 +3737,56 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
 
   if (meta) {
     if (replayLoading) {
-      meta.textContent = 'Đang tải dữ liệu replay từ server...';
+      meta.innerHTML = '<span class="replay-stat-chip">Đang tải dữ liệu replay từ server...</span>';
     } else if (total === 0) {
-      meta.textContent = replayOnlyTimed
-        ? 'Chưa có ô mới có giờ đặt sau khi bật ghi replay. Hãy tắt "Chỉ ô có giờ" để xem các ô cũ.'
-        : 'Chưa có ô nào để phát lại.';
+      meta.innerHTML = `<span class="replay-stat-chip legacy">${replayOnlyTimed ? 'Chưa có ô có giờ đặt khớp bộ lọc. Tắt "Chỉ ô có giờ" để xem ô cũ.' : 'Chưa có ô nào để phát lại.'}</span>`;
+    } else if (clamped === 0) {
+      const fLegacy = replayData.filtered_legacy_count ?? replayData.legacy_count ?? 0;
+      const fTimed = replayData.filtered_timed_count ?? replayData.timed_count ?? 0;
+      meta.innerHTML = [
+        `<span class="replay-stat-chip">0 / ${fmt(total)} ô (0.0%)</span>`,
+        `<span class="replay-stat-chip legacy">Ô cũ: ${fmt(fLegacy)}</span>`,
+        `<span class="replay-stat-chip accurate">Ô có giờ: ${fmt(fTimed)}</span>`,
+        replayData.first_ts ? `<span class="replay-stat-chip">Mốc giờ từ: ${esc(formatReplayTs(replayData.first_ts))}</span>` : '',
+      ].filter(Boolean).join('');
     } else {
       const pct = ((clamped / total) * 100).toFixed(1);
-      if (clamped === 0) {
-        meta.textContent = `0 / ${fmt(total)} ô (0.0%) • Ô cũ: ${fmt(replayData.legacy_count || 0)} • Ô có giờ: ${fmt(replayData.timed_count || 0)}`;
-      } else {
-        const base = (clamped - 1) * 4;
-        const tsMs = frames[base + 2];
-        const bName = builders[frames[base + 3]] || 'Ô cũ (chưa ghi bot)';
-        meta.textContent = `${fmt(clamped)} / ${fmt(total)} ô (${pct}%) • ${formatReplayTs(tsMs)} • ${bName}`;
-      }
+      const base = (clamped - 1) * 4;
+      const px = frames[base];
+      const pz = frames[base + 1];
+      const tsMs = frames[base + 2];
+      const bIdx = frames[base + 3];
+      const bName = builders[bIdx] || 'Ô cũ (chưa ghi bot)';
+      const regLabel = getReplayRegionLabel(px, pz);
+      const regSlot = getReplayRegionSlot(px, pz);
+      const { wx, wz } = pixelToWorldCenter(px, pz);
+      const isAccurate = tsMs > 0;
+      const rate = isAccurate ? computeReplayInstantRate(clamped) : 0;
+      const dotHtml = replayColorMode === 'bot' ? `<span class="replay-color-dot" style="background:${getReplayBotColor(bIdx)}"></span>` : '';
+      meta.innerHTML = [
+        `<span class="replay-stat-chip"><strong>${fmt(clamped)}</strong> / ${fmt(total)} ô (${pct}%)</span>`,
+        `<span class="replay-stat-chip ${isAccurate ? 'accurate' : 'legacy'}">${isAccurate ? 'Chính xác' : 'Ước lượng DB'} • ${esc(formatReplayTs(tsMs))}</span>`,
+        `<span class="replay-stat-chip">${dotHtml}${esc(bName)}</span>`,
+        `<span class="replay-stat-chip">${regLabel} (${fmt(replayRegionCounts[regSlot])} ô) • X:${wx} Z:${wz}</span>`,
+        rate > 0 ? `<span class="replay-stat-chip">~${fmt(rate)} ô/phút</span>` : '',
+      ].filter(Boolean).join('');
     }
   }
+}
+
+function findNextIndexForTime(startIdx, targetTsMs) {
+  const frames = replayData?.frames || [];
+  const total = replayData?.total || 0;
+  let lo = Math.max(0, startIdx);
+  let hi = total;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const ts = frames[mid * 4 + 2];
+    if (ts > 0 && ts <= targetTsMs) lo = mid + 1;
+    else if (ts <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function replayTick(now) {
@@ -3540,8 +3800,52 @@ function replayTick(now) {
   if (!replayLastFrameMs) replayLastFrameMs = now;
   const dtSec = Math.min(0.1, Math.max(0, (now - replayLastFrameMs) / 1000));
   replayLastFrameMs = now;
-  const speed = Math.max(1, Number(el('replaySpeedSelect')?.value) || 400);
+  const speed = Math.max(1, Number(el('replaySpeedSelect')?.value) || (replayMode === 'time' ? 1800 : 400));
   const prevIdx = Math.floor(replayIndex);
+
+  if (replayMode === 'time') {
+    const frames = replayData.frames || [];
+    const timedStart = replayData.timed_start_idx ?? -1;
+    if (timedStart < 0) {
+      replayMode = 'cells';
+      syncReplaySpeedOptions();
+      updateReplayUiControls();
+      showToast('Chưa có ô có giờ đặt — chuyển về chế độ Theo ô.');
+      replayRafId = requestAnimationFrame(replayTick);
+      return;
+    }
+    if (prevIdx < timedStart) {
+      replayIndex = timedStart;
+      replayCurrentTsMs = frames[timedStart * 4 + 2];
+      renderReplayFrame(timedStart, prevIdx);
+      replayRafId = requestAnimationFrame(replayTick);
+      return;
+    }
+    if (!replayCurrentTsMs || replayCurrentTsMs <= 0) {
+      replayCurrentTsMs = frames[Math.max(0, prevIdx - 1) * 4 + 2] || frames[timedStart * 4 + 2];
+    }
+    replayCurrentTsMs += speed * 1000 * dtSec;
+    let nextIdx = findNextIndexForTime(prevIdx, replayCurrentTsMs);
+    // Auto-skip long idle pauses (> 2 min) so replay never stalls overnight
+    if (nextIdx === prevIdx && prevIdx < total) {
+      const nextTs = frames[prevIdx * 4 + 2];
+      if (nextTs > replayCurrentTsMs + REPLAY_GAP_SKIP_MS) {
+        replayCurrentTsMs = nextTs;
+        nextIdx = findNextIndexForTime(prevIdx, replayCurrentTsMs);
+      }
+    }
+    replayIndex = Math.min(total, nextIdx);
+    if (nextIdx !== prevIdx) {
+      renderReplayFrame(nextIdx, prevIdx);
+    }
+    if (nextIdx >= total) {
+      stopReplayPlayback();
+      return;
+    }
+    replayRafId = requestAnimationFrame(replayTick);
+    return;
+  }
+
   replayIndex = Math.min(total, replayIndex + speed * dtSec);
   const nextIdx = Math.floor(replayIndex);
   if (nextIdx !== prevIdx) {
@@ -3559,7 +3863,13 @@ function startReplayPlayback() {
   if (Math.floor(replayIndex) >= replayData.total) {
     replayIndex = 0;
     replayDrawnIndex = 0;
+    replayCurrentTsMs = 0;
     renderReplayFrame(0, -1);
+  }
+  if (replayMode === 'time') {
+    const frames = replayData.frames || [];
+    const idx = Math.floor(replayIndex);
+    replayCurrentTsMs = idx > 0 ? (frames[(idx - 1) * 4 + 2] || 0) : 0;
   }
   replayPlaying = true;
   replayLastFrameMs = 0;
@@ -3573,15 +3883,20 @@ function populateReplayBuilderSelect(data) {
   const sel = el('replayBuilderSelect');
   if (!sel || !data) return;
   const prev = replayBuilderFilter;
-  const counts = data.builder_counts || {};
-  const opts = [`<option value="">Tất cả bot (${fmt((data.timed_count || 0) + (data.legacy_count || 0))})</option>`];
-  if ((data.legacy_count || 0) > 0) {
+  const counts = data.filtered_builder_counts || data.builder_counts || {};
+  const fLegacy = data.filtered_legacy_count ?? data.legacy_count ?? 0;
+  const fTimed = data.filtered_timed_count ?? data.timed_count ?? 0;
+  const allTotal = replayOnlyTimed ? (data.timed_count || fTimed) : (data.total_all || (fTimed + fLegacy));
+  const opts = [`<option value="">Tất cả bot (${fmt(allTotal)})</option>`];
+  if (!replayOnlyTimed && (data.legacy_count || 0) > 0) {
     opts.push(`<option value="__legacy__">Ô cũ chưa rõ bot (${fmt(data.legacy_count)})</option>`);
   }
   for (let i = 1; i < (data.builders || []).length; i++) {
     const b = data.builders[i];
     if (!b) continue;
-    opts.push(`<option value="${esc(b)}">${esc(b)} (${fmt(counts[b] || 0)})</option>`);
+    const cnt = Number(counts[b] || 0);
+    if (replayOnlyTimed && cnt <= 0) continue;
+    opts.push(`<option value="${esc(b)}">${esc(b)} (${fmt(cnt)})</option>`);
   }
   sel.innerHTML = opts.join('');
   if (Array.from(sel.options).some((o) => o.value === prev)) {
@@ -3596,10 +3911,15 @@ async function loadReplayData(autoPlay = false) {
   stopReplayPlayback();
   replayLoading = true;
   replayDrawnIndex = 0;
+  replayCurrentTsMs = 0;
   renderReplayFrame(0, -1);
   try {
     const params = new URLSearchParams();
-    if (replayBuilderFilter) params.set('builder', replayBuilderFilter);
+    if (replayBuilderFilter && !(replayOnlyTimed && replayBuilderFilter === '__legacy__')) {
+      params.set('builder', replayBuilderFilter);
+    } else if (replayOnlyTimed && replayBuilderFilter === '__legacy__') {
+      replayBuilderFilter = '';
+    }
     if (replayOnlyTimed) params.set('timed', '1');
     const qs = params.toString();
     const data = await api(`/api/replay${qs ? `?${qs}` : ''}`, { timeoutMs: 25000 });
@@ -3607,8 +3927,11 @@ async function loadReplayData(autoPlay = false) {
     replayData = data;
     replayIndex = 0;
     replayDrawnIndex = 0;
+    replayCurrentTsMs = 0;
     replayLoading = false;
     populateReplayBuilderSelect(data);
+    updateReplayTimedMarker();
+    renderReplayLegend();
     renderReplayFrame(0, -1);
     updateReplayUiControls();
     if (autoPlay && data.total > 0) {
@@ -3617,13 +3940,19 @@ async function loadReplayData(autoPlay = false) {
   } catch (err) {
     replayLoading = false;
     const meta = el('replayMeta');
-    if (meta) meta.textContent = `Lỗi tải replay: ${err.message}`;
+    if (meta) meta.innerHTML = `<span class="replay-stat-chip legacy">Lỗi tải replay: ${esc(err.message)}</span>`;
     updateReplayUiControls();
   }
 }
 
 function openReplay() {
   if (replayActive) return;
+  measureMode = false;
+  pinMode = false;
+  followBotEnabled = false;
+  measurePoints = [];
+  renderMeasureOverlay();
+  syncToggleUi();
   replayActive = true;
   replayFlashBox = null;
   heatCells.length = 0;
@@ -3632,7 +3961,9 @@ function openReplay() {
     heatRafId = null;
   }
   el('mapStage')?.classList.add('replay-open');
+  el('mapPanel')?.classList.add('has-replay');
   el('replayBar')?.classList.remove('hidden');
+  syncReplaySpeedOptions();
   updateReplayUiControls();
   loadReplayData(true);
 }
@@ -3643,7 +3974,9 @@ function closeReplay() {
   replayActive = false;
   replayFlashBox = null;
   el('mapStage')?.classList.remove('replay-open');
+  el('mapPanel')?.classList.remove('has-replay');
   el('replayBar')?.classList.add('hidden');
+  el('replayLegend')?.classList.add('hidden');
   const hCanvas = el('heatCanvas');
   if (hCanvas) {
     hCanvas.getContext('2d').clearRect(0, 0, hCanvas.width, hCanvas.height);
@@ -3674,6 +4007,7 @@ function closeReplay() {
     if (!replayData) return;
     replayIndex = 0;
     replayDrawnIndex = 0;
+    replayCurrentTsMs = 0;
     renderReplayFrame(0, -1);
     updateReplayUiControls();
   });
@@ -3682,8 +4016,29 @@ function closeReplay() {
     const target = Number(e.target.value) || 0;
     const prev = Math.floor(replayIndex);
     replayIndex = target;
+    replayCurrentTsMs = target > 0 ? ((replayData.frames || [])[(target - 1) * 4 + 2] || 0) : 0;
     renderReplayFrame(target, target > prev ? prev : -1);
     updateReplayUiControls();
+  });
+  el('replayModeSelect')?.addEventListener('change', (e) => {
+    replayMode = e.target.value === 'time' ? 'time' : 'cells';
+    syncReplaySpeedOptions();
+    if (replayMode === 'time' && replayData && (replayData.timed_start_idx ?? -1) < 0) {
+      replayMode = 'cells';
+      syncReplaySpeedOptions();
+      showToast('Chưa có ô nào có giờ đặt để phát theo thời gian thực.');
+    } else if (replayMode === 'time' && replayData) {
+      const idx = Math.floor(replayIndex);
+      replayCurrentTsMs = idx > 0 ? ((replayData.frames || [])[(idx - 1) * 4 + 2] || 0) : 0;
+    }
+    updateReplayUiControls();
+  });
+  el('replayColorSelect')?.addEventListener('change', (e) => {
+    replayColorMode = e.target.value === 'bot' ? 'bot' : 'map';
+    renderReplayLegend();
+    if (replayActive && replayData) {
+      renderReplayFrame(replayIndex, -1);
+    }
   });
   el('replayBuilderSelect')?.addEventListener('change', (e) => {
     replayBuilderFilter = e.target.value || '';
@@ -3691,6 +4046,9 @@ function closeReplay() {
   });
   el('replayTimedBtn')?.addEventListener('click', () => {
     replayOnlyTimed = !replayOnlyTimed;
+    if (replayOnlyTimed && replayBuilderFilter === '__legacy__') {
+      replayBuilderFilter = '';
+    }
     updateReplayUiControls();
     if (replayActive) loadReplayData(false);
   });
@@ -3764,6 +4122,16 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (replayPlaying) stopReplayPlayback();
     else startReplayPlayback();
+  }
+  else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && replayActive && replayData) {
+    e.preventDefault();
+    const step = e.shiftKey ? 10 : 100;
+    const prev = Math.floor(replayIndex);
+    const next = Math.max(0, Math.min(replayData.total || 0, prev + (e.key === 'ArrowRight' ? step : -step)));
+    replayIndex = next;
+    replayCurrentTsMs = next > 0 ? ((replayData.frames || [])[(next - 1) * 4 + 2] || 0) : 0;
+    renderReplayFrame(next, next > prev ? prev : -1);
+    updateReplayUiControls();
   }
   else if (e.key === '/') {
     e.preventDefault();
