@@ -108,6 +108,18 @@ let replayOnlyTimed = false;
 let replayRafId = null;
 let replayLastFrameMs = 0;
 let replayMaskCanvas = null;
+let replayDrawnBitmap = null;
+let replayFlashBox = null;
+let lastHeatFrameMs = 0;
+let analyticsThrottleTimer = null;
+let lastAnalyticsRenderAt = 0;
+let lastMatBoxHtml = '';
+let lastLogiHtml = '';
+let lastReadySig = '';
+let lastBarsSig = '';
+let lastHmSig = '';
+const HEAT_CYAN_STYLES = Array.from({ length: 11 }, (_, i) => `rgba(103, 232, 249, ${(i / 10).toFixed(1)})`);
+const HEAT_VIOLET_STYLES = Array.from({ length: 11 }, (_, i) => `rgba(192, 132, 252, ${(i / 10).toFixed(1)})`);
 let hoveredSparkIdx = -1;
 let hoveredHistoryIdx = -1;
 let wpPendingDeleteId = null;
@@ -510,6 +522,29 @@ function scheduleReload(delayMs = 900, includeCells = false) {
   }, delayMs);
 }
 
+function scheduleAnalyticsRender() {
+  const now = performance.now();
+  const elapsed = now - lastAnalyticsRenderAt;
+  if (elapsed >= 1000) {
+    if (analyticsThrottleTimer) {
+      clearTimeout(analyticsThrottleTimer);
+      analyticsThrottleTimer = null;
+    }
+    lastAnalyticsRenderAt = now;
+    renderAnalytics();
+    return;
+  }
+  if (!analyticsThrottleTimer) {
+    analyticsThrottleTimer = setTimeout(() => {
+      analyticsThrottleTimer = null;
+      if (activeTab === 'analytics') {
+        lastAnalyticsRenderAt = performance.now();
+        renderAnalytics();
+      }
+    }, Math.max(80, 1000 - elapsed));
+  }
+}
+
 function renderLivePatch() {
   renderSummary();
   renderAlerts();
@@ -521,7 +556,7 @@ function renderLivePatch() {
   renderInspector();
   el('cntMembers').textContent = state.members.length;
   if (activeTab === 'team') renderMembers();
-  else if (activeTab === 'analytics') renderAnalytics();
+  else if (activeTab === 'analytics') scheduleAnalyticsRender();
   else if (activeTab === 'regions') renderRegionsBreakdown();
 }
 
@@ -565,6 +600,11 @@ function pushHeatCells(flat) {
 function renderHeatFrame(now) {
   heatRafId = null;
   if (replayActive) return;
+  if (heatCells.length > 0 && lastHeatFrameMs > 0 && (now - lastHeatFrameMs) < 32) {
+    heatRafId = requestAnimationFrame(renderHeatFrame);
+    return;
+  }
+  lastHeatFrameMs = now;
   const canvas = el('heatCanvas');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
@@ -572,6 +612,7 @@ function renderHeatFrame(now) {
 
   const ttl = 4500;
   let writeIdx = 0;
+  let lastStyle = '';
   for (let i = 0; i < heatCells.length; i++) {
     const h = heatCells[i];
     const age = now - h.born;
@@ -579,15 +620,21 @@ function renderHeatFrame(now) {
     heatCells[writeIdx++] = h;
     const t = 1 - age / ttl;
     const alpha = Math.min(0.95, t * 1.1);
-    ctx.fillStyle = age < 1200
-      ? `rgba(103, 232, 249, ${alpha})`
-      : `rgba(192, 132, 252, ${alpha * 0.85})`;
+    const isCyan = age < 1200;
+    const bucket = Math.max(0, Math.min(10, Math.round((isCyan ? alpha : alpha * 0.85) * 10)));
+    const style = isCyan ? HEAT_CYAN_STYLES[bucket] : HEAT_VIOLET_STYLES[bucket];
+    if (style !== lastStyle) {
+      ctx.fillStyle = style;
+      lastStyle = style;
+    }
     const sz = age < 800 ? 3 : 2;
     ctx.fillRect(h.px - (sz > 1 ? 1 : 0), h.pz - (sz > 1 ? 1 : 0), sz, sz);
   }
   heatCells.length = writeIdx;
   if (heatCells.length > 0) {
     heatRafId = requestAnimationFrame(renderHeatFrame);
+  } else {
+    lastHeatFrameMs = 0;
   }
 }
 
@@ -966,7 +1013,7 @@ function renderAnalytics() {
     const cryDone = s.cryPlaced !== undefined ? Number(s.cryPlaced) : Math.max(0, totalCry - cryRem);
     const obsPct = s.obsPercent !== undefined ? Number(s.obsPercent) : (totalObs > 0 ? Number(((obsDone / totalObs) * 100).toFixed(1)) : 0);
     const cryPct = s.cryPercent !== undefined ? Number(s.cryPercent) : (totalCry > 0 ? Number(((cryDone / totalCry) * 100).toFixed(1)) : 0);
-    matBox.innerHTML = `
+    const matHtml = `
       <div class="dual-mat-row">
         <div class="dual-mat-head"><span class="obs-text"><strong>Obsidian</strong></span><span class="mono">${fmt(obsDone)} / ${fmt(totalObs)} (${obsPct}%)</span></div>
         <div class="progress-track"><div class="progress-fill obs-fill" style="width:${Math.min(100, obsPct)}%"></div></div>
@@ -976,6 +1023,10 @@ function renderAnalytics() {
         <div class="progress-track"><div class="progress-fill cry-fill" style="width:${Math.min(100, cryPct)}%"></div></div>
       </div>
     `;
+    if (matHtml !== lastMatBoxHtml) {
+      lastMatBoxHtml = matHtml;
+      matBox.innerHTML = matHtml;
+    }
   }
 
   const readyBox = el('fleetReadinessBox');
@@ -987,27 +1038,31 @@ function renderAnalytics() {
     const lowEly = online.filter((m) => { const e = getTele(m).elytra; return e !== undefined && e >= 0 && e <= 20; }).length;
     const stalled = online.filter((m) => m.status === 'building' && getTele(m).bpm === 0).length;
     const avgPing = s.avgPing !== null && s.avgPing !== undefined ? `${s.avgPing}ms` : '-';
-    const tiles = [
-      { label: 'Máu thấp', val: lowHp, cls: lowHp > 0 ? 'bad' : '', filter: 'warn' },
-      { label: 'Hết Totem', val: noTotem, cls: noTotem > 0 ? 'bad' : '', filter: 'warn' },
-      { label: 'Hết EChest', val: noEchest, cls: noEchest > 0 ? 'bad' : '', filter: 'warn' },
-      { label: 'Elytra ≤20%', val: lowEly, cls: lowEly > 0 ? 'warn' : '', filter: 'warn' },
-      { label: 'Đứng yên', val: stalled, cls: stalled > 0 ? 'warn' : '', filter: 'building' },
-      { label: 'Ping TB', val: avgPing, cls: (s.avgPing || 0) >= 250 ? 'warn' : '', filter: 'online' },
-    ];
-    readyBox.innerHTML = '';
-    for (const tile of tiles) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `ready-tile${tile.cls ? ' ' + tile.cls : ''}`;
-      btn.innerHTML = `<span>${esc(tile.label)}</span><strong>${esc(String(tile.val))}</strong>`;
-      btn.addEventListener('click', () => {
-        botStatusFilter = tile.filter;
-        syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
-        activateTab('team');
-        renderMembers();
-      });
-      readyBox.appendChild(btn);
+    const readySig = `${lowHp}|${noTotem}|${noEchest}|${lowEly}|${stalled}|${avgPing}`;
+    if (readySig !== lastReadySig) {
+      lastReadySig = readySig;
+      const tiles = [
+        { label: 'Máu thấp', val: lowHp, cls: lowHp > 0 ? 'bad' : '', filter: 'warn' },
+        { label: 'Hết Totem', val: noTotem, cls: noTotem > 0 ? 'bad' : '', filter: 'warn' },
+        { label: 'Hết EChest', val: noEchest, cls: noEchest > 0 ? 'bad' : '', filter: 'warn' },
+        { label: 'Elytra ≤20%', val: lowEly, cls: lowEly > 0 ? 'warn' : '', filter: 'warn' },
+        { label: 'Đứng yên', val: stalled, cls: stalled > 0 ? 'warn' : '', filter: 'building' },
+        { label: 'Ping TB', val: avgPing, cls: (s.avgPing || 0) >= 250 ? 'warn' : '', filter: 'online' },
+      ];
+      readyBox.innerHTML = '';
+      for (const tile of tiles) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `ready-tile${tile.cls ? ' ' + tile.cls : ''}`;
+        btn.innerHTML = `<span>${esc(tile.label)}</span><strong>${esc(String(tile.val))}</strong>`;
+        btn.addEventListener('click', () => {
+          botStatusFilter = tile.filter;
+          syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
+          activateTab('team');
+          renderMembers();
+        });
+        readyBox.appendChild(btn);
+      }
     }
   }
 
@@ -1022,7 +1077,7 @@ function renderAnalytics() {
     const fwEst = Math.ceil(trips45 * 8);
     const etaMin = historyStats?.sustainedEtaMinutes || s.etaMinutes || null;
     const finishText = etaMin ? formatFinishClock(etaMin) : 'Chưa đủ dữ liệu';
-    logi.innerHTML = `
+    const logiHtml = `
       <div class="logi-item"><span>Tổng Shulker còn</span><strong>${fmt(totalBoxes)} box</strong></div>
       <div class="logi-item"><span>Rương đôi (54 box)</span><strong>${fmt(doubleChests)} rương</strong></div>
       <div class="logi-item"><span>Chuyến Stash (18 box)</span><strong>${fmt(trips18)} lượt</strong></div>
@@ -1032,58 +1087,70 @@ function renderAnalytics() {
       <div class="logi-item"><span>Pháo ước tính (Dur 3)</span><strong>~${fmt(fwEst)} cái</strong></div>
       <div class="logi-item"><span>Trung bình đội bot</span><strong>${s.avgElytra != null ? `Ely ${s.avgElytra}%` : 'Ely -'} • ${s.avgHp != null ? `HP ${s.avgHp}` : 'HP -'}</strong></div>
     `;
+    if (logiHtml !== lastLogiHtml) {
+      lastLogiHtml = logiHtml;
+      logi.innerHTML = logiHtml;
+    }
   }
 
   const bars = el('buildersBarList');
   if (bars) {
     const sorted = [...state.members].sort((a, b) => (b.total_built || 0) - (a.total_built || 0)).slice(0, 8);
-    const maxBuilt = Math.max(1, ...sorted.map((m) => Number(m.total_built || 0)));
-    const totalBuiltAll = Math.max(1, sorted.reduce((acc, m) => acc + Number(m.total_built || 0), 0));
-    if (sorted.length === 0) {
-      bars.innerHTML = '<div class="empty-state">Chưa có dữ liệu bot.</div>';
-    } else {
-      bars.innerHTML = '';
-      for (const m of sorted) {
-        const val = Number(m.total_built || 0);
-        const pctW = Math.round((val / maxBuilt) * 100);
-        const share = ((val / totalBuiltAll) * 100).toFixed(1);
-        const row = document.createElement('div');
-        row.className = 'bar-row';
-        row.innerHTML = `
-          <div class="bar-row-head">
-            <span><strong>${esc(m.name)}</strong> ${isBotOnline(m) ? '• live' : ''}</span>
-            <span class="mono">${fmt(val)} (${share}%)</span>
-          </div>
-          <div class="progress-track"><div class="progress-fill" style="width:${pctW}%"></div></div>
-        `;
-        row.addEventListener('click', () => focusBotByName(m.name, 2.5));
-        bars.appendChild(row);
+    const barsSig = sorted.map((m) => `${m.name}:${m.total_built || 0}:${isBotOnline(m) ? 1 : 0}`).join('|');
+    if (barsSig !== lastBarsSig) {
+      lastBarsSig = barsSig;
+      const maxBuilt = Math.max(1, ...sorted.map((m) => Number(m.total_built || 0)));
+      const totalBuiltAll = Math.max(1, sorted.reduce((acc, m) => acc + Number(m.total_built || 0), 0));
+      if (sorted.length === 0) {
+        bars.innerHTML = '<div class="empty-state">Chưa có dữ liệu bot.</div>';
+      } else {
+        bars.innerHTML = '';
+        for (const m of sorted) {
+          const val = Number(m.total_built || 0);
+          const pctW = Math.round((val / maxBuilt) * 100);
+          const share = ((val / totalBuiltAll) * 100).toFixed(1);
+          const row = document.createElement('div');
+          row.className = 'bar-row';
+          row.innerHTML = `
+            <div class="bar-row-head">
+              <span><strong>${esc(m.name)}</strong> ${isBotOnline(m) ? '• live' : ''}</span>
+              <span class="mono">${fmt(val)} (${share}%)</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${pctW}%"></div></div>
+          `;
+          row.addEventListener('click', () => focusBotByName(m.name, 2.5));
+          bars.appendChild(row);
+        }
       }
     }
   }
 
   const hm = el('miniHeatmap');
   if (hm) {
-    hm.innerHTML = '';
-    for (const r of state.regions) {
-      const pct = r.total_blocks > 0 ? Math.round((r.placed_blocks / r.total_blocks) * 100) : 0;
-      const cell = document.createElement('button');
-      cell.type = 'button';
-      cell.className = 'heat-cell';
-      const alpha = r.status === 'done' ? 0.52 : Math.min(0.46, 0.08 + (pct / 100) * 0.38);
-      cell.style.background = r.status === 'done'
-        ? `rgba(34, 197, 94, ${alpha})`
-        : `rgba(168, 85, 247, ${alpha})`;
-      cell.textContent = `${r.id} ${pct}%`;
-      cell.title = `${r.id}: ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)`;
-      cell.addEventListener('click', () => {
-        selectedId = r.id;
-        savePrefs();
-        renderGrid();
-        renderInspector();
-        if (focusMapOnPos) focusMapOnPos(r.center_x, r.center_z, 2.0);
-      });
-      hm.appendChild(cell);
+    const hmSig = state.regions.map((r) => `${r.id}:${r.status}:${r.placed_blocks}`).join('|');
+    if (hmSig !== lastHmSig) {
+      lastHmSig = hmSig;
+      hm.innerHTML = '';
+      for (const r of state.regions) {
+        const pct = r.total_blocks > 0 ? Math.round((r.placed_blocks / r.total_blocks) * 100) : 0;
+        const cell = document.createElement('button');
+        cell.type = 'button';
+        cell.className = 'heat-cell';
+        const alpha = r.status === 'done' ? 0.52 : Math.min(0.46, 0.08 + (pct / 100) * 0.38);
+        cell.style.background = r.status === 'done'
+          ? `rgba(34, 197, 94, ${alpha})`
+          : `rgba(168, 85, 247, ${alpha})`;
+        cell.textContent = `${r.id} ${pct}%`;
+        cell.title = `${r.id}: ${fmt(r.placed_blocks)} / ${fmt(r.total_blocks)} (${pct}%)`;
+        cell.addEventListener('click', () => {
+          selectedId = r.id;
+          savePrefs();
+          renderGrid();
+          renderInspector();
+          if (focusMapOnPos) focusMapOnPos(r.center_x, r.center_z, 2.0);
+        });
+        hm.appendChild(cell);
+      }
     }
   }
 }
@@ -1394,6 +1461,7 @@ function renderTrailCanvas() {
 
 let maskCanvas = null;
 let brightImgCanvas = null;
+let builtDrawnBitmap = null;
 let builtCanvasDirty = true;
 let renderedCellCount = 0;
 let lastDoneSig = '';
@@ -1465,36 +1533,76 @@ function renderBuiltCanvas() {
     maskCanvas.height = h;
     builtCanvasDirty = true;
   }
+  if (!builtDrawnBitmap || builtDrawnBitmap.length !== w * h) {
+    builtDrawnBitmap = new Uint8Array(w * h);
+    builtCanvasDirty = true;
+  }
 
   const mctx = maskCanvas.getContext('2d');
+  const bright = ensureBrightImg(img, w, h);
+  const ctx = canvas.getContext('2d');
   mctx.fillStyle = '#ffffff';
 
+  const deltaCount = builtCells.length - renderedCellCount;
+  const canIncremental = !builtCanvasDirty && renderedCellCount > 0 && deltaCount > 0 && deltaCount <= 256;
+
+  if (canIncremental) {
+    for (let i = renderedCellCount; i < builtCells.length; i++) {
+      const c = builtCells[i];
+      const px = c[0];
+      const pz = c[1];
+      if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+      const bi = pz * w + px;
+      if (builtDrawnBitmap[bi]) continue;
+      builtDrawnBitmap[bi] = 1;
+      mctx.fillRect(px, pz, 1, 1);
+      ctx.drawImage(bright, px, pz, 1, 1, px, pz, 1, 1);
+    }
+    renderedCellCount = builtCells.length;
+    return;
+  }
+
   if (builtCanvasDirty) {
+    builtDrawnBitmap.fill(0);
     mctx.clearRect(0, 0, w, h);
     for (const r of state.regions) {
       if (r.status === 'done') {
-        const x0 = Math.floor(((r.min_x - MAP_MIN_X) / MAP_W) * w);
-        const z0 = Math.floor(((r.min_z - MAP_MIN_Z) / MAP_H) * h);
-        const rw = Math.ceil((r.width / MAP_W) * w);
-        const rh = Math.ceil((r.height / MAP_H) * h);
-        mctx.fillRect(x0, z0, rw, rh);
+        const x0 = Math.max(0, Math.floor(((r.min_x - MAP_MIN_X) / MAP_W) * w));
+        const z0 = Math.max(0, Math.floor(((r.min_z - MAP_MIN_Z) / MAP_H) * h));
+        const x1 = Math.min(w, x0 + Math.ceil((r.width / MAP_W) * w));
+        const z1 = Math.min(h, z0 + Math.ceil((r.height / MAP_H) * h));
+        mctx.fillRect(x0, z0, x1 - x0, z1 - z0);
+        for (let zz = z0; zz < z1; zz++) {
+          const rowOff = zz * w;
+          builtDrawnBitmap.fill(1, rowOff + x0, rowOff + x1);
+        }
       }
     }
     for (let i = 0; i < builtCells.length; i++) {
       const c = builtCells[i];
-      mctx.fillRect(c[0], c[1], 1, 1);
+      const px = c[0];
+      const pz = c[1];
+      if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+      const bi = pz * w + px;
+      if (builtDrawnBitmap[bi]) continue;
+      builtDrawnBitmap[bi] = 1;
+      mctx.fillRect(px, pz, 1, 1);
     }
     builtCanvasDirty = false;
   } else {
     for (let i = renderedCellCount; i < builtCells.length; i++) {
       const c = builtCells[i];
-      mctx.fillRect(c[0], c[1], 1, 1);
+      const px = c[0];
+      const pz = c[1];
+      if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+      const bi = pz * w + px;
+      if (builtDrawnBitmap[bi]) continue;
+      builtDrawnBitmap[bi] = 1;
+      mctx.fillRect(px, pz, 1, 1);
     }
   }
   renderedCellCount = builtCells.length;
 
-  const bright = ensureBrightImg(img, w, h);
-  const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, w, h);
   ctx.save();
   ctx.drawImage(maskCanvas, 0, 0);
@@ -1507,21 +1615,30 @@ function renderGrid() {
   const container = el('gridOverlay');
   if (!container) return;
   const activeIds = new Set();
+  const botsByRegion = new Map();
+  for (const m of state.members) {
+    if (!m.current_region || !isBotOnline(m)) continue;
+    let arr = botsByRegion.get(m.current_region);
+    if (!arr) {
+      arr = [];
+      botsByRegion.set(m.current_region, arr);
+    }
+    arr.push(m.name);
+  }
 
   for (const r of state.regions) {
     activeIds.add(r.id);
-    const activeBots = state.members
-      .filter((m) => m.current_region === r.id && isBotOnline(m))
-      .map((m) => m.name);
+    const activeBots = botsByRegion.get(r.id);
+    const hasBots = activeBots && activeBots.length > 0;
 
     const pct = r.total_blocks > 0 ? Math.round((r.placed_blocks / r.total_blocks) * 100) : 0;
     const dimCls = filterStatus && r.status !== filterStatus ? ' dimmed' : '';
-    const hasBotCls = activeBots.length > 0 ? ' cell-has-bot' : '';
+    const hasBotCls = hasBots ? ' cell-has-bot' : '';
     const nextClass = `cell status-${r.status}${r.id === selectedId ? ' selected' : ''}${dimCls}${hasBotCls}`;
 
-    let node = gridNodeMap.get(r.id);
-    if (!node) {
-      node = document.createElement('div');
+    let rec = gridNodeMap.get(r.id);
+    if (!rec) {
+      const node = document.createElement('div');
       node.dataset.regionId = r.id;
       node.innerHTML = `
         <div class="cell-top">
@@ -1540,23 +1657,26 @@ function renderGrid() {
         renderInspector();
         if (activeTab === 'regions') renderRegionsBreakdown();
       });
-      gridNodeMap.set(r.id, node);
+      rec = {
+        node,
+        idEl: node.querySelector('.cell-id'),
+        pctEl: node.querySelector('.cell-pct'),
+        asgEl: node.querySelector('.cell-assignee'),
+      };
+      gridNodeMap.set(r.id, rec);
       container.appendChild(node);
     }
-    if (node.className !== nextClass) node.className = nextClass;
-    const idEl = node.querySelector('.cell-id');
-    const pctEl = node.querySelector('.cell-pct');
-    const asgEl = node.querySelector('.cell-assignee');
-    if (idEl.textContent !== r.id) idEl.textContent = r.id;
+    if (rec.node.className !== nextClass) rec.node.className = nextClass;
+    if (rec.idEl.textContent !== r.id) rec.idEl.textContent = r.id;
     const pctStr = `${pct}%`;
-    if (pctEl.textContent !== pctStr) pctEl.textContent = pctStr;
-    const asgStr = activeBots.join(', ');
-    if (asgEl.textContent !== asgStr) asgEl.textContent = asgStr;
+    if (rec.pctEl.textContent !== pctStr) rec.pctEl.textContent = pctStr;
+    const asgStr = hasBots ? activeBots.join(', ') : '';
+    if (rec.asgEl.textContent !== asgStr) rec.asgEl.textContent = asgStr;
   }
 
-  for (const [id, node] of gridNodeMap.entries()) {
+  for (const [id, rec] of gridNodeMap.entries()) {
     if (!activeIds.has(id)) {
-      node.remove();
+      rec.node.remove();
       gridNodeMap.delete(id);
     }
   }
@@ -3288,39 +3408,80 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
       replayMaskCanvas.width = w;
       replayMaskCanvas.height = h;
     }
-    const mctx = replayMaskCanvas.getContext('2d');
-    mctx.fillStyle = '#ffffff';
-    if (clamped < replayDrawnIndex || replayDrawnIndex === 0) {
-      mctx.clearRect(0, 0, w, h);
-      for (let i = 0; i < clamped; i++) {
-        const base = i * 4;
-        mctx.fillRect(frames[base], frames[base + 1], 1, 1);
-      }
-    } else if (clamped > replayDrawnIndex) {
-      for (let i = replayDrawnIndex; i < clamped; i++) {
-        const base = i * 4;
-        mctx.fillRect(frames[base], frames[base + 1], 1, 1);
-      }
+    if (!replayDrawnBitmap || replayDrawnBitmap.length !== w * h) {
+      replayDrawnBitmap = new Uint8Array(w * h);
+      replayDrawnIndex = 0;
     }
-    replayDrawnIndex = clamped;
-
+    const mctx = replayMaskCanvas.getContext('2d');
     const bright = ensureBrightImg(img, w, h);
     const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, w, h);
-    if (clamped > 0) {
-      ctx.save();
-      ctx.drawImage(replayMaskCanvas, 0, 0);
-      ctx.globalCompositeOperation = 'source-in';
-      ctx.drawImage(bright, 0, 0);
-      ctx.restore();
+    mctx.fillStyle = '#ffffff';
+    const stepDelta = clamped - replayDrawnIndex;
+    if (replayDrawnIndex > 0 && stepDelta > 0 && stepDelta <= 256) {
+      for (let i = replayDrawnIndex; i < clamped; i++) {
+        const base = i * 4;
+        const px = frames[base];
+        const pz = frames[base + 1];
+        if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+        const bi = pz * w + px;
+        if (replayDrawnBitmap[bi]) continue;
+        replayDrawnBitmap[bi] = 1;
+        mctx.fillRect(px, pz, 1, 1);
+        ctx.drawImage(bright, px, pz, 1, 1, px, pz, 1, 1);
+      }
+      replayDrawnIndex = clamped;
+    } else {
+      if (clamped < replayDrawnIndex || replayDrawnIndex === 0) {
+        replayDrawnBitmap.fill(0);
+        mctx.clearRect(0, 0, w, h);
+        for (let i = 0; i < clamped; i++) {
+          const base = i * 4;
+          const px = frames[base];
+          const pz = frames[base + 1];
+          if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+          const bi = pz * w + px;
+          if (replayDrawnBitmap[bi]) continue;
+          replayDrawnBitmap[bi] = 1;
+          mctx.fillRect(px, pz, 1, 1);
+        }
+      } else if (clamped > replayDrawnIndex) {
+        for (let i = replayDrawnIndex; i < clamped; i++) {
+          const base = i * 4;
+          const px = frames[base];
+          const pz = frames[base + 1];
+          if (px < 0 || px >= w || pz < 0 || pz >= h) continue;
+          const bi = pz * w + px;
+          if (replayDrawnBitmap[bi]) continue;
+          replayDrawnBitmap[bi] = 1;
+          mctx.fillRect(px, pz, 1, 1);
+        }
+      }
+      replayDrawnIndex = clamped;
+      ctx.clearRect(0, 0, w, h);
+      if (clamped > 0) {
+        ctx.save();
+        ctx.drawImage(replayMaskCanvas, 0, 0);
+        ctx.globalCompositeOperation = 'source-in';
+        ctx.drawImage(bright, 0, 0);
+        ctx.restore();
+      }
     }
   }
 
   if (hCanvas) {
     const hctx = hCanvas.getContext('2d');
-    hctx.clearRect(0, 0, hCanvas.width, hCanvas.height);
+    if (replayFlashBox) {
+      hctx.clearRect(replayFlashBox.x0, replayFlashBox.y0, replayFlashBox.x1 - replayFlashBox.x0, replayFlashBox.y1 - replayFlashBox.y0);
+      replayFlashBox = null;
+    } else {
+      hctx.clearRect(0, 0, hCanvas.width, hCanvas.height);
+    }
     if (clamped > 0) {
       const start = flashFromIdx >= 0 ? Math.max(Math.max(0, clamped - 140), flashFromIdx) : Math.max(0, clamped - 24);
+      let minX = hCanvas.width;
+      let minY = hCanvas.height;
+      let maxX = 0;
+      let maxY = 0;
       for (let i = start; i < clamped; i++) {
         const base = i * 4;
         const px = frames[base];
@@ -3328,7 +3489,21 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
         const isHead = i >= clamped - 3;
         hctx.fillStyle = isHead ? 'rgba(103, 232, 249, 0.95)' : 'rgba(192, 132, 252, 0.72)';
         const sz = isHead ? 4 : 2;
-        hctx.fillRect(px - (sz > 1 ? 1 : 0), pz - (sz > 1 ? 1 : 0), sz, sz);
+        const rx = px - (sz > 1 ? 1 : 0);
+        const ry = pz - (sz > 1 ? 1 : 0);
+        hctx.fillRect(rx, ry, sz, sz);
+        if (rx < minX) minX = rx;
+        if (ry < minY) minY = ry;
+        if (rx + sz > maxX) maxX = rx + sz;
+        if (ry + sz > maxY) maxY = ry + sz;
+      }
+      if (maxX > minX && maxY > minY) {
+        replayFlashBox = {
+          x0: Math.max(0, minX - 1),
+          y0: Math.max(0, minY - 1),
+          x1: Math.min(hCanvas.width, maxX + 1),
+          y1: Math.min(hCanvas.height, maxY + 1),
+        };
       }
     }
   }
@@ -3450,6 +3625,7 @@ async function loadReplayData(autoPlay = false) {
 function openReplay() {
   if (replayActive) return;
   replayActive = true;
+  replayFlashBox = null;
   heatCells.length = 0;
   if (heatRafId) {
     cancelAnimationFrame(heatRafId);
@@ -3465,6 +3641,7 @@ function closeReplay() {
   if (!replayActive) return;
   stopReplayPlayback();
   replayActive = false;
+  replayFlashBox = null;
   el('mapStage')?.classList.remove('replay-open');
   el('replayBar')?.classList.add('hidden');
   const hCanvas = el('heatCanvas');

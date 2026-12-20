@@ -92,6 +92,11 @@ let timelineFirstTs = 0;
 let timelineLastTs = 0;
 let cellsVersion = 0;
 const recentCellsLog = [];
+let cachedFullCellsFlat = null;
+let cachedFullCellsFlatVersion = -1;
+let cachedBuiltCellsFullResp = null;
+const replayEncodedCache = new Map();
+const REPLAY_CACHE_MAX = 12;
 let suppliesCache = [];
 let logsCache = [];
 let waypointsCache = [];
@@ -592,12 +597,17 @@ function getMemoryState() {
 }
 
 function getFlatBuiltCells() {
+  if (cachedFullCellsFlat && cachedFullCellsFlatVersion === cellsVersion) {
+    return cachedFullCellsFlat;
+  }
   const flat = new Array(builtCellMap.size * 2);
   let i = 0;
   for (const [px, pz] of builtCellMap.values()) {
     flat[i++] = px;
     flat[i++] = pz;
   }
+  cachedFullCellsFlat = flat;
+  cachedFullCellsFlatVersion = cellsVersion;
   return flat;
 }
 
@@ -1024,6 +1034,38 @@ function safeDecodeSegment(seg) {
   }
 }
 
+function encodeJsonCached(data) {
+  const raw = Buffer.from(JSON.stringify(data), 'utf8');
+  const compressible = raw.length > 512;
+  const brQuality = raw.length > 32768 ? 2 : 4;
+  const gzLevel = raw.length > 32768 ? 1 : 4;
+  const br = compressible
+    ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality } })
+    : null;
+  const gz = compressible ? gzipSync(raw, { level: gzLevel }) : null;
+  return { version: cellsVersion, raw, br, gz };
+}
+
+function sendPreencoded(res, status, entry, req = null) {
+  const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
+  const baseHeaders = {
+    ...SECURITY_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+  };
+  if (entry.br && acceptEnc.includes('br')) {
+    res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': entry.br.length, Vary: 'Accept-Encoding' });
+    return res.end(entry.br);
+  }
+  if (entry.gz && acceptEnc.includes('gzip')) {
+    res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': entry.gz.length, Vary: 'Accept-Encoding' });
+    return res.end(entry.gz);
+  }
+  res.writeHead(status, { ...baseHeaders, 'Content-Length': entry.raw.length });
+  res.end(entry.raw);
+}
+
 function sendJson(res, status, data, req = null) {
   const bodyBuf = Buffer.from(JSON.stringify(data), 'utf8');
   const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
@@ -1035,15 +1077,17 @@ function sendJson(res, status, data, req = null) {
   };
 
   if (bodyBuf.length > 512) {
+    const brQuality = bodyBuf.length > 32768 ? 2 : 4;
+    const gzLevel = bodyBuf.length > 32768 ? 1 : 4;
     if (acceptEnc.includes('br')) {
       const br = brotliCompressSync(bodyBuf, {
-        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality },
       });
       res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': br.length, Vary: 'Accept-Encoding' });
       return res.end(br);
     }
     if (acceptEnc.includes('gzip')) {
-      const gz = gzipSync(bodyBuf, { level: 4 });
+      const gz = gzipSync(bodyBuf, { level: gzLevel });
       res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': gz.length, Vary: 'Accept-Encoding' });
       return res.end(gz);
     }
@@ -1124,8 +1168,7 @@ const MIME_TYPES = {
 const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.json', '.svg']);
 const staticCache = new Map();
 
-function getStaticEntry(fullPath, ext) {
-  const stat = fs.statSync(fullPath);
+function getStaticEntry(fullPath, ext, stat) {
   const cached = staticCache.get(fullPath);
   if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
     return cached;
@@ -1175,13 +1218,21 @@ function serveStatic(req, res, pathname) {
   }
   const safePath = path.normalize(decoded).replace(/^(\.\.[/\\])+/, '');
   const fullPath = path.resolve(PUBLIC_DIR, '.' + (safePath.startsWith(path.sep) || safePath.startsWith('/') ? safePath : path.sep + safePath));
-  if (!fullPath.startsWith(PUBLIC_ROOT) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+  let stat;
+  if (fullPath.startsWith(PUBLIC_ROOT)) {
+    try {
+      stat = fs.statSync(fullPath);
+    } catch {
+      stat = null;
+    }
+  }
+  if (!stat || stat.isDirectory()) {
     res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
   }
   const ext = path.extname(fullPath).toLowerCase();
-  const entry = getStaticEntry(fullPath, ext);
+  const entry = getStaticEntry(fullPath, ext, stat);
   if (req.headers['if-none-match'] === entry.etag) {
     res.writeHead(304, {
       ...SECURITY_HEADERS,
@@ -1553,17 +1604,32 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/built-cells') {
       const sinceRaw = url.searchParams.get('since');
       const cellsPayload = getBuiltCellsPayload(sinceRaw);
-      const includePairs = cellsPayload.cells_mode === 'full';
-      return sendJson(res, 200, {
-        ...(includePairs ? { cells: Array.from(builtCellMap.values()) } : {}),
-        ...cellsPayload,
-      }, req);
+      if (cellsPayload.cells_mode === 'full') {
+        if (!cachedBuiltCellsFullResp || cachedBuiltCellsFullResp.version !== cellsVersion) {
+          cachedBuiltCellsFullResp = encodeJsonCached({
+            cells: Array.from(builtCellMap.values()),
+            ...cellsPayload,
+          });
+        }
+        return sendPreencoded(res, 200, cachedBuiltCellsFullResp, req);
+      }
+      return sendJson(res, 200, cellsPayload, req);
     }
 
     if (method === 'GET' && pathname === '/api/replay') {
       const builderFilter = (url.searchParams.get('builder') || '').trim();
       const onlyTimed = url.searchParams.get('timed') === '1';
-      return sendJson(res, 200, buildReplayResponse(builderFilter, onlyTimed), req);
+      const cacheKey = `${builderFilter.toLowerCase()}\0${onlyTimed ? '1' : '0'}`;
+      let entry = replayEncodedCache.get(cacheKey);
+      if (!entry || entry.version !== cellsVersion) {
+        if (replayEncodedCache.size >= REPLAY_CACHE_MAX) {
+          const firstKey = replayEncodedCache.keys().next().value;
+          if (firstKey !== undefined) replayEncodedCache.delete(firstKey);
+        }
+        entry = encodeJsonCached(buildReplayResponse(builderFilter, onlyTimed));
+        replayEncodedCache.set(cacheKey, entry);
+      }
+      return sendPreencoded(res, 200, entry, req);
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
