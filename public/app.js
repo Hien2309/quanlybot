@@ -159,6 +159,20 @@ let lastWaypointsSig = '';
 let lastWpListSig = '';
 let lastInspSig = '';
 let lastDocTitle = '';
+let lastFleetStripHtml = '';
+let lastLogsSig = '';
+let lastReplayMetaHtml = '';
+let replayHistBaseCanvas = null;
+let replayHistBaseW = 0;
+let replayHistBaseH = 0;
+let lastBotHistorySamples = [];
+let detailRequestSeq = 0;
+let lastFocusedBeforeWpModal = null;
+let lastFocusedBeforeBotModal = null;
+let modalBackdropMouseDownTarget = null;
+let reclampMapPan = null;
+let layoutResizeTimer = null;
+let replayAutoFallbackDone = false;
 
 const gridNodeMap = new Map();
 const markerNodeMap = new Map();
@@ -233,6 +247,95 @@ function formatClock(iso) {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return '';
   return new Date(ts).toLocaleTimeString('vi-VN', { hour12: false });
+}
+
+function formatLogDetailVi(detail) {
+  return String(detail ?? '')
+    .replace(/\b(todo|in_progress|review|done)\b/g, (m) => STATUS_LABEL[m] || m);
+}
+
+function getDefaultMapHudText() {
+  if (typeof window !== 'undefined' && window.innerWidth <= 680) {
+    return 'Chạm bản đồ xem tọa độ • Chụm 2 ngón để zoom';
+  }
+  return 'Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Phím G/L/T/M/P/R/F';
+}
+
+function positionTipClamped(tip, wrap, clientX, edgePad = 6) {
+  if (!tip || !wrap) return;
+  const wrapRect = wrap.getBoundingClientRect();
+  const tipW = tip.offsetWidth || 0;
+  const relX = clientX - wrapRect.left;
+  let desiredLeft = relX - tipW / 2;
+  // Clamp to wrap bounds first when wrap is wider than tip, then strictly to viewport.
+  if (wrapRect.width > tipW + edgePad * 2) {
+    desiredLeft = Math.max(edgePad, Math.min(wrapRect.width - tipW - edgePad, desiredLeft));
+  } else {
+    desiredLeft = Math.max(0, (wrapRect.width - tipW) / 2);
+  }
+  const vpPad = 8;
+  const minVpRel = vpPad - wrapRect.left;
+  const maxVpRel = (window.innerWidth - vpPad - tipW) - wrapRect.left;
+  if (maxVpRel >= minVpRel) {
+    desiredLeft = Math.max(minVpRel, Math.min(maxVpRel, desiredLeft));
+  }
+  tip.style.right = 'auto';
+  tip.style.transform = 'none';
+  tip.style.left = `${Math.round(desiredLeft)}px`;
+}
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(
+    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+  )).filter((node) => node.offsetParent !== null || node === document.activeElement);
+}
+
+function trapModalFocus(e, container) {
+  const items = getFocusableElements(container);
+  if (items.length === 0) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !container.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !container.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+function getBotModalScrollEl() {
+  return document.querySelector('#botDetailModal .bot-modal-scroll, #botDetailModal .bot-modal-body')
+    || document.querySelector('#botDetailModal .bot-detail-modal');
+}
+
+function restoreFocusSafe(target) {
+  if (target && typeof target.focus === 'function' && target.isConnected) {
+    try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+  }
+}
+
+function scheduleLayoutResizeSync() {
+  clearTimeout(layoutResizeTimer);
+  layoutResizeTimer = setTimeout(() => {
+    reclampMapPan?.();
+    renderSpeedSparkline();
+    if (activeTab === 'analytics') renderHistoryChart();
+    if (detailBotName) drawBotSpeedChart(lastBotHistorySamples);
+    if (replayActive && replayData) renderReplayHistogram();
+    if (typeof window !== 'undefined' && el('mapHud') && !el('mapStage')?.matches(':hover')) {
+      const hud = el('mapHud');
+      if (hud && hud.textContent && hud.textContent.includes('•')) {
+        if (hud.textContent.startsWith('Rê chuột') || hud.textContent.startsWith('Chạm bản đồ')) {
+          hud.textContent = getDefaultMapHudText();
+        }
+      }
+    }
+  }, 120);
 }
 
 function formatDurationMinutes(totalMinutes) {
@@ -409,6 +512,7 @@ function applyLivePatch(msg) {
     state.summary = msg.summary;
   }
   if (Array.isArray(msg.members) && msg.members.length > 0) {
+    let detailTouched = false;
     const byName = new Map(state.members.map((m, idx) => [m.name, idx]));
     for (const incoming of msg.members) {
       const idx = byName.get(incoming.name);
@@ -418,10 +522,12 @@ function applyLivePatch(msg) {
         byName.set(incoming.name, state.members.length);
         state.members.push(incoming);
       }
+      if (detailBotName && incoming.name === detailBotName) detailTouched = true;
       if (followBotEnabled && focusedBotName === incoming.name && incoming.pos_x != null && incoming.pos_z != null && focusMapOnPos) {
         focusMapOnPos(incoming.pos_x, incoming.pos_z, Math.max(mapZoom, 2.2));
       }
     }
+    if (detailTouched && detailBotName) refreshBotDetail(detailBotName, false);
   }
   if (Array.isArray(msg.regions) && msg.regions.length > 0) {
     const byId = new Map(state.regions.map((r, idx) => [r.id, idx]));
@@ -848,9 +954,23 @@ function updateWpCoordPreview() {
   el(id)?.addEventListener('input', updateWpCoordPreview);
 });
 
+function closeWaypointModal(restoreFocus = true) {
+  const modal = el('waypointModal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  modal.classList.add('hidden');
+  pendingPinCoord = null;
+  editingWaypointId = null;
+  const toFocus = lastFocusedBeforeWpModal;
+  lastFocusedBeforeWpModal = null;
+  if (restoreFocus) restoreFocusSafe(toFocus);
+}
+
 function openWaypointModal(wp = null, coord = null) {
   const modal = el('waypointModal');
   if (!modal) return;
+  if (modal.classList.contains('hidden')) {
+    lastFocusedBeforeWpModal = document.activeElement;
+  }
   editingWaypointId = wp ? Number(wp.id) : null;
   const x = wp ? Number(wp.x) : Number(coord?.x ?? 0);
   const y = wp ? Number(wp.y ?? 319) : Number(coord?.y ?? 319);
@@ -865,6 +985,8 @@ function openWaypointModal(wp = null, coord = null) {
   if (el('wpNameInput')) el('wpNameInput').value = wp ? (wp.name || '') : '';
   if (el('wpKindSelect')) el('wpKindSelect').value = wp ? (wp.kind || 'note') : 'note';
   if (el('wpNoteInput')) el('wpNoteInput').value = wp ? (wp.note || '') : '';
+  const body = modal.querySelector('.wp-modal');
+  if (body) body.scrollTop = 0;
   modal.classList.remove('hidden');
   el('wpNameInput')?.focus();
 }
@@ -940,6 +1062,7 @@ function renderHistoryChart() {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const cssW = canvas.clientWidth || 340;
   const cssH = canvas.clientHeight || 112;
+  if (cssW <= 0 || cssH <= 0) return;
   const tw = Math.round(cssW * dpr);
   const th = Math.round(cssH * dpr);
   if (canvas.width !== tw || canvas.height !== th) {
@@ -967,7 +1090,7 @@ function renderHistoryChart() {
     ctx.fillText('Đang thu thập dữ liệu tốc độ...', 12, cssH / 2);
   } else {
     const vals = samples.map((s) => Number(s.bpm || 0));
-    const maxVal = Math.max(20, ...vals);
+    const maxVal = Math.max(20, Math.ceil(Math.max(...vals) * 1.12));
     const pts = vals.map((v, i) => [
       vals.length === 1 ? cssW / 2 : 8 + (i / (vals.length - 1)) * (cssW - 16),
       cssH - 18 - (v / maxVal) * (cssH - 28),
@@ -1018,9 +1141,15 @@ function renderHistoryChart() {
 
     ctx.fillStyle = '#98a4bf';
     ctx.font = '10px monospace';
-    ctx.fillText(formatClock(samples[0].ts), 8, cssH - 4);
+    const startTxt = formatClock(samples[0].ts);
     const endTxt = formatClock(samples[samples.length - 1].ts);
-    ctx.fillText(endTxt, Math.max(8, cssW - 56), cssH - 4);
+    const endW = ctx.measureText(endTxt).width;
+    const startW = ctx.measureText(startTxt).width;
+    const endX = Math.max(8, cssW - endW - 8);
+    if (startTxt && samples.length > 1 && endX > startW + 16) {
+      ctx.fillText(startTxt, 8, cssH - 4);
+    }
+    if (endTxt) ctx.fillText(endTxt, endX, cssH - 4);
   }
 
   if (statsBox) {
@@ -1111,6 +1240,7 @@ function renderAnalytics() {
           activateTab('team');
           renderMembers();
         });
+        btn.title = `Lọc đội bot theo: ${tile.label}`;
         readyBox.appendChild(btn);
       }
     }
@@ -1161,6 +1291,9 @@ function renderAnalytics() {
           const share = ((val / totalBuiltAll) * 100).toFixed(1);
           const row = document.createElement('div');
           row.className = 'bar-row';
+          row.setAttribute('role', 'button');
+          row.tabIndex = 0;
+          row.setAttribute('aria-label', `Tìm bot ${m.name}, đóng góp ${fmt(val)} block (${share}%)`);
           row.innerHTML = `
             <div class="bar-row-head">
               <span><strong>${esc(m.name)}</strong> ${isBotOnline(m) ? '• live' : ''}</span>
@@ -1169,6 +1302,12 @@ function renderAnalytics() {
             <div class="progress-track"><div class="progress-fill" style="width:${pctW}%"></div></div>
           `;
           row.addEventListener('click', () => focusBotByName(m.name, 2.5));
+          row.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              focusBotByName(m.name, 2.5);
+            }
+          });
           bars.appendChild(row);
         }
       }
@@ -1210,8 +1349,13 @@ function renderSummary() {
   const placed = Number(s.placedBlocks || 0);
   const total = Number(s.totalBlocks || 0);
   const remaining = Math.max(0, total - placed);
+  const pctClamped = Math.min(100, Math.max(0, Number(s.percent || 0)));
   el('kpiProgress').textContent = `${fmt(placed)} / ${fmt(total)}`;
-  el('kpiBar').style.width = `${Math.min(100, Number(s.percent || 0))}%`;
+  const kpiBar = el('kpiBar');
+  if (kpiBar) {
+    kpiBar.style.width = `${pctClamped}%`;
+    kpiBar.setAttribute('aria-valuenow', String(Math.round(pctClamped)));
+  }
   el('kpiPercent').textContent = `${s.percent || 0}% hoàn thành`;
 
   const onlineBots = state.members.filter(isBotOnline);
@@ -1231,6 +1375,8 @@ function renderSummary() {
     el('kpiEta').textContent = `${state.members.length} bot offline`;
   } else if (roundedBpm > 0 && remaining > 0) {
     el('kpiEta').textContent = `${onlineBots.length} online • ETA ${formatDurationMinutes(remaining / roundedBpm)}`;
+  } else if (roundedBpm === 0) {
+    el('kpiEta').textContent = `${onlineBots.length} online • Đang chờ đặt block`;
   } else {
     el('kpiEta').textContent = `${onlineBots.length} online • ${fmt(roundedBpm * 60)} b/giờ`;
   }
@@ -1262,6 +1408,7 @@ function renderSpeedSparkline() {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const cssW = canvas.clientWidth || 128;
   const cssH = canvas.clientHeight || 28;
+  if (cssW <= 0 || cssH <= 0) return;
   const targetW = Math.round(cssW * dpr);
   const targetH = Math.round(cssH * dpr);
   if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -1282,7 +1429,7 @@ function renderSpeedSparkline() {
 
   if (speedHistory.length === 0) return;
   const vals = speedHistory.map((p) => Number(p.bpm || 0));
-  const maxVal = Math.max(20, ...vals);
+  const maxVal = Math.max(20, Math.ceil(Math.max(...vals) * 1.12));
   const pts = vals.map((v, i) => {
     const x = vals.length === 1 ? cssW / 2 : 2 + (i / (vals.length - 1)) * (cssW - 4);
     const y = cssH - 4 - (v / maxVal) * (cssH - 8);
@@ -1690,6 +1837,8 @@ function renderGrid() {
     if (!rec) {
       const node = document.createElement('div');
       node.dataset.regionId = r.id;
+      node.setAttribute('role', 'button');
+      node.tabIndex = 0;
       node.innerHTML = `
         <div class="cell-top">
           <span class="cell-id"></span>
@@ -1699,13 +1848,21 @@ function renderGrid() {
           <div class="cell-assignee"></div>
         </div>
       `;
-      node.addEventListener('click', () => {
+      const selectCell = () => {
         if (mapDragMoved || measureMode || pinMode) return;
         selectedId = r.id;
         savePrefs();
         renderGrid();
         renderInspector();
         if (activeTab === 'regions') renderRegionsBreakdown();
+      };
+      node.addEventListener('click', selectCell);
+      node.addEventListener('keydown', (ev) => {
+        if (replayActive) return;
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          selectCell();
+        }
       });
       rec = {
         node,
@@ -1717,6 +1874,10 @@ function renderGrid() {
       container.appendChild(node);
     }
     if (rec.node.className !== nextClass) rec.node.className = nextClass;
+    const isSel = r.id === selectedId;
+    rec.node.setAttribute('aria-pressed', String(isSel));
+    const cellAria = `Khu ${r.id}, ${STATUS_LABEL[r.status] || r.status}, ${pct}%${hasBots ? `, bot: ${activeBots.join(', ')}` : ''}`;
+    if (rec.node.getAttribute('aria-label') !== cellAria) rec.node.setAttribute('aria-label', cellAria);
     if (rec.idEl.textContent !== r.id) rec.idEl.textContent = r.id;
     const pctStr = `${pct}%`;
     if (rec.pctEl.textContent !== pctStr) rec.pctEl.textContent = pctStr;
@@ -1746,7 +1907,8 @@ function renderMarkers() {
 
     const online = isBotOnline(m);
     const stateCls = !online ? ' offline' : (m.status === 'refilling' ? ' refilling' : '');
-    const nextClass = `bot-marker${stateCls}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
+    const edgeCls = `${leftPct > 72 ? ' label-left' : ''}${topPct > 86 ? ' label-top' : ''}`;
+    const nextClass = `bot-marker${stateCls}${edgeCls}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
     const posStr = `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}`;
     const titleStr = `${m.name} | ${posStr} | Khu: ${m.current_region || '-'} | Tổng build: ${fmt(m.total_built)} block | Lần cuối: ${formatLastSeen(m.last_seen)}`;
     const labelStr = `${m.name} (${fmt(m.total_built)}b)`;
@@ -1754,6 +1916,8 @@ function renderMarkers() {
     let dot = markerNodeMap.get(m.name);
     if (!dot) {
       dot = document.createElement('div');
+      dot.setAttribute('role', 'button');
+      dot.tabIndex = 0;
       const label = document.createElement('span');
       dot.appendChild(label);
       dot.addEventListener('click', (ev) => {
@@ -1765,6 +1929,13 @@ function renderMarkers() {
         ev.stopPropagation();
         focusBotByName(m.name, 2.8);
       });
+      dot.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          focusBotByName(m.name, Math.max(mapZoom, 2.2));
+        }
+      });
       markerNodeMap.set(m.name, dot);
       layer.appendChild(dot);
     }
@@ -1772,6 +1943,7 @@ function renderMarkers() {
     dot.style.left = `${leftPct}%`;
     dot.style.top = `${topPct}%`;
     if (dot.title !== titleStr) dot.title = titleStr;
+    if (dot.getAttribute('aria-label') !== titleStr) dot.setAttribute('aria-label', titleStr);
     const label = dot.firstElementChild;
     if (label && label.textContent !== labelStr) label.textContent = labelStr;
   }
@@ -1787,7 +1959,13 @@ function renderMarkers() {
 function renderInspector() {
   const r = state.regions.find((x) => x.id === selectedId);
   if (!r) {
+    lastInspSig = '';
     el('inspTitle').textContent = 'Chọn 1 khu vực';
+    const badge = el('inspStatusBadge');
+    if (badge) {
+      badge.textContent = '-';
+      badge.className = 'status-pill';
+    }
     el('inspBody').classList.add('hidden');
     el('copyCoordBtn')?.classList.add('hidden');
     el('copyNetherBtn')?.classList.add('hidden');
@@ -1870,7 +2048,7 @@ function renderInspector() {
         logsBox.innerHTML = `
           <div class="insp-logs-title">Hoạt động gần đây tại ${esc(r.id)}</div>
           <div class="insp-logs-inner">
-            ${regionLogs.map((l) => `<div class="mini-log-row"><span><strong>${esc(l.actor)}</strong>: ${esc(l.detail)}</span><span class="mono">${esc(formatClock(l.created_at))}</span></div>`).join('')}
+            ${regionLogs.map((l) => `<div class="mini-log-row"><span class="mini-log-msg"><strong>${esc(l.actor)}</strong>: ${esc(formatLogDetailVi(l.detail))}</span><span class="mono">${esc(formatClock(l.created_at))}</span></div>`).join('')}
           </div>
         `;
       }
@@ -1914,7 +2092,10 @@ function renderFleetStrip() {
     `<span class="fleet-chip">Box: ${fmt(shulkers)}</span>`,
     `<span class="fleet-chip">FW: ${fmt(fw)}</span>`,
   ].filter(Boolean).join('');
-  if (strip.innerHTML !== html) strip.innerHTML = html;
+  if (html !== lastFleetStripHtml) {
+    lastFleetStripHtml = html;
+    strip.innerHTML = html;
+  }
 }
 
 function renderMembers() {
@@ -2124,18 +2305,28 @@ function renderRegionsBreakdown() {
     let row = regionRowMap.get(r.id);
     if (!row) {
       row = document.createElement('div');
-      row.addEventListener('click', () => {
+      row.setAttribute('role', 'button');
+      row.tabIndex = 0;
+      const selectRow = () => {
         selectedId = r.id;
         savePrefs();
         renderGrid();
         renderInspector();
         renderRegionsBreakdown();
         if (focusMapOnPos) focusMapOnPos(r.center_x, r.center_z, Math.max(mapZoom, 1.8));
+      };
+      row.addEventListener('click', selectRow);
+      row.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          selectRow();
+        }
       });
       regionRowMap.set(r.id, row);
     }
     if (regionRowSigMap.get(r.id) !== sig) {
       row.className = `region-bar-row${isSel ? ' selected-row' : ''}`;
+      row.setAttribute('aria-pressed', String(isSel));
       row.innerHTML = `
         <div class="region-bar-head">
           <span><strong>${esc(r.id)}</strong> <span class="status-pill ${r.status}">${STATUS_LABEL[r.status] || r.status}</span></span>
@@ -2174,9 +2365,16 @@ function renderLogs() {
     return `${l.actor || ''} ${l.action || ''} ${l.region_id || ''} ${l.detail || ''}`.toLowerCase().includes(q);
   });
   if (filtered.length === 0) {
+    const emptySig = `EMPTY:${all.length}:${logActionFilter}:${q}`;
+    if (emptySig === lastLogsSig) return;
+    lastLogsSig = emptySig;
     list.innerHTML = `<div class="empty-state">${all.length === 0 ? 'Chưa có nhật ký hoạt động nào.' : 'Không có dòng nhật ký khớp bộ lọc.'}</div>`;
     return;
   }
+  const memberNames = state.members.map((m) => m.name);
+  const nextLogsSig = JSON.stringify([logActionFilter, q, memberNames, filtered.map((l) => [l.id, l.created_at, l.actor, l.region_id, l.action, l.detail])]);
+  if (nextLogsSig === lastLogsSig) return;
+  lastLogsSig = nextLogsSig;
   const frag = document.createDocumentFragment();
   for (const l of filtered) {
     const t = formatClock(l.created_at);
@@ -2184,13 +2382,13 @@ function renderLogs() {
     const bm = actionBadgeMeta(l.action);
     const item = document.createElement('div');
     item.className = 'list-item';
-    const hasBot = state.members.some((m) => m.name === l.actor);
+    const hasBot = memberNames.includes(l.actor);
     item.innerHTML = `
       <div>
         <span class="log-badge ${bm.cls}">${bm.label}</span>
         ${hasBot ? `<button type="button" class="inline-link-btn" data-log-bot="${esc(l.actor)}">${esc(l.actor)}</button>` : `<strong>${esc(l.actor)}</strong>`}
         ${l.region_id ? ` <button type="button" class="inline-link-btn mono" data-log-region="${esc(l.region_id)}">[${esc(l.region_id)}]</button>` : ''}
-        <span class="item-sub">${esc(l.detail)}</span>
+        <span class="item-sub">${esc(formatLogDetailVi(l.detail))}</span>
       </div>
       <span class="item-sub mono" title="${esc(fullTime)}">${esc(t)}</span>
     `;
@@ -2278,8 +2476,16 @@ document.addEventListener('click', async (e) => {
 
 function activateTab(tabName) {
   activeTab = tabName || 'team';
-  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === activeTab));
-  document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${activeTab}`));
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    const isActive = b.dataset.tab === activeTab;
+    b.classList.toggle('active', isActive);
+    b.setAttribute('aria-selected', String(isActive));
+    b.tabIndex = isActive ? 0 : -1;
+  });
+  document.querySelectorAll('.tab-pane').forEach((p) => {
+    const isActive = p.id === `tab-${activeTab}`;
+    p.classList.toggle('active', isActive);
+  });
   savePrefs();
   if (activeTab === 'team') renderMembers();
   else if (activeTab === 'analytics') {
@@ -2290,16 +2496,33 @@ function activateTab(tabName) {
   else if (activeTab === 'logs') renderLogs();
 }
 
-document.querySelectorAll('.tab-btn').forEach((btn) => {
+const tabBtns = Array.from(document.querySelectorAll('.tab-btn'));
+tabBtns.forEach((btn, idx) => {
   btn.addEventListener('click', () => activateTab(btn.dataset.tab || 'team'));
+  btn.addEventListener('keydown', (ev) => {
+    let nextIdx = -1;
+    if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabBtns.length;
+    else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = tabBtns.length - 1;
+    if (nextIdx >= 0) {
+      ev.preventDefault();
+      const target = tabBtns[nextIdx];
+      activateTab(target.dataset.tab || 'team');
+      target.focus();
+    }
+  });
 });
 
 document.querySelectorAll('#legendFilter .filter-pill').forEach((pill) => {
+  pill.setAttribute('aria-pressed', String(pill.dataset.filter === filterStatus));
   pill.addEventListener('click', () => {
     const st = pill.dataset.filter || '';
     filterStatus = filterStatus === st ? '' : st;
     document.querySelectorAll('#legendFilter .filter-pill').forEach((p) => {
-      p.classList.toggle('active', p.dataset.filter === filterStatus);
+      const active = p.dataset.filter === filterStatus;
+      p.classList.toggle('active', active);
+      p.setAttribute('aria-pressed', String(active));
     });
     renderGrid();
   });
@@ -2695,6 +2918,7 @@ function setupMapInteractions() {
   let pinchStartZoom = 1;
 
   stage.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     mapDragMoved = false;
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (activePointers.size === 2) {
@@ -2748,6 +2972,21 @@ function setupMapInteractions() {
   window.addEventListener('pointercancel', endPointer);
 
   stage.addEventListener('mousemove', (e) => updateHudAt(e.clientX, e.clientY));
+  stage.addEventListener('mouseleave', () => {
+    if (hud) hud.textContent = getDefaultMapHudText();
+  });
+  if (hud) hud.textContent = getDefaultMapHudText();
+
+  reclampMapPan = () => {
+    applyTransform();
+  };
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const mapRo = new ResizeObserver(() => {
+      applyTransform();
+    });
+    mapRo.observe(stage);
+  }
 
   el('zoomInBtn')?.addEventListener('click', () => {
     const r = stage.getBoundingClientRect();
@@ -2782,6 +3021,7 @@ function setupMapInteractions() {
   const canvas = el('speedSparkline');
   const tip = el('sparklineTip');
   if (!canvas || !tip) return;
+  const wrap = el('sparklineWrap') || canvas.parentElement || canvas;
   canvas.addEventListener('mousemove', (e) => {
     if (speedHistory.length === 0) return;
     const rect = canvas.getBoundingClientRect();
@@ -2791,6 +3031,7 @@ function setupMapInteractions() {
     const pt = speedHistory[idx];
     tip.textContent = `${fmt(pt.bpm)} b/phút • ${pt.online || 0} bot • ${formatClock(pt.ts)}`;
     tip.classList.remove('hidden');
+    positionTipClamped(tip, wrap, e.clientX);
     renderSpeedSparkline();
   });
   canvas.addEventListener('mouseleave', () => {
@@ -2804,6 +3045,7 @@ function setupMapInteractions() {
   const canvas = el('historyChart');
   const tip = el('historyTip');
   if (canvas && tip) {
+    const wrap = el('historyWrap') || canvas.parentElement || canvas;
     canvas.addEventListener('mousemove', (e) => {
       const samples = (historyRange === '10m' && speedHistory.length > 0) ? speedHistory : (historySamples.length > 0 ? historySamples : speedHistory);
       if (samples.length === 0) return;
@@ -2814,6 +3056,7 @@ function setupMapInteractions() {
       const pt = samples[idx];
       tip.textContent = `${fmt(pt.bpm)} b/p • ${pt.online || 0} online • ${formatClock(pt.ts)}`;
       tip.classList.remove('hidden');
+      positionTipClamped(tip, wrap, e.clientX);
       renderHistoryChart();
     });
     canvas.addEventListener('mouseleave', () => {
@@ -2822,14 +3065,7 @@ function setupMapInteractions() {
       renderHistoryChart();
     });
   }
-  let resizeTimer = null;
-  window.addEventListener('resize', () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      renderSpeedSparkline();
-      if (activeTab === 'analytics') renderHistoryChart();
-    }, 150);
-  });
+  window.addEventListener('resize', scheduleLayoutResizeSync);
 })();
 
 // ==================== TOOLBAR & PREFERENCES ====================
@@ -2915,6 +3151,16 @@ el('exportToggleBtn')?.addEventListener('click', (e) => {
   el('exportToggleBtn')?.setAttribute('aria-expanded', String(!isHidden));
 });
 
+el('exportMenuWrap')?.addEventListener('focusout', (e) => {
+  const wrap = el('exportMenuWrap');
+  const menu = el('exportMenu');
+  if (!wrap || !menu || menu.classList.contains('hidden')) return;
+  if (!e.relatedTarget || !wrap.contains(e.relatedTarget)) {
+    menu.classList.add('hidden');
+    el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
+  }
+});
+
 el('soundToggleBtn')?.addEventListener('click', () => {
   soundEnabled = !soundEnabled;
   savePrefs();
@@ -2926,6 +3172,12 @@ el('tvModeBtn')?.addEventListener('click', () => {
   tvMode = !tvMode;
   savePrefs();
   syncToggleUi();
+  requestAnimationFrame(() => {
+    reclampMapPan?.();
+    renderSpeedSparkline();
+    if (replayActive && replayData) renderReplayHistogram();
+    scheduleLayoutResizeSync();
+  });
 });
 
 el('measureToggleBtn')?.addEventListener('click', () => {
@@ -2957,18 +3209,17 @@ el('measureBadge')?.addEventListener('click', () => {
   renderMeasureOverlay();
 });
 
-el('wpCancelBtn')?.addEventListener('click', () => {
-  el('waypointModal')?.classList.add('hidden');
-  pendingPinCoord = null;
-  editingWaypointId = null;
+el('wpCancelBtn')?.addEventListener('click', () => closeWaypointModal(true));
+
+el('waypointModal')?.addEventListener('mousedown', (e) => {
+  modalBackdropMouseDownTarget = e.target;
 });
 
 el('waypointModal')?.addEventListener('click', (e) => {
-  if (e.target === el('waypointModal')) {
-    el('waypointModal').classList.add('hidden');
-    pendingPinCoord = null;
-    editingWaypointId = null;
+  if (e.target === el('waypointModal') && modalBackdropMouseDownTarget === el('waypointModal')) {
+    closeWaypointModal(true);
   }
+  modalBackdropMouseDownTarget = null;
 });
 
 el('waypointForm')?.addEventListener('submit', async (e) => {
@@ -2980,6 +3231,13 @@ el('waypointForm')?.addEventListener('submit', async (e) => {
   const y = Number(el('wpYInput')?.value ?? pendingPinCoord?.y ?? 319);
   const z = Number(el('wpZInput')?.value ?? pendingPinCoord?.z ?? 0);
   if (!name || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+  const submitBtn = el('wpSubmitBtn');
+  if (submitBtn?.disabled) return;
+  const prevLabel = submitBtn?.textContent || '';
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Đang lưu...';
+  }
   try {
     if (editingWaypointId !== null) {
       const res = await api(`/api/waypoints/${editingWaypointId}`, {
@@ -3006,19 +3264,24 @@ el('waypointForm')?.addEventListener('submit', async (e) => {
     }
     el('wpNameInput').value = '';
     el('wpNoteInput').value = '';
-    el('waypointModal')?.classList.add('hidden');
-    pendingPinCoord = null;
-    editingWaypointId = null;
+    closeWaypointModal(true);
     pinMode = false;
     syncToggleUi();
   } catch (err) {
     showToast(`Lỗi lưu ghim: ${err.message}`);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevLabel || 'Lưu điểm ghim';
+    }
   }
 });
 
 function syncFilterChipRow(selector, attr, activeVal) {
   document.querySelectorAll(`${selector} .btn-mini`).forEach((b) => {
-    b.classList.toggle('active', b.dataset[attr] === activeVal);
+    const active = b.dataset[attr] === activeVal;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
   });
 }
 
@@ -3028,14 +3291,19 @@ function drawBotSpeedChart(samples) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const cssW = canvas.clientWidth || 460;
   const cssH = canvas.clientHeight || 92;
-  canvas.width = Math.round(cssW * dpr);
-  canvas.height = Math.round(cssH * dpr);
+  if (cssW <= 0 || cssH <= 0) return;
+  const tw = Math.round(cssW * dpr);
+  const th = Math.round(cssH * dpr);
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
+  }
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
-  const padL = 34;
+  const padL = 38;
   const padR = 10;
-  const padT = 8;
+  const padT = 10;
   const padB = 18;
   const plotW = cssW - padL - padR;
   const plotH = cssH - padT - padB;
@@ -3052,11 +3320,13 @@ function drawBotSpeedChart(samples) {
     ctx.fillText('Đang chờ mẫu tốc độ...', padL + 8, padT + plotH / 2 + 4);
     return;
   }
-  const maxBpm = Math.max(100, ...samples.map((s) => Number(s.bpm || 0)));
+  const rawPeak = Math.max(0, ...samples.map((s) => Number(s.bpm || 0)));
+  const maxBpm = Math.max(100, Math.ceil(rawPeak * 1.15));
   ctx.fillStyle = '#94a3b8';
   ctx.font = '10px JetBrains Mono, monospace';
-  ctx.fillText(fmt(maxBpm), 2, padT + 8);
-  ctx.fillText('0', 18, padT + plotH);
+  const maxTxt = fmt(maxBpm);
+  ctx.fillText(maxTxt, Math.max(2, padL - ctx.measureText(maxTxt).width - 4), padT + 7);
+  ctx.fillText('0', Math.max(2, padL - ctx.measureText('0').width - 4), padT + plotH - 2);
 
   const pts = samples.map((s, i) => [
     samples.length === 1 ? padL + plotW / 2 : padL + (i / (samples.length - 1)) * plotW,
@@ -3084,30 +3354,53 @@ function drawBotSpeedChart(samples) {
   ctx.arc(last[0], last[1], 2.8, 0, Math.PI * 2);
   ctx.fillStyle = '#67e8f9';
   ctx.fill();
+
+  const startTxt = formatClock(samples[0]?.ts);
+  const endTxt = formatClock(samples[samples.length - 1]?.ts);
+  if (startTxt || endTxt) {
+    const endW = ctx.measureText(endTxt).width;
+    const startW = ctx.measureText(startTxt).width;
+    const endX = Math.max(padL, cssW - padR - endW);
+    if (startTxt && samples.length > 1 && endX > padL + startW + 14) {
+      ctx.fillText(startTxt, padL, cssH - 4);
+    }
+    if (endTxt) ctx.fillText(endTxt, endX, cssH - 4);
+  }
 }
 
-function closeBotDetailModal() {
-  el('botDetailModal')?.classList.add('hidden');
+function closeBotDetailModal(restoreFocus = true) {
+  const modal = el('botDetailModal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  modal.classList.add('hidden');
   detailBotName = '';
+  detailRequestSeq++;
+  lastBotHistorySamples = [];
   if (detailRefreshTimer) {
     clearInterval(detailRefreshTimer);
     detailRefreshTimer = null;
   }
+  const toFocus = lastFocusedBeforeBotModal;
+  lastFocusedBeforeBotModal = null;
+  if (restoreFocus) restoreFocusSafe(toFocus);
 }
 
-async function refreshBotDetail(name) {
+async function refreshBotDetail(name, fetchHistory = true) {
   const m = state.members.find((x) => x.name === name);
   if (!m) return;
   const t = getTele(m);
   const online = isBotOnline(m);
+  const hasPos = m.pos_x != null;
   if (el('botModalTitle')) el('botModalTitle').textContent = m.name;
   const st = el('botModalStatus');
   if (st) {
     st.textContent = !online ? 'Offline' : (t.state_text || BOT_STATUS_LABEL[m.status] || m.status);
     st.className = `status-pill ${!online ? 'todo' : (m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'done'))}`;
   }
+  if (el('botModalCopyOwBtn')) el('botModalCopyOwBtn').disabled = !hasPos;
+  if (el('botModalCopyNetherBtn')) el('botModalCopyNetherBtn').disabled = !hasPos;
+  if (el('botModalFollowBtn')) el('botModalFollowBtn').disabled = !hasPos;
   if (el('botModalCoords')) {
-    el('botModalCoords').textContent = m.pos_x != null
+    el('botModalCoords').textContent = hasPos
       ? `Overworld: X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}  •  Nether: ${Math.round(m.pos_x / 8)}, ${Math.round(m.pos_z / 8)}  •  Khu: ${m.current_region || 'Ngoài vùng'}`
       : 'Chưa có tọa độ';
   }
@@ -3143,37 +3436,57 @@ async function refreshBotDetail(name) {
   if (el('botModalLogs')) {
     el('botModalLogs').innerHTML = botLogs.length === 0
       ? '<div class="empty-state">Chưa có log riêng cho bot này.</div>'
-      : botLogs.map((l) => `<div class="mini-log-row"><span>${l.region_id ? `<strong>[${esc(l.region_id)}]</strong> ` : ''}${esc(l.detail)}</span><span class="mono">${esc(formatClock(l.created_at))}</span></div>`).join('');
+      : botLogs.map((l) => `<div class="mini-log-row"><span class="mini-log-msg">${l.region_id ? `<strong>[${esc(l.region_id)}]</strong> ` : ''}${esc(formatLogDetailVi(l.detail))}</span><span class="mono">${esc(formatClock(l.created_at))}</span></div>`).join('');
   }
-  if (detailInFlight) return;
-  detailInFlight = true;
+  if (!fetchHistory) return;
+  const seq = ++detailRequestSeq;
   try {
     const res = await api(`/api/bot/${encodeURIComponent(m.name)}/history`);
-    if (detailBotName !== name) return;
+    if (seq !== detailRequestSeq || detailBotName !== name) return;
+    lastBotHistorySamples = Array.isArray(res.samples) ? res.samples : [];
     if (el('botModalChartStats')) {
       el('botModalChartStats').textContent = `TB ${fmt(res.stats?.avgBpm || 0)} • Đỉnh ${fmt(res.stats?.peakBpm || 0)} b/phút`;
     }
-    drawBotSpeedChart(res.samples || []);
+    drawBotSpeedChart(lastBotHistorySamples);
   } catch {
+    if (seq !== detailRequestSeq || detailBotName !== name) return;
+    lastBotHistorySamples = [];
+    if (el('botModalChartStats')) el('botModalChartStats').textContent = 'Không tải được dữ liệu';
     drawBotSpeedChart([]);
-  } finally {
-    detailInFlight = false;
   }
 }
 
 function openBotDetail(name) {
+  const modal = el('botDetailModal');
+  if (!modal) return;
+  if (modal.classList.contains('hidden')) {
+    lastFocusedBeforeBotModal = document.activeElement;
+  }
   detailBotName = name;
-  el('botDetailModal')?.classList.remove('hidden');
-  refreshBotDetail(name);
+  lastBotHistorySamples = [];
+  if (el('botModalChartStats')) el('botModalChartStats').textContent = 'Đang tải...';
+  const scrollBody = getBotModalScrollEl();
+  if (scrollBody) scrollBody.scrollTop = 0;
+  const card = modal.querySelector('.bot-detail-modal');
+  if (card) card.scrollTop = 0;
+  modal.classList.remove('hidden');
+  refreshBotDetail(name, true);
+  el('botModalCloseBtn')?.focus();
   if (detailRefreshTimer) clearInterval(detailRefreshTimer);
   detailRefreshTimer = setInterval(() => {
-    if (detailBotName && !document.hidden) refreshBotDetail(detailBotName);
+    if (detailBotName && !document.hidden) refreshBotDetail(detailBotName, true);
   }, 10000);
 }
 
-el('botModalCloseBtn')?.addEventListener('click', closeBotDetailModal);
+el('botModalCloseBtn')?.addEventListener('click', () => closeBotDetailModal(true));
+el('botDetailModal')?.addEventListener('mousedown', (e) => {
+  modalBackdropMouseDownTarget = e.target;
+});
 el('botDetailModal')?.addEventListener('click', (e) => {
-  if (e.target === el('botDetailModal')) closeBotDetailModal();
+  if (e.target === el('botDetailModal') && modalBackdropMouseDownTarget === el('botDetailModal')) {
+    closeBotDetailModal(true);
+  }
+  modalBackdropMouseDownTarget = null;
 });
 el('botModalCopyOwBtn')?.addEventListener('click', () => {
   const m = state.members.find((x) => x.name === detailBotName);
@@ -3189,7 +3502,7 @@ el('botModalFollowBtn')?.addEventListener('click', () => {
   if (!detailBotName) return;
   const target = detailBotName;
   followBotEnabled = true;
-  closeBotDetailModal();
+  closeBotDetailModal(false);
   focusBotByName(target, Math.max(mapZoom, 2.5));
 });
 
@@ -3264,9 +3577,13 @@ el('copyNetherBtn')?.addEventListener('click', async () => {
 
 document.querySelectorAll('#historyRangePills .btn-mini').forEach((btn) => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('#historyRangePills .btn-mini').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    fetchHistory(btn.dataset.range || '10m');
+    const range = btn.dataset.range || '10m';
+    document.querySelectorAll('#historyRangePills .btn-mini').forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
+    });
+    fetchHistory(range);
   });
 });
 
@@ -3357,6 +3674,11 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
       btn.classList.toggle('active', isFs);
       btn.setAttribute('aria-pressed', String(isFs));
     }
+    requestAnimationFrame(() => {
+      reclampMapPan?.();
+      if (replayActive && replayData) renderReplayHistogram();
+      scheduleLayoutResizeSync();
+    });
   });
 })();
 
@@ -3384,6 +3706,14 @@ el('onlineOnlyBtn')?.addEventListener('click', () => {
 el('regionQuickForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!selectedId) return;
+  const form = e.currentTarget;
+  const submitBtn = form?.querySelector('button[type="submit"]');
+  if (submitBtn?.disabled) return;
+  const prevLabel = submitBtn?.textContent || '';
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Đang lưu...';
+  }
   const status = el('inspStatusSelect')?.value || 'todo';
   const note = (el('inspNoteInput')?.value || '').trim();
   try {
@@ -3402,6 +3732,11 @@ el('regionQuickForm')?.addEventListener('submit', async (e) => {
     showToast(`Đã cập nhật ${selectedId} → ${STATUS_LABEL[status] || status}`);
   } catch (err) {
     showToast(`Lỗi lưu ${selectedId}: ${err.message}`);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevLabel || 'Lưu thay đổi';
+    }
   }
 });
 
@@ -3577,7 +3912,9 @@ function syncReplaySpeedOptions() {
 
 function syncReplayWindowPills() {
   document.querySelectorAll('#replayWindowPills .btn-mini').forEach((b) => {
-    b.classList.toggle('active', b.dataset.rwin === replayWindow);
+    const active = b.dataset.rwin === replayWindow;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
   });
 }
 
@@ -3625,6 +3962,46 @@ function updateReplayTimedMarker() {
   marker.classList.remove('hidden');
 }
 
+function renderReplayHistPlayhead(clamped = Math.floor(replayIndex)) {
+  const canvas = el('replayHistCanvas');
+  if (!canvas || !replayHistBaseCanvas || replayHistBaseW <= 0 || replayHistBaseH <= 0) return;
+  const ctx = canvas.getContext('2d');
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(replayHistBaseCanvas, 0, 0);
+  if (!replayData || (replayData.total || 0) === 0) return;
+  let ratio = 0;
+  if (isTimeScrubActive()) {
+    const t0 = replayData.first_ts;
+    const span = Math.max(1, replayData.last_ts - t0);
+    const cur = replayCurrentTsMs > 0
+      ? replayCurrentTsMs
+      : (clamped > 0 ? (replayData.frames[(clamped - 1) * 4 + 2] || t0) : t0);
+    ratio = Math.max(0, Math.min(1, (cur - t0) / span));
+  } else {
+    ratio = Math.max(0, Math.min(1, clamped / Math.max(1, replayData.total || 1)));
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const px = Math.round(ratio * (replayHistBaseW - 2)) + 1;
+  if (px > 1) {
+    ctx.fillStyle = 'rgba(168, 85, 247, 0.14)';
+    ctx.fillRect(0, 0, px, replayHistBaseH);
+  }
+  ctx.fillStyle = '#e9d5ff';
+  ctx.fillRect(px - 1, 0, 2, replayHistBaseH);
+}
+
+function clearReplayHistogram() {
+  const canvas = el('replayHistCanvas');
+  replayHistBins = [];
+  replayHistBaseW = 0;
+  replayHistBaseH = 0;
+  if (canvas) {
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+  }
+}
+
 function renderReplayHistogram() {
   const canvas = el('replayHistCanvas');
   const startEl = el('replayRangeStart');
@@ -3633,13 +4010,25 @@ function renderReplayHistogram() {
   if (!canvas || !replayData) return;
 
   const w = canvas.clientWidth || 720;
-  const h = 26;
+  const h = canvas.clientHeight || 26;
+  if (w <= 0 || h <= 0) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
+  const tw = Math.round(w * dpr);
+  const th = Math.round(h * dpr);
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
   }
-  const ctx = canvas.getContext('2d');
+  if (!replayHistBaseCanvas) {
+    replayHistBaseCanvas = document.createElement('canvas');
+  }
+  if (replayHistBaseCanvas.width !== tw || replayHistBaseCanvas.height !== th) {
+    replayHistBaseCanvas.width = tw;
+    replayHistBaseCanvas.height = th;
+  }
+  replayHistBaseW = w;
+  replayHistBaseH = h;
+  const ctx = replayHistBaseCanvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
@@ -3651,7 +4040,7 @@ function renderReplayHistogram() {
   for (let i = 0; i < numBins; i++) bins[i] = { timed: 0, legacy: 0, ts0: 0, ts1: 0, idx0: 0 };
 
   if (total === 0) {
-    replayHistBins = [];
+    clearReplayHistogram();
     if (startEl) startEl.textContent = '-';
     if (midEl) midEl.textContent = '';
     if (endEl) endEl.textContent = '-';
@@ -3711,6 +4100,7 @@ function renderReplayHistogram() {
     else ctx.fillStyle = 'rgba(34, 211, 238, 0.75)';
     ctx.fillRect(x, h - bh, Math.max(1, bw - 0.8), bh);
   }
+  renderReplayHistPlayhead(Math.floor(replayIndex));
 }
 
 function buildSlicedReplayView(raw) {
@@ -3843,7 +4233,9 @@ function renderReplayLegend() {
   for (const it of items) {
     const chip = document.createElement('button');
     chip.type = 'button';
-    chip.className = `replay-legend-chip${replayBuilderFilter === it.key ? ' active' : ''}`;
+    const isActive = replayBuilderFilter === it.key;
+    chip.className = `replay-legend-chip${isActive ? ' active' : ''}`;
+    chip.setAttribute('aria-pressed', String(isActive));
     const pct = ((it.count / total) * 100).toFixed(1);
     chip.innerHTML = `<span class="replay-color-dot" style="background:${it.color}"></span><span>${esc(it.label)}</span><span class="mono item-sub">${fmt(it.count)} (${pct}%)</span>`;
     chip.title = replayBuilderFilter === it.key ? 'Nhấn để bỏ lọc bot này' : `Lọc chỉ xem ${it.label}`;
@@ -3858,6 +4250,8 @@ function renderReplayLegend() {
 }
 
 function updateReplayUiControls() {
+  const total = replayData?.total || 0;
+  const hasTimedRaw = Boolean(replayDataRaw && (replayDataRaw.timed_start_idx ?? -1) >= 0);
   const toggleBtn = el('replayToggleBtn');
   if (toggleBtn) {
     toggleBtn.classList.toggle('active', replayActive);
@@ -3867,19 +4261,29 @@ function updateReplayUiControls() {
   if (skipBtn) {
     skipBtn.classList.toggle('active', replaySkipGaps);
     skipBtn.setAttribute('aria-pressed', String(replaySkipGaps));
-    skipBtn.disabled = replayMode !== 'time';
+    skipBtn.disabled = replayMode !== 'time' || replayLoading || total === 0;
   }
   const modeSel = el('replayModeSelect');
-  if (modeSel) modeSel.value = replayMode;
+  if (modeSel) {
+    modeSel.value = replayMode;
+    const timeOpt = modeSel.querySelector('option[value="time"]');
+    if (timeOpt) timeOpt.disabled = Boolean(replayDataRaw) && !hasTimedRaw;
+  }
   const colorSel = el('replayColorSelect');
   if (colorSel) colorSel.value = replayColorMode;
   const playBtn = el('replayPlayBtn');
   if (playBtn) {
-    const total = replayData?.total || 0;
+    playBtn.disabled = replayLoading || total === 0;
     if (replayPlaying) playBtn.textContent = 'Tạm dừng';
     else if (total > 0 && Math.floor(replayIndex) >= total) playBtn.textContent = 'Phát lại';
     else playBtn.textContent = 'Phát';
   }
+  const restartBtn = el('replayRestartBtn');
+  if (restartBtn) restartBtn.disabled = replayLoading || total === 0;
+  const scrubber = el('replayScrubber');
+  if (scrubber) scrubber.disabled = replayLoading || total === 0;
+  const refreshBtn = el('replayRefreshBtn');
+  if (refreshBtn) refreshBtn.disabled = replayLoading;
   updateReplayNewBadge();
 }
 
@@ -3910,16 +4314,15 @@ function syncScrubberPosition(clamped) {
     scrubber.max = String(total);
     scrubber.value = String(clamped);
   }
+  renderReplayHistPlayhead(clamped);
 }
 
 function renderReplayFrame(targetIdx, flashFromIdx = -1) {
   const canvas = el('builtCanvas');
   const hCanvas = el('heatCanvas');
   const img = el('mapBgImg');
-  const meta = el('replayMeta');
   const total = replayData?.total || 0;
   const frames = replayData?.frames || [];
-  const builders = replayData?.builders || [''];
   const clamped = Math.max(0, Math.min(total, Math.floor(targetIdx)));
 
   syncScrubberPosition(clamped);
@@ -4089,11 +4492,24 @@ function renderReplayMetaOnly(clamped) {
   const builders = replayData?.builders || [''];
 
   if (replayLoading) {
-    meta.innerHTML = '<span class="replay-stat-chip">Đang tải dữ liệu replay từ server...</span>';
+    const html = '<span class="replay-stat-chip">Đang tải dữ liệu replay từ server...</span>';
+    if (html !== lastReplayMetaHtml) {
+      lastReplayMetaHtml = html;
+      meta.innerHTML = html;
+    }
     return;
   }
   if (total === 0) {
-    meta.innerHTML = `<span class="replay-stat-chip legacy">${replayWindow !== 'all' ? 'Không có ô có giờ đặt trong khung này. Chọn "Toàn bộ" để xem ô cũ.' : 'Chưa có ô nào để phát lại.'}</span>`;
+    const msg = replayBuilderFilter
+      ? 'Không có ô khớp bộ lọc bot trong khung thời gian này.'
+      : (replayWindow !== 'all'
+        ? 'Không có ô có giờ đặt trong khung này. Chọn "Toàn bộ" để xem ô cũ.'
+        : 'Chưa có ô nào để phát lại.');
+    const html = `<span class="replay-stat-chip legacy">${esc(msg)}</span>`;
+    if (html !== lastReplayMetaHtml) {
+      lastReplayMetaHtml = html;
+      meta.innerHTML = html;
+    }
     return;
   }
 
@@ -4111,7 +4527,11 @@ function renderReplayMetaOnly(clamped) {
     if (fLegacy > 0) chips.push(`<span class="replay-stat-chip legacy">Ô cũ (chưa có giờ): ${fmt(fLegacy)}</span>`);
     if (fTimed > 0) chips.push(`<span class="replay-stat-chip accurate">Ô có giờ: ${fmt(fTimed)}</span>`);
     if (replayData.first_ts) chips.push(`<span class="replay-stat-chip">Bắt đầu: ${esc(formatReplayTs(replayData.first_ts))}</span>`);
-    meta.innerHTML = chips.join('');
+    const html = chips.join('');
+    if (html !== lastReplayMetaHtml) {
+      lastReplayMetaHtml = html;
+      meta.innerHTML = html;
+    }
     return;
   }
 
@@ -4128,11 +4548,18 @@ function renderReplayMetaOnly(clamped) {
 
   if (isTimeScrubActive()) {
     chips.push(`<span class="replay-stat-chip accurate">Đồng hồ: <strong>${esc(formatReplayTs(clockTs))}</strong></span>`);
-    if (isAccurate && Math.abs(clockTs - cellTs) >= 3000) {
-      chips.push(`<span class="replay-stat-chip">Ô cuối: ${esc(formatReplayShortTime(cellTs))}</span>`);
+    const gapMs = isAccurate ? (clockTs - cellTs) : 0;
+    if (isAccurate && Math.abs(gapMs) >= 5000) {
+      const gapHint = gapMs >= 60000 ? ` (nghỉ ${formatGapShort(gapMs)})` : '';
+      chips.push(`<span class="replay-stat-chip">Ô cuối: ${esc(formatReplayShortTime(cellTs))}${esc(gapHint)}</span>`);
     }
   } else {
-    chips.push(`<span class="replay-stat-chip ${isAccurate ? 'accurate' : 'legacy'}">${isAccurate ? 'Chính xác (±1.5s)' : 'Ước lượng DB'} • ${esc(formatReplayTs(cellTs))}</span>`);
+    const tsLabel = isAccurate ? `Chính xác (±1.5s) • ${formatReplayTs(cellTs)}` : 'Ước lượng DB (ctid)';
+    chips.push(`<span class="replay-stat-chip ${isAccurate ? 'accurate' : 'legacy'}">${esc(tsLabel)}</span>`);
+  }
+
+  if (replaySkipNotice && Date.now() < replaySkipNoticeUntil) {
+    chips.push(`<span class="replay-stat-chip skip">${esc(replaySkipNotice)}</span>`);
   }
 
   const burstCnt = isAccurate ? countBurstAt(clamped) : 0;
@@ -4152,11 +4579,11 @@ function renderReplayMetaOnly(clamped) {
     if (rate > 0) chips.push(`<span class="replay-stat-chip" title="Mỗi ô = 8×8 block">~${fmt(rate)} ô/p</span>`);
   }
 
-  if (replaySkipNotice && Date.now() < replaySkipNoticeUntil) {
-    chips.push(`<span class="replay-stat-chip skip">${esc(replaySkipNotice)}</span>`);
+  const html = chips.join('');
+  if (html !== lastReplayMetaHtml) {
+    lastReplayMetaHtml = html;
+    meta.innerHTML = html;
   }
-
-  meta.innerHTML = chips.join('');
 }
 
 function replayTick(now) {
@@ -4329,6 +4756,7 @@ async function loadReplayData(autoPlay = false) {
   replayLoading = true;
   replayDrawnIndex = 0;
   replayCurrentTsMs = 0;
+  updateReplayUiControls();
   renderReplayMetaOnly(0);
   try {
     const params = new URLSearchParams();
@@ -4341,13 +4769,29 @@ async function loadReplayData(autoPlay = false) {
     const qs = params.toString();
     const data = await api(`/api/replay${qs ? `?${qs}` : ''}`, { timeoutMs: 25000 });
     if (!replayActive) return;
+    if (replayOnlyTimed && !replayAutoFallbackDone && (data.total || 0) === 0 && (data.legacy_count || 0) > 0 && !replayBuilderFilter) {
+      replayAutoFallbackDone = true;
+      replayWindow = 'all';
+      replayOnlyTimed = false;
+      replayMode = 'cells';
+      replayLoading = false;
+      syncReplayWindowPills();
+      syncReplaySpeedOptions();
+      return loadReplayData(autoPlay);
+    }
     replayDataRaw = data;
     replayLoading = false;
     applyReplayViewSlice(autoPlay);
   } catch (err) {
     replayLoading = false;
+    replayData = null;
+    replayDataRaw = null;
+    clearReplayHistogram();
+    el('replayLegend')?.classList.add('hidden');
     const meta = el('replayMeta');
-    if (meta) meta.innerHTML = `<span class="replay-stat-chip legacy">Lỗi tải replay: ${esc(err.message)}</span>`;
+    const html = `<span class="replay-stat-chip legacy">Lỗi tải replay: ${esc(err.message)}</span>`;
+    lastReplayMetaHtml = html;
+    if (meta) meta.innerHTML = html;
     updateReplayUiControls();
   }
 }
@@ -4361,7 +4805,9 @@ function openReplay() {
   renderMeasureOverlay();
   syncToggleUi();
   replayActive = true;
+  replayAutoFallbackDone = false;
   replayFlashBox = null;
+  lastReplayMetaHtml = '';
   heatCells.length = 0;
   if (heatRafId) {
     cancelAnimationFrame(heatRafId);
@@ -4375,6 +4821,13 @@ function openReplay() {
   updateReplayUiControls();
   ensureReplaySnapshots();
   loadReplayData(true);
+  requestAnimationFrame(() => {
+    reclampMapPan?.();
+    const bar = el('replayBar');
+    if (bar && bar.getBoundingClientRect().bottom > window.innerHeight) {
+      bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
 }
 
 function closeReplay() {
@@ -4382,6 +4835,8 @@ function closeReplay() {
   stopReplayPlayback();
   replayActive = false;
   replayFlashBox = null;
+  lastReplayMetaHtml = '';
+  el('replayHistTip')?.classList.add('hidden');
   el('mapStage')?.classList.remove('replay-open');
   el('mapPanel')?.classList.remove('has-replay');
   el('replayBar')?.classList.add('hidden');
@@ -4394,6 +4849,9 @@ function closeReplay() {
   renderedCellCount = 0;
   updateReplayUiControls();
   renderBuiltCanvas();
+  requestAnimationFrame(() => {
+    reclampMapPan?.();
+  });
 }
 
 (function initReplayControls() {
@@ -4526,14 +4984,13 @@ function closeReplay() {
   const histCanvas = el('replayHistCanvas');
   const histTip = el('replayHistTip');
   if (histCanvas) {
+    const histWrap = histCanvas.parentElement || histCanvas;
     histCanvas.addEventListener('mousemove', (e) => {
       if (!histTip || !replayData || replayHistBins.length === 0) return;
       const rect = histCanvas.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
       const bi = Math.min(replayHistBins.length - 1, Math.floor(ratio * replayHistBins.length));
       const b = replayHistBins[bi];
-      const pct = (ratio * 100).toFixed(0);
-      histTip.style.left = `${Math.max(14, Math.min(86, Number(pct)))}%`;
       if (isTimeScrubActive()) {
         const snap = lookupSnapshotAt((b.ts0 + b.ts1) / 2);
         const snapTxt = snap ? ` • ~${fmt(snap.bpm)} b/p (${snap.online} bot)` : '';
@@ -4542,12 +4999,13 @@ function closeReplay() {
         histTip.textContent = `Ô #${fmt(b.idx0 + 1)} • cũ ${fmt(b.legacy)} / có giờ ${fmt(b.timed)}`;
       }
       histTip.classList.remove('hidden');
+      positionTipClamped(histTip, histWrap, e.clientX);
     });
     histCanvas.addEventListener('mouseleave', () => {
       histTip?.classList.add('hidden');
     });
     histCanvas.addEventListener('click', (e) => {
-      if (!replayData) return;
+      if (!replayData || replayLoading || (replayData.total || 0) === 0) return;
       const rect = histCanvas.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
       if (isTimeScrubActive()) {
@@ -4562,10 +5020,13 @@ function closeReplay() {
         updateReplayUiControls();
       }
     });
+    if (typeof ResizeObserver !== 'undefined') {
+      const histRo = new ResizeObserver(() => {
+        if (replayActive && replayData) renderReplayHistogram();
+      });
+      histRo.observe(histCanvas);
+    }
   }
-  window.addEventListener('resize', () => {
-    if (replayActive && replayData) renderReplayHistogram();
-  });
 })();
 
 // ==================== KEYBOARD SHORTCUTS ====================
@@ -4573,17 +5034,40 @@ function closeReplay() {
 document.addEventListener('keydown', (e) => {
   const tag = e.target?.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const wpModalOpen = Boolean(el('waypointModal') && !el('waypointModal').classList.contains('hidden'));
+  const botModalOpen = Boolean(el('botDetailModal') && !el('botDetailModal').classList.contains('hidden'));
+  const exportMenuOpen = Boolean(el('exportMenu') && !el('exportMenu').classList.contains('hidden'));
+
+  if (e.key === 'Tab') {
+    if (wpModalOpen) {
+      trapModalFocus(e, el('waypointModal'));
+      return;
+    }
+    if (botModalOpen) {
+      trapModalFocus(e, el('botDetailModal'));
+      return;
+    }
+  }
+
   if (e.key === 'Escape') {
     if (typing) {
       e.target.blur();
       return;
     }
-    el('exportMenu')?.classList.add('hidden');
-    el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
-    el('waypointModal')?.classList.add('hidden');
-    pendingPinCoord = null;
-    editingWaypointId = null;
-    closeBotDetailModal();
+    if (exportMenuOpen) {
+      el('exportMenu')?.classList.add('hidden');
+      el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
+      el('exportToggleBtn')?.focus();
+      return;
+    }
+    if (wpModalOpen) {
+      closeWaypointModal(true);
+      return;
+    }
+    if (botModalOpen) {
+      closeBotDetailModal(true);
+      return;
+    }
     if (replayActive) {
       closeReplay();
       return;
@@ -4607,6 +5091,11 @@ document.addEventListener('keydown', (e) => {
       tvMode = false;
       savePrefs();
       syncToggleUi();
+      requestAnimationFrame(() => {
+        reclampMapPan?.();
+        renderSpeedSparkline();
+        scheduleLayoutResizeSync();
+      });
       return;
     }
     if (followBotEnabled) {
@@ -4620,7 +5109,7 @@ document.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (typing || wpModalOpen || botModalOpen || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === 'g') el('gridToggleBtn')?.click();
   else if (k === 'l') el('labelsToggleBtn')?.click();
@@ -4660,6 +5149,15 @@ document.addEventListener('keydown', (e) => {
 // ==================== BOOT ====================
 
 syncToggleUi();
+syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
+syncFilterChipRow('#wpKindFilters', 'wpkind', wpKindFilter);
+syncFilterChipRow('#regionStatusFilters', 'rstatus', regionStatusFilter);
+syncFilterChipRow('#logActionFilters', 'laction', logActionFilter);
+document.querySelectorAll('#historyRangePills .btn-mini').forEach((b) => {
+  const active = b.dataset.range === historyRange;
+  b.classList.toggle('active', active);
+  b.setAttribute('aria-pressed', String(active));
+});
 activateTab(activeTab);
 setupMapInteractions();
 hydrateFromCache();

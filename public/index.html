@@ -3,13 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
   <title>Eye Logo Command — 2y2c.org (44×29)</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="preload" as="image" href="/logo-preview.png?v=10" />
-  <link rel="stylesheet" href="/styles.css?v=12" />
+  <link rel="stylesheet" href="/styles.css?v=13" />
 </head>
 <body>
   <header class="topbar">
@@ -25,7 +26,7 @@
 
     <div class="top-actions">
       <div class="export-menu-wrap" id="exportMenuWrap">
-        <button type="button" class="btn-chip" id="exportToggleBtn" aria-expanded="false" aria-controls="exportMenu" title="Tải bản sao lưu tiến độ">Xuất dữ liệu</button>
+        <button type="button" class="btn-chip" id="exportToggleBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu" title="Tải bản sao lưu tiến độ">Xuất dữ liệu</button>
         <div class="export-menu hidden" id="exportMenu" role="menu">
           <a href="/api/export?format=csv" download class="export-item" role="menuitem">Bảng CSV (Excel)</a>
           <a href="/api/export?format=json" download class="export-item" role="menuitem">Bản sao lưu JSON</a>
@@ -34,7 +35,7 @@
       <button type="button" class="btn-chip" id="soundToggleBtn" aria-pressed="false" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
       <button type="button" class="btn-chip" id="tvModeBtn" aria-pressed="false" title="Chế độ giám sát màn hình rộng (ẩn cột phải)">Chế độ TV</button>
       <div class="live-badge" id="liveBadge" aria-live="polite">
-        <span class="pulse"></span>
+        <span class="pulse" aria-hidden="true"></span>
         <span id="liveText">Đang kết nối...</span>
       </div>
     </div>
@@ -47,7 +48,7 @@
         <span class="metric-percent mono" id="kpiPercent">0% hoàn thành</span>
       </div>
       <div class="metric-value mono" id="kpiProgress">0 / 0</div>
-      <div class="progress-track"><div class="progress-fill" id="kpiBar" style="width:0%"></div></div>
+      <div class="progress-track"><div class="progress-fill" id="kpiBar" role="progressbar" aria-label="Tiến độ toàn dự án" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="width:0%"></div></div>
     </div>
 
     <div class="metric-block metric-speed">
@@ -58,7 +59,7 @@
       <div class="speed-inline">
         <div class="metric-value mono" id="kpiSpeed">0 b/phút</div>
         <div class="sparkline-wrap" id="sparklineWrap">
-          <canvas id="speedSparkline" width="140" height="30" class="sparkline-canvas"></canvas>
+          <canvas id="speedSparkline" width="140" height="30" class="sparkline-canvas" role="img" aria-label="Biểu đồ tốc độ đội bot gần đây"></canvas>
           <div class="sparkline-tip mono hidden" id="sparklineTip"></div>
         </div>
       </div>
@@ -86,44 +87,50 @@
   <div class="alert-strip hidden" id="alertStrip" role="status" aria-live="polite"></div>
 
   <main class="workspace">
-    <section class="map-panel panel" id="mapPanel">
+    <section class="map-panel panel" id="mapPanel" aria-label="Bản đồ tiến độ 44×29">
       <div class="map-toolbar">
-        <div class="legend" id="legendFilter">
-          <button type="button" class="leg todo filter-pill" data-filter="todo">Chưa làm</button>
-          <button type="button" class="leg in_progress filter-pill" data-filter="in_progress">Đang build</button>
-          <button type="button" class="leg review filter-pill" data-filter="review">Chờ duyệt</button>
-          <button type="button" class="leg done filter-pill" data-filter="done">Hoàn thành</button>
+        <div class="legend" id="legendFilter" role="group" aria-label="Lọc khu vực theo trạng thái">
+          <button type="button" class="leg todo filter-pill" data-filter="todo" aria-pressed="false">Chưa làm</button>
+          <button type="button" class="leg in_progress filter-pill" data-filter="in_progress" aria-pressed="false">Đang build</button>
+          <button type="button" class="leg review filter-pill" data-filter="review" aria-pressed="false">Chờ duyệt</button>
+          <button type="button" class="leg done filter-pill" data-filter="done" aria-pressed="false">Hoàn thành</button>
         </div>
 
         <div class="map-controls">
-          <label class="bright-control" title="Độ sáng bản đồ nền">
-            <span>Sáng</span>
-            <input type="range" id="mapBrightRange" min="0.25" max="1.15" step="0.05" value="0.72" />
-          </label>
-          <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)">Lưới</button>
-          <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" title="Ẩn/hiện nhãn tên bot (phím L)">Tên bot</button>
-          <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" title="Ẩn/hiện vệt di chuyển (phím T)">Vệt bay</button>
-          <button type="button" class="btn-chip" id="replayToggleBtn" aria-pressed="false" title="Xem lại từng ô bot đã build từ đầu đến hiện tại">Replay</button>
-          <button type="button" class="btn-chip" id="measureToggleBtn" aria-pressed="false" title="Đo khoảng cách 2 điểm trên bản đồ (phím M)">Đo</button>
-          <button type="button" class="btn-chip" id="pinToggleBtn" aria-pressed="false" title="Ghim tọa độ Stash/EChest/Landing cho cả đội (phím P)">Ghim</button>
-          <button type="button" class="btn-chip" id="followBotBtn" aria-pressed="false" title="Tự bám theo bot đang chọn khi di chuyển">Theo dõi</button>
-          <div class="zoom-group">
-            <button type="button" class="btn-chip" id="zoomOutBtn" aria-label="Thu nhỏ bản đồ" title="Thu nhỏ">−</button>
-            <span class="zoom-label mono" id="zoomLabel">1.0×</span>
-            <button type="button" class="btn-chip" id="zoomInBtn" aria-label="Phóng to bản đồ" title="Phóng to">+</button>
-            <button type="button" class="btn-chip" id="zoomResetBtn" title="Đặt lại góc nhìn (phím R)">1:1</button>
+          <div class="toolbar-group" role="group" aria-label="Lớp hiển thị bản đồ">
+            <label class="bright-control" title="Độ sáng bản đồ nền">
+              <span>Sáng</span>
+              <input type="range" id="mapBrightRange" min="0.25" max="1.15" step="0.05" value="0.72" aria-label="Độ sáng bản đồ nền" />
+            </label>
+            <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)">Lưới</button>
+            <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" title="Ẩn/hiện nhãn tên bot (phím L)">Tên bot</button>
+            <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" title="Ẩn/hiện vệt di chuyển (phím T)">Vệt bay</button>
           </div>
-          <button type="button" class="btn-chip" id="fullscreenBtn" aria-pressed="false" title="Phóng to toàn màn hình (phím F)">Toàn màn hình</button>
+          <div class="toolbar-group" role="group" aria-label="Công cụ bản đồ">
+            <button type="button" class="btn-chip" id="replayToggleBtn" aria-pressed="false" title="Xem lại từng ô bot đã build từ đầu đến hiện tại">Replay</button>
+            <button type="button" class="btn-chip" id="measureToggleBtn" aria-pressed="false" title="Đo khoảng cách 2 điểm trên bản đồ (phím M)">Đo</button>
+            <button type="button" class="btn-chip" id="pinToggleBtn" aria-pressed="false" title="Ghim tọa độ Stash/EChest/Landing cho cả đội (phím P)">Ghim</button>
+            <button type="button" class="btn-chip" id="followBotBtn" aria-pressed="false" title="Tự bám theo bot đang chọn khi di chuyển">Theo dõi</button>
+          </div>
+          <div class="toolbar-group toolbar-group-view" role="group" aria-label="Thu phóng và toàn màn hình">
+            <div class="zoom-group" role="group" aria-label="Thu phóng bản đồ">
+              <button type="button" class="btn-chip" id="zoomOutBtn" aria-label="Thu nhỏ bản đồ" title="Thu nhỏ">−</button>
+              <span class="zoom-label mono" id="zoomLabel">1.0×</span>
+              <button type="button" class="btn-chip" id="zoomInBtn" aria-label="Phóng to bản đồ" title="Phóng to">+</button>
+              <button type="button" class="btn-chip" id="zoomResetBtn" title="Đặt lại góc nhìn (phím R)">1:1</button>
+            </div>
+            <button type="button" class="btn-chip" id="fullscreenBtn" aria-pressed="false" title="Phóng to toàn màn hình (phím F)">Toàn màn hình</button>
+          </div>
         </div>
       </div>
 
       <div class="map-stage" id="mapStage">
         <div class="map-viewport" id="mapViewport">
           <img src="/logo-preview.png?v=10" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
-          <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
-          <canvas id="heatCanvas" width="704" height="464" class="built-canvas"></canvas>
-          <canvas id="trailCanvas" width="704" height="464" class="built-canvas"></canvas>
-          <canvas id="measureCanvas" width="704" height="464" class="built-canvas"></canvas>
+          <canvas id="builtCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
+          <canvas id="heatCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
+          <canvas id="trailCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
+          <canvas id="measureCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
           <div class="grid-overlay" id="gridOverlay"></div>
           <div class="waypoints-layer" id="waypointsLayer"></div>
           <div class="markers-layer" id="markersLayer"></div>
@@ -133,41 +140,47 @@
       </div>
 
       <div class="replay-bar hidden" id="replayBar" role="region" aria-label="Phát lại tiến độ xây dựng">
-        <div class="replay-row">
-          <button type="button" class="btn-mini replay-play-btn" id="replayPlayBtn" title="Phát / Tạm dừng (Space)">Phát</button>
-          <button type="button" class="btn-mini" id="replayRestartBtn" title="Xem lại từ đầu">↺</button>
-          <div class="range-pills replay-window-pills" id="replayWindowPills" title="Chọn khung thời gian phát lại">
-            <button type="button" class="btn-mini active" data-rwin="all">Toàn bộ</button>
-            <button type="button" class="btn-mini" data-rwin="timed">Có giờ</button>
-            <button type="button" class="btn-mini" data-rwin="1h">1g</button>
-            <button type="button" class="btn-mini" data-rwin="3h">3g</button>
-            <button type="button" class="btn-mini" data-rwin="6h">6g</button>
+        <div class="replay-row replay-row-top">
+          <div class="replay-group-transport" role="group" aria-label="Điều khiển phát lại">
+            <button type="button" class="btn-mini replay-play-btn" id="replayPlayBtn" title="Phát / Tạm dừng (Space)">Phát</button>
+            <button type="button" class="btn-mini" id="replayRestartBtn" aria-label="Xem lại từ đầu" title="Xem lại từ đầu">↺</button>
+            <div class="range-pills replay-window-pills" id="replayWindowPills" role="group" aria-label="Khung thời gian phát lại" title="Chọn khung thời gian phát lại">
+              <button type="button" class="btn-mini active" data-rwin="all" aria-pressed="true">Toàn bộ</button>
+              <button type="button" class="btn-mini" data-rwin="timed" aria-pressed="false">Có giờ</button>
+              <button type="button" class="btn-mini" data-rwin="1h" aria-pressed="false">1g</button>
+              <button type="button" class="btn-mini" data-rwin="3h" aria-pressed="false">3g</button>
+              <button type="button" class="btn-mini" data-rwin="6h" aria-pressed="false">6g</button>
+            </div>
           </div>
-          <select id="replayModeSelect" class="replay-select" title="Chế độ phát lại">
+          <div class="replay-group-utils" role="group" aria-label="Tác vụ phát lại">
+            <button type="button" class="btn-mini replay-refresh-btn" id="replayRefreshBtn" aria-label="Tải lại dữ liệu replay" title="Tải lại dữ liệu replay mới nhất">↻</button>
+            <button type="button" class="btn-mini" id="replayCloseBtn" aria-label="Đóng bảng phát lại" title="Đóng Replay (Esc)">Đóng</button>
+          </div>
+        </div>
+        <div class="replay-row replay-row-filters" role="group" aria-label="Tùy chọn và lọc phát lại">
+          <select id="replayModeSelect" class="replay-select" aria-label="Chế độ phát lại" title="Chế độ phát lại">
             <option value="time" selected>Theo giờ thực</option>
             <option value="cells">Theo ô</option>
           </select>
-          <select id="replaySpeedSelect" class="replay-select" title="Tốc độ phát">
+          <select id="replaySpeedSelect" class="replay-select" aria-label="Tốc độ phát lại" title="Tốc độ phát">
             <option value="60">60× (1p/s)</option>
             <option value="300" selected>300× (5p/s)</option>
             <option value="900">900× (15p/s)</option>
             <option value="3600">3600× (1g/s)</option>
           </select>
           <button type="button" class="btn-mini active" id="replaySkipGapsBtn" aria-pressed="true" title="Tự bỏ qua khoảng nghỉ không có bot đặt block (> 2 phút)">Bỏ nghỉ &gt;2p</button>
-          <select id="replayColorSelect" class="replay-select" title="Chế độ màu bản đồ">
+          <select id="replayColorSelect" class="replay-select" aria-label="Chế độ màu bản đồ" title="Chế độ màu bản đồ">
             <option value="map" selected>Màu gốc</option>
             <option value="bot">Màu theo bot</option>
           </select>
-          <select id="replayBuilderSelect" class="replay-select" title="Lọc theo bot">
+          <select id="replayBuilderSelect" class="replay-select" aria-label="Lọc theo bot" title="Lọc theo bot">
             <option value="">Tất cả bot</option>
           </select>
           <input type="datetime-local" step="1" id="replayJumpInput" class="replay-dt-input mono" aria-label="Nhảy tới thời điểm cụ thể" title="Chọn ngày giờ chính xác để nhảy tới" />
-          <button type="button" class="btn-mini replay-refresh-btn" id="replayRefreshBtn" title="Tải lại dữ liệu replay mới nhất">↻</button>
-          <button type="button" class="btn-mini" id="replayCloseBtn" title="Đóng Replay (Esc)">Đóng</button>
         </div>
         <div class="replay-timeline-box" id="replayTimelineBox">
           <div class="replay-hist-wrap">
-            <canvas id="replayHistCanvas" class="replay-hist-canvas" width="800" height="28"></canvas>
+            <canvas id="replayHistCanvas" class="replay-hist-canvas" width="800" height="28" role="img" aria-label="Biểu đồ mật độ block theo thời gian"></canvas>
             <div class="replay-hist-tip mono hidden" id="replayHistTip"></div>
           </div>
           <div class="replay-scrub-wrap">
@@ -185,8 +198,8 @@
       </div>
     </section>
 
-    <aside class="side-panel">
-      <section class="panel inspector" id="inspectorCard">
+    <aside class="side-panel" aria-label="Thông tin chi tiết và điều khiển đội bot">
+      <section class="panel inspector" id="inspectorCard" aria-labelledby="inspTitle">
         <div class="panel-header">
           <h2 id="inspTitle">Chọn 1 khu vực</h2>
           <div class="header-right">
@@ -205,34 +218,35 @@
           <div class="warn-box hidden" id="inspNoteBanner"></div>
           <div class="insp-logs hidden" id="inspLogsBox"></div>
           <form id="regionQuickForm" class="quick-region-form">
-            <select id="inspStatusSelect" title="Trạng thái khu vực">
+            <select id="inspStatusSelect" aria-label="Trạng thái khu vực" title="Trạng thái khu vực">
               <option value="todo">Chưa làm</option>
               <option value="in_progress">Đang build</option>
               <option value="review">Chờ duyệt</option>
               <option value="done">Hoàn thành</option>
             </select>
-            <input type="text" id="inspNoteInput" placeholder="Ghi chú khu vực..." maxlength="160" />
+            <input type="text" id="inspNoteInput" aria-label="Ghi chú khu vực" placeholder="Ghi chú khu vực..." maxlength="160" />
             <button type="submit" class="btn-primary">Lưu thay đổi</button>
           </form>
         </div>
       </section>
 
       <section class="panel tabs-panel">
-        <div class="tabs-bar">
-          <button type="button" class="tab-btn active" data-tab="team">Đội bot (<span id="cntMembers">0</span>)</button>
-          <button type="button" class="tab-btn" data-tab="analytics">Thống kê</button>
-          <button type="button" class="tab-btn" data-tab="regions">16 Khu vực</button>
-          <button type="button" class="tab-btn" data-tab="logs">Nhật ký</button>
+        <h2 class="sr-only">Bảng điều khiển đội bot và thống kê</h2>
+        <div class="tabs-bar" role="tablist" aria-label="Danh mục thông tin">
+          <button type="button" class="tab-btn active" id="tabBtn-team" role="tab" aria-selected="true" aria-controls="tab-team" tabindex="0" data-tab="team">Đội bot (<span id="cntMembers">0</span>)</button>
+          <button type="button" class="tab-btn" id="tabBtn-analytics" role="tab" aria-selected="false" aria-controls="tab-analytics" tabindex="-1" data-tab="analytics">Thống kê</button>
+          <button type="button" class="tab-btn" id="tabBtn-regions" role="tab" aria-selected="false" aria-controls="tab-regions" tabindex="-1" data-tab="regions">16 Khu vực</button>
+          <button type="button" class="tab-btn" id="tabBtn-logs" role="tab" aria-selected="false" aria-controls="tab-logs" tabindex="-1" data-tab="logs">Nhật ký</button>
         </div>
 
-        <div class="tab-pane active" id="tab-team">
+        <div class="tab-pane active" id="tab-team" role="tabpanel" aria-labelledby="tabBtn-team">
           <div class="fleet-strip hidden" id="fleetStrip"></div>
-          <div class="chip-filter-row" id="botStatusFilters">
-            <button type="button" class="btn-mini active" data-bstatus="all">Tất cả</button>
-            <button type="button" class="btn-mini" data-bstatus="online">Online</button>
-            <button type="button" class="btn-mini" data-bstatus="building">Build</button>
-            <button type="button" class="btn-mini" data-bstatus="refilling">Refill</button>
-            <button type="button" class="btn-mini" data-bstatus="warn">Cảnh báo</button>
+          <div class="chip-filter-row" id="botStatusFilters" role="group" aria-label="Lọc trạng thái bot">
+            <button type="button" class="btn-mini active" data-bstatus="all" aria-pressed="true">Tất cả</button>
+            <button type="button" class="btn-mini" data-bstatus="online" aria-pressed="false">Online</button>
+            <button type="button" class="btn-mini" data-bstatus="building" aria-pressed="false">Build</button>
+            <button type="button" class="btn-mini" data-bstatus="refilling" aria-pressed="false">Refill</button>
+            <button type="button" class="btn-mini" data-bstatus="warn" aria-pressed="false">Cảnh báo</button>
           </div>
           <div class="team-filter-row">
             <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc mã khu (VD: R1C3)..." aria-label="Tìm bot" />
@@ -247,18 +261,18 @@
           <div class="list-box" id="membersList"></div>
         </div>
 
-        <div class="tab-pane" id="tab-analytics">
+        <div class="tab-pane" id="tab-analytics" role="tabpanel" aria-labelledby="tabBtn-analytics">
           <div class="analytics-card">
             <div class="analytics-head">
-              <strong>Tốc độ theo thời gian</strong>
-              <div class="range-pills" id="historyRangePills">
-                <button type="button" class="btn-mini active" data-range="10m">10p</button>
-                <button type="button" class="btn-mini" data-range="1h">1g</button>
-                <button type="button" class="btn-mini" data-range="24h">24g</button>
+              <h3 class="card-title">Tốc độ theo thời gian</h3>
+              <div class="range-pills" id="historyRangePills" role="group" aria-label="Khung thời gian biểu đồ">
+                <button type="button" class="btn-mini active" data-range="10m" aria-pressed="true">10p</button>
+                <button type="button" class="btn-mini" data-range="1h" aria-pressed="false">1g</button>
+                <button type="button" class="btn-mini" data-range="24h" aria-pressed="false">24g</button>
               </div>
             </div>
             <div class="history-wrap" id="historyWrap">
-              <canvas id="historyChart" width="420" height="120" class="history-canvas"></canvas>
+              <canvas id="historyChart" width="420" height="120" class="history-canvas" role="img" aria-label="Biểu đồ tốc độ xây dựng theo thời gian"></canvas>
               <div class="history-tip mono hidden" id="historyTip"></div>
             </div>
             <div class="analytics-stats" id="historyStats"></div>
@@ -266,56 +280,56 @@
 
           <div class="analytics-card">
             <div class="analytics-head">
-              <strong>Tỷ lệ Obsidian / Crying Obs</strong>
+              <h3 class="card-title">Tỷ lệ Obsidian / Crying Obs</h3>
               <span class="item-sub">Ước tính theo tiến độ khu</span>
             </div>
             <div id="materialBreakdownBox"></div>
           </div>
 
           <div class="analytics-card">
-            <strong>Sức khỏe & sẵn sàng đội bot</strong>
+            <h3 class="card-title">Sức khỏe &amp; độ sẵn sàng đội bot</h3>
             <div class="readiness-grid" id="fleetReadinessBox"></div>
           </div>
 
           <div class="analytics-card">
-            <strong>Dự trù hậu cần còn lại</strong>
+            <h3 class="card-title">Dự trù hậu cần còn lại</h3>
             <div class="logistics-grid" id="logisticsBox"></div>
           </div>
 
           <div class="analytics-card">
-            <strong>Đóng góp theo bot</strong>
+            <h3 class="card-title">Đóng góp theo bot</h3>
             <div class="bar-list" id="buildersBarList"></div>
           </div>
 
           <div class="analytics-card">
-            <strong>Bản đồ nhiệt 4×4 khu vực</strong>
+            <h3 class="card-title">Bản đồ nhiệt 4×4 khu vực</h3>
             <div class="mini-heatmap" id="miniHeatmap"></div>
           </div>
 
           <div class="analytics-card">
             <div class="analytics-head">
-              <strong>Điểm ghim chung (<span id="cntWaypoints">0</span>)</strong>
-              <div class="range-pills" id="wpKindFilters">
-                <button type="button" class="btn-mini active" data-wpkind="all">Tất cả</button>
-                <button type="button" class="btn-mini" data-wpkind="stash">Stash</button>
-                <button type="button" class="btn-mini" data-wpkind="landing">Landing</button>
-                <button type="button" class="btn-mini" data-wpkind="echest">EChest</button>
+              <h3 class="card-title">Điểm ghim chung (<span id="cntWaypoints">0</span>)</h3>
+              <div class="range-pills" id="wpKindFilters" role="group" aria-label="Lọc loại điểm ghim">
+                <button type="button" class="btn-mini active" data-wpkind="all" aria-pressed="true">Tất cả</button>
+                <button type="button" class="btn-mini" data-wpkind="stash" aria-pressed="false">Stash</button>
+                <button type="button" class="btn-mini" data-wpkind="landing" aria-pressed="false">Landing</button>
+                <button type="button" class="btn-mini" data-wpkind="echest" aria-pressed="false">EChest</button>
               </div>
             </div>
             <div class="wp-list" id="waypointsList"></div>
           </div>
         </div>
 
-        <div class="tab-pane" id="tab-regions">
-          <div class="chip-filter-row" id="regionStatusFilters">
-            <button type="button" class="btn-mini active" data-rstatus="all">Tất cả</button>
-            <button type="button" class="btn-mini" data-rstatus="todo">Chưa làm</button>
-            <button type="button" class="btn-mini" data-rstatus="in_progress">Đang build</button>
-            <button type="button" class="btn-mini" data-rstatus="review">Chờ duyệt</button>
-            <button type="button" class="btn-mini" data-rstatus="done">Xong</button>
+        <div class="tab-pane" id="tab-regions" role="tabpanel" aria-labelledby="tabBtn-regions">
+          <div class="chip-filter-row" id="regionStatusFilters" role="group" aria-label="Lọc trạng thái khu vực">
+            <button type="button" class="btn-mini active" data-rstatus="all" aria-pressed="true">Tất cả</button>
+            <button type="button" class="btn-mini" data-rstatus="todo" aria-pressed="false">Chưa làm</button>
+            <button type="button" class="btn-mini" data-rstatus="in_progress" aria-pressed="false">Đang build</button>
+            <button type="button" class="btn-mini" data-rstatus="review" aria-pressed="false">Chờ duyệt</button>
+            <button type="button" class="btn-mini" data-rstatus="done" aria-pressed="false">Xong</button>
           </div>
           <div class="sub-toolbar">
-            <span class="item-sub" id="regionsCountLabel">16 / 16 khu vực</span>
+            <span class="item-sub" id="regionsCountLabel" aria-live="polite">16 / 16 khu vực</span>
             <select id="regionSortSelect" class="sort-select" aria-label="Sắp xếp khu vực">
               <option value="pct_desc">% cao → thấp</option>
               <option value="pct_asc">% thấp → cao</option>
@@ -327,13 +341,13 @@
           <div class="list-box" id="regionsBreakdownList"></div>
         </div>
 
-        <div class="tab-pane" id="tab-logs">
-          <div class="chip-filter-row" id="logActionFilters">
-            <button type="button" class="btn-mini active" data-laction="">Tất cả</button>
-            <button type="button" class="btn-mini" data-laction="REGION_">Khu vực</button>
-            <button type="button" class="btn-mini" data-laction="WAYPOINT_">Ghim</button>
-            <button type="button" class="btn-mini" data-laction="MEMBER_">Đội bot</button>
-            <button type="button" class="btn-mini" data-laction="SUPPLY_">Khác</button>
+        <div class="tab-pane" id="tab-logs" role="tabpanel" aria-labelledby="tabBtn-logs">
+          <div class="chip-filter-row" id="logActionFilters" role="group" aria-label="Lọc loại nhật ký">
+            <button type="button" class="btn-mini active" data-laction="" aria-pressed="true">Tất cả</button>
+            <button type="button" class="btn-mini" data-laction="REGION_" aria-pressed="false">Khu vực</button>
+            <button type="button" class="btn-mini" data-laction="WAYPOINT_" aria-pressed="false">Ghim</button>
+            <button type="button" class="btn-mini" data-laction="MEMBER_" aria-pressed="false">Đội bot</button>
+            <button type="button" class="btn-mini" data-laction="SUPPLY_" aria-pressed="false">Khác</button>
           </div>
           <div class="sub-toolbar">
             <input type="text" id="logSearchInput" class="search-input" placeholder="Lọc tên, khu (R1C1), nội dung..." aria-label="Lọc nhật ký" />
@@ -356,14 +370,14 @@
         <label class="coord-field"><span>Y</span><input type="number" id="wpYInput" min="-64" max="384" required /></label>
         <label class="coord-field"><span>Z</span><input type="number" id="wpZInput" min="-30000000" max="30000000" required /></label>
       </div>
-      <input type="text" id="wpNameInput" placeholder="Tên điểm (VD: Stash Bắc, EChest R2)..." maxlength="48" required />
+      <input type="text" id="wpNameInput" aria-label="Tên điểm ghim" placeholder="Tên điểm (VD: Stash Bắc, EChest R2)..." maxlength="48" required />
       <select id="wpKindSelect" aria-label="Loại điểm ghim">
         <option value="stash">Stash (Kho chính)</option>
         <option value="landing">Landing (Bãi đáp Elytra)</option>
         <option value="echest">Ender Chest</option>
         <option value="note">Ghi chú chung</option>
       </select>
-      <input type="text" id="wpNoteInput" placeholder="Ghi chú ngắn (tùy chọn)..." maxlength="160" />
+      <input type="text" id="wpNoteInput" aria-label="Ghi chú điểm ghim" placeholder="Ghi chú ngắn (tùy chọn)..." maxlength="160" />
       <div class="wp-modal-actions">
         <button type="submit" class="btn-primary" id="wpSubmitBtn">Lưu điểm ghim</button>
       </div>
@@ -379,19 +393,21 @@
         </div>
         <button type="button" class="btn-mini" id="botModalCloseBtn">Đóng</button>
       </div>
-      <div class="info-tile mono" id="botModalCoords">-</div>
-      <div class="bot-modal-bars" id="botModalBars"></div>
-      <div class="bot-detail-grid" id="botModalGrid"></div>
-      <div class="analytics-card bot-modal-chart-card">
-        <div class="analytics-head">
-          <strong>Tốc độ bot gần đây (10 phút)</strong>
-          <span class="item-sub mono" id="botModalChartStats">-</span>
+      <div class="bot-modal-scroll">
+        <div class="info-tile mono" id="botModalCoords">-</div>
+        <div class="bot-modal-bars" id="botModalBars"></div>
+        <div class="bot-detail-grid" id="botModalGrid"></div>
+        <div class="analytics-card bot-modal-chart-card">
+          <div class="analytics-head">
+            <h3 class="card-title">Tốc độ bot gần đây (10 phút)</h3>
+            <span class="item-sub mono" id="botModalChartStats">-</span>
+          </div>
+          <canvas id="botHistoryChart" width="460" height="96" class="history-canvas bot-history-canvas" role="img" aria-label="Biểu đồ tốc độ bot 10 phút gần đây"></canvas>
         </div>
-        <canvas id="botHistoryChart" width="460" height="96" class="history-canvas bot-history-canvas"></canvas>
-      </div>
-      <div class="analytics-card bot-modal-logs-card">
-        <strong>Hoạt động gần đây</strong>
-        <div class="insp-logs-inner" id="botModalLogs"></div>
+        <div class="analytics-card bot-modal-logs-card">
+          <h3 class="card-title">Hoạt động gần đây</h3>
+          <div class="insp-logs-inner" id="botModalLogs"></div>
+        </div>
       </div>
       <div class="bot-modal-actions">
         <button type="button" class="btn-chip" id="botModalCopyOwBtn">Copy Overworld</button>
@@ -402,6 +418,6 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=12" defer></script>
+  <script src="/app.js?v=13" defer></script>
 </body>
 </html>
