@@ -105,17 +105,16 @@ let nextTempMemberId = -1;
 
 async function hydrateMemoryFromDb() {
   const since24h = new Date(Date.now() - SNAPSHOT_RETENTION_MS).toISOString();
-  const [regionsRows, membersRows, suppliesRows, logsRows, cellRows, wpRows, snapRows] = await Promise.all([
-    db.all('SELECT * FROM regions ORDER BY row ASC, col ASC'),
-    db.all('SELECT * FROM members ORDER BY name ASC'),
-    db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100'),
-    db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50'),
-    typeof db.listBuiltCellsOrdered === 'function'
-      ? db.listBuiltCellsOrdered()
-      : db.all('SELECT cell_key, px, pz FROM built_cells'),
-    typeof db.listWaypoints === 'function' ? db.listWaypoints() : Promise.resolve([]),
-    typeof db.getSnapshotsSince === 'function' ? db.getSnapshotsSince(since24h, 1500) : Promise.resolve([]),
-  ]);
+  // Sequential reads use only 1 pooled connection on startup (prevents Supabase EMAXCONNSESSION during Render rolling deploys)
+  const regionsRows = await db.all('SELECT * FROM regions ORDER BY row ASC, col ASC');
+  const membersRows = await db.all('SELECT * FROM members ORDER BY name ASC');
+  const suppliesRows = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
+  const logsRows = await db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50');
+  const cellRows = typeof db.listBuiltCellsOrdered === 'function'
+    ? await db.listBuiltCellsOrdered()
+    : await db.all('SELECT cell_key, px, pz FROM built_cells');
+  const wpRows = typeof db.listWaypoints === 'function' ? await db.listWaypoints() : [];
+  const snapRows = typeof db.getSnapshotsSince === 'function' ? await db.getSnapshotsSince(since24h, 1500) : [];
 
   regionsList.length = 0;
   regionsMap.clear();

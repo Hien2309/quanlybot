@@ -9,15 +9,40 @@ function toPgSql(sql) {
   return sql.replace(/\?/g, () => `$${++idx}`);
 }
 
+function isTransientPoolErr(err) {
+  const msg = String(err?.message || err || '');
+  return err?.code === '53300'
+    || msg.includes('EMAXCONNSESSION')
+    || msg.includes('max clients reached')
+    || msg.includes('remaining connection slots');
+}
+
+async function withDbRetry(fn, attempts = 5) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientPoolErr(err) || i === attempts - 1) throw err;
+      const delayMs = 1500 * (i + 1);
+      console.warn(`Postgres pool busy (${err?.message || err}); retrying in ${delayMs}ms (${i + 1}/${attempts})...`);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
 export async function createDb({ dataDir }) {
   const databaseUrl = (process.env.DATABASE_URL || '').trim();
 
   if (databaseUrl) {
+    const poolMax = Math.max(1, Math.min(10, Number(process.env.PG_POOL_MAX) || 3));
     const pool = new Pool({
       connectionString: databaseUrl,
       ssl: { rejectUnauthorized: false },
-      max: 10,
-      idleTimeoutMillis: 30000,
+      max: poolMax,
+      idleTimeoutMillis: 10000,
       connectionTimeoutMillis: 10000,
       statement_timeout: 10000,
       query_timeout: 12000,
@@ -27,7 +52,7 @@ export async function createDb({ dataDir }) {
       console.error('Postgres pool error:', err?.message || err);
     });
 
-    await pool.query(`
+    await withDbRetry(() => pool.query(`
       CREATE TABLE IF NOT EXISTS regions (
         id TEXT PRIMARY KEY,
         row INTEGER NOT NULL,
@@ -124,12 +149,12 @@ export async function createDb({ dataDir }) {
         created_by TEXT NOT NULL DEFAULT 'Manager',
         created_at TEXT NOT NULL
       );
-    `);
+    `));
 
     // Non-destructive one-time backfill for legacy built_cells using physical insertion order (ctid)
-    const missingSeqPg = await pool.query('SELECT 1 FROM built_cells WHERE built_seq IS NULL LIMIT 1');
+    const missingSeqPg = await withDbRetry(() => pool.query('SELECT 1 FROM built_cells WHERE built_seq IS NULL LIMIT 1'));
     if (missingSeqPg.rowCount > 0) {
-      await pool.query(`
+      await withDbRetry(() => pool.query(`
         WITH base AS (
           SELECT COALESCE(MAX(built_seq), 0) AS max_seq FROM built_cells
         ),
@@ -143,28 +168,28 @@ export async function createDb({ dataDir }) {
         SET built_seq = ordered.rn
         FROM ordered
         WHERE tgt.cell_key = ordered.cell_key
-      `);
+      `));
     }
 
     return {
       mode: 'postgres',
       async all(sql, params = []) {
-        const res = await pool.query(toPgSql(sql), params);
+        const res = await withDbRetry(() => pool.query(toPgSql(sql), params), 3);
         return res.rows;
       },
       async get(sql, params = []) {
-        const res = await pool.query(toPgSql(sql), params);
+        const res = await withDbRetry(() => pool.query(toPgSql(sql), params), 3);
         return res.rows[0] || undefined;
       },
       async run(sql, params = []) {
         return pool.query(toPgSql(sql), params);
       },
       async listBuiltCellsOrdered() {
-        const res = await pool.query(
+        const res = await withDbRetry(() => pool.query(
           `SELECT cell_key, px, pz, built_seq, built_at, builder
            FROM built_cells
            ORDER BY built_seq ASC NULLS LAST, ctid ASC`
-        );
+        ), 4);
         return res.rows;
       },
       async insertBuiltCells(entries) {
@@ -241,21 +266,21 @@ export async function createDb({ dataDir }) {
         );
       },
       async getSnapshotsSince(sinceIso, limit = 1500) {
-        const res = await pool.query(
+        const res = await withDbRetry(() => pool.query(
           `SELECT ts, bpm, online, building, refilling, placed
            FROM progress_snapshots
            WHERE ts >= $1
            ORDER BY ts ASC
            LIMIT $2`,
           [sinceIso, limit]
-        );
+        ), 3);
         return res.rows;
       },
       async pruneSnapshots(beforeIso) {
         await pool.query('DELETE FROM progress_snapshots WHERE ts < $1', [beforeIso]);
       },
       async listWaypoints() {
-        const res = await pool.query('SELECT * FROM waypoints ORDER BY id ASC LIMIT 200');
+        const res = await withDbRetry(() => pool.query('SELECT * FROM waypoints ORDER BY id ASC LIMIT 200'), 3);
         return res.rows;
       },
       async insertWaypoint(wp) {
