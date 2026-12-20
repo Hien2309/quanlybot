@@ -97,6 +97,17 @@ let sseProbeTimer = null;
 let bootstrapRetryTimer = null;
 let bootstrapFailCount = 0;
 let detailInFlight = false;
+let replayActive = false;
+let replayPlaying = false;
+let replayLoading = false;
+let replayData = null;
+let replayIndex = 0;
+let replayDrawnIndex = 0;
+let replayBuilderFilter = '';
+let replayOnlyTimed = false;
+let replayRafId = null;
+let replayLastFrameMs = 0;
+let replayMaskCanvas = null;
 let hoveredSparkIdx = -1;
 let hoveredHistoryIdx = -1;
 let wpPendingDeleteId = null;
@@ -533,6 +544,7 @@ function renderAll() {
 // ==================== HEAT PULSE, WAYPOINTS, MEASURE & ANALYTICS ====================
 
 function pushHeatCells(flat) {
+  if (replayActive) return;
   if (!Array.isArray(flat) || flat.length < 2) return;
   const now = performance.now();
   for (let i = 0; i + 1 < flat.length; i += 2) {
@@ -552,6 +564,7 @@ function pushHeatCells(flat) {
 
 function renderHeatFrame(now) {
   heatRafId = null;
+  if (replayActive) return;
   const canvas = el('heatCanvas');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
@@ -1431,6 +1444,7 @@ function ensureBrightImg(img, w, h) {
 }
 
 function renderBuiltCanvas() {
+  if (replayActive) return;
   const canvas = el('builtCanvas');
   const img = el('mapBgImg');
   if (!canvas || !img || !img.complete || img.naturalWidth === 0) return;
@@ -3213,6 +3227,301 @@ el('regionQuickForm')?.addEventListener('submit', async (e) => {
   }
 });
 
+// ==================== TIMELAPSE REPLAY PLAYER ====================
+
+function formatReplayTs(tsMs) {
+  if (!tsMs || tsMs <= 0) return 'Ước lượng (ctid)';
+  return new Date(tsMs).toLocaleString('vi-VN', { hour12: false });
+}
+
+function updateReplayUiControls() {
+  const toggleBtn = el('replayToggleBtn');
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('active', replayActive);
+    toggleBtn.setAttribute('aria-pressed', String(replayActive));
+  }
+  const timedBtn = el('replayTimedBtn');
+  if (timedBtn) {
+    timedBtn.classList.toggle('active', replayOnlyTimed);
+    timedBtn.setAttribute('aria-pressed', String(replayOnlyTimed));
+  }
+  const playBtn = el('replayPlayBtn');
+  if (playBtn) {
+    const total = replayData?.total || 0;
+    if (replayPlaying) playBtn.textContent = 'Tạm dừng';
+    else if (total > 0 && Math.floor(replayIndex) >= total) playBtn.textContent = 'Phát lại';
+    else playBtn.textContent = 'Phát';
+  }
+}
+
+function stopReplayPlayback() {
+  replayPlaying = false;
+  if (replayRafId) {
+    cancelAnimationFrame(replayRafId);
+    replayRafId = null;
+  }
+  replayLastFrameMs = 0;
+  updateReplayUiControls();
+}
+
+function renderReplayFrame(targetIdx, flashFromIdx = -1) {
+  const canvas = el('builtCanvas');
+  const hCanvas = el('heatCanvas');
+  const img = el('mapBgImg');
+  const meta = el('replayMeta');
+  const scrubber = el('replayScrubber');
+  const total = replayData?.total || 0;
+  const frames = replayData?.frames || [];
+  const builders = replayData?.builders || [''];
+  const clamped = Math.max(0, Math.min(total, Math.floor(targetIdx)));
+
+  if (scrubber) {
+    scrubber.max = String(total);
+    scrubber.value = String(clamped);
+  }
+
+  if (canvas && img && img.complete && img.naturalWidth > 0) {
+    const w = canvas.width;
+    const h = canvas.height;
+    if (!replayMaskCanvas) {
+      replayMaskCanvas = document.createElement('canvas');
+      replayMaskCanvas.width = w;
+      replayMaskCanvas.height = h;
+    }
+    const mctx = replayMaskCanvas.getContext('2d');
+    mctx.fillStyle = '#ffffff';
+    if (clamped < replayDrawnIndex || replayDrawnIndex === 0) {
+      mctx.clearRect(0, 0, w, h);
+      for (let i = 0; i < clamped; i++) {
+        const base = i * 4;
+        mctx.fillRect(frames[base], frames[base + 1], 1, 1);
+      }
+    } else if (clamped > replayDrawnIndex) {
+      for (let i = replayDrawnIndex; i < clamped; i++) {
+        const base = i * 4;
+        mctx.fillRect(frames[base], frames[base + 1], 1, 1);
+      }
+    }
+    replayDrawnIndex = clamped;
+
+    const bright = ensureBrightImg(img, w, h);
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, w, h);
+    if (clamped > 0) {
+      ctx.save();
+      ctx.drawImage(replayMaskCanvas, 0, 0);
+      ctx.globalCompositeOperation = 'source-in';
+      ctx.drawImage(bright, 0, 0);
+      ctx.restore();
+    }
+  }
+
+  if (hCanvas) {
+    const hctx = hCanvas.getContext('2d');
+    hctx.clearRect(0, 0, hCanvas.width, hCanvas.height);
+    if (clamped > 0) {
+      const start = flashFromIdx >= 0 ? Math.max(Math.max(0, clamped - 140), flashFromIdx) : Math.max(0, clamped - 24);
+      for (let i = start; i < clamped; i++) {
+        const base = i * 4;
+        const px = frames[base];
+        const pz = frames[base + 1];
+        const isHead = i >= clamped - 3;
+        hctx.fillStyle = isHead ? 'rgba(103, 232, 249, 0.95)' : 'rgba(192, 132, 252, 0.72)';
+        const sz = isHead ? 4 : 2;
+        hctx.fillRect(px - (sz > 1 ? 1 : 0), pz - (sz > 1 ? 1 : 0), sz, sz);
+      }
+    }
+  }
+
+  if (meta) {
+    if (replayLoading) {
+      meta.textContent = 'Đang tải dữ liệu replay từ server...';
+    } else if (total === 0) {
+      meta.textContent = replayOnlyTimed
+        ? 'Chưa có ô mới có giờ đặt sau khi bật ghi replay. Hãy tắt "Chỉ ô có giờ" để xem các ô cũ.'
+        : 'Chưa có ô nào để phát lại.';
+    } else {
+      const pct = ((clamped / total) * 100).toFixed(1);
+      if (clamped === 0) {
+        meta.textContent = `0 / ${fmt(total)} ô (0.0%) • Ô cũ: ${fmt(replayData.legacy_count || 0)} • Ô có giờ: ${fmt(replayData.timed_count || 0)}`;
+      } else {
+        const base = (clamped - 1) * 4;
+        const tsMs = frames[base + 2];
+        const bName = builders[frames[base + 3]] || 'Ô cũ (chưa ghi bot)';
+        meta.textContent = `${fmt(clamped)} / ${fmt(total)} ô (${pct}%) • ${formatReplayTs(tsMs)} • ${bName}`;
+      }
+    }
+  }
+}
+
+function replayTick(now) {
+  replayRafId = null;
+  if (!replayActive || !replayPlaying || !replayData) return;
+  const total = replayData.total || 0;
+  if (total === 0) {
+    stopReplayPlayback();
+    return;
+  }
+  if (!replayLastFrameMs) replayLastFrameMs = now;
+  const dtSec = Math.min(0.1, Math.max(0, (now - replayLastFrameMs) / 1000));
+  replayLastFrameMs = now;
+  const speed = Math.max(1, Number(el('replaySpeedSelect')?.value) || 400);
+  const prevIdx = Math.floor(replayIndex);
+  replayIndex = Math.min(total, replayIndex + speed * dtSec);
+  const nextIdx = Math.floor(replayIndex);
+  if (nextIdx !== prevIdx) {
+    renderReplayFrame(nextIdx, prevIdx);
+  }
+  if (nextIdx >= total) {
+    stopReplayPlayback();
+    return;
+  }
+  replayRafId = requestAnimationFrame(replayTick);
+}
+
+function startReplayPlayback() {
+  if (!replayActive || !replayData || replayData.total === 0) return;
+  if (Math.floor(replayIndex) >= replayData.total) {
+    replayIndex = 0;
+    replayDrawnIndex = 0;
+    renderReplayFrame(0, -1);
+  }
+  replayPlaying = true;
+  replayLastFrameMs = 0;
+  updateReplayUiControls();
+  if (!replayRafId) {
+    replayRafId = requestAnimationFrame(replayTick);
+  }
+}
+
+function populateReplayBuilderSelect(data) {
+  const sel = el('replayBuilderSelect');
+  if (!sel || !data) return;
+  const prev = replayBuilderFilter;
+  const counts = data.builder_counts || {};
+  const opts = [`<option value="">Tất cả bot (${fmt((data.timed_count || 0) + (data.legacy_count || 0))})</option>`];
+  if ((data.legacy_count || 0) > 0) {
+    opts.push(`<option value="__legacy__">Ô cũ chưa rõ bot (${fmt(data.legacy_count)})</option>`);
+  }
+  for (let i = 1; i < (data.builders || []).length; i++) {
+    const b = data.builders[i];
+    if (!b) continue;
+    opts.push(`<option value="${esc(b)}">${esc(b)} (${fmt(counts[b] || 0)})</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  if (Array.from(sel.options).some((o) => o.value === prev)) {
+    sel.value = prev;
+  } else {
+    replayBuilderFilter = '';
+    sel.value = '';
+  }
+}
+
+async function loadReplayData(autoPlay = false) {
+  stopReplayPlayback();
+  replayLoading = true;
+  replayDrawnIndex = 0;
+  renderReplayFrame(0, -1);
+  try {
+    const params = new URLSearchParams();
+    if (replayBuilderFilter) params.set('builder', replayBuilderFilter);
+    if (replayOnlyTimed) params.set('timed', '1');
+    const qs = params.toString();
+    const data = await api(`/api/replay${qs ? `?${qs}` : ''}`, { timeoutMs: 25000 });
+    if (!replayActive) return;
+    replayData = data;
+    replayIndex = 0;
+    replayDrawnIndex = 0;
+    replayLoading = false;
+    populateReplayBuilderSelect(data);
+    renderReplayFrame(0, -1);
+    updateReplayUiControls();
+    if (autoPlay && data.total > 0) {
+      startReplayPlayback();
+    }
+  } catch (err) {
+    replayLoading = false;
+    const meta = el('replayMeta');
+    if (meta) meta.textContent = `Lỗi tải replay: ${err.message}`;
+    updateReplayUiControls();
+  }
+}
+
+function openReplay() {
+  if (replayActive) return;
+  replayActive = true;
+  heatCells.length = 0;
+  if (heatRafId) {
+    cancelAnimationFrame(heatRafId);
+    heatRafId = null;
+  }
+  el('mapStage')?.classList.add('replay-open');
+  el('replayBar')?.classList.remove('hidden');
+  updateReplayUiControls();
+  loadReplayData(true);
+}
+
+function closeReplay() {
+  if (!replayActive) return;
+  stopReplayPlayback();
+  replayActive = false;
+  el('mapStage')?.classList.remove('replay-open');
+  el('replayBar')?.classList.add('hidden');
+  const hCanvas = el('heatCanvas');
+  if (hCanvas) {
+    hCanvas.getContext('2d').clearRect(0, 0, hCanvas.width, hCanvas.height);
+  }
+  builtCanvasDirty = true;
+  renderedCellCount = 0;
+  updateReplayUiControls();
+  renderBuiltCanvas();
+}
+
+(function initReplayControls() {
+  const bar = el('replayBar');
+  if (bar) {
+    ['pointerdown', 'mousedown', 'wheel', 'click', 'dblclick'].forEach((evt) => {
+      bar.addEventListener(evt, (e) => e.stopPropagation());
+    });
+  }
+  el('replayToggleBtn')?.addEventListener('click', () => {
+    if (replayActive) closeReplay();
+    else openReplay();
+  });
+  el('replayCloseBtn')?.addEventListener('click', closeReplay);
+  el('replayPlayBtn')?.addEventListener('click', () => {
+    if (replayPlaying) stopReplayPlayback();
+    else startReplayPlayback();
+  });
+  el('replayRestartBtn')?.addEventListener('click', () => {
+    if (!replayData) return;
+    replayIndex = 0;
+    replayDrawnIndex = 0;
+    renderReplayFrame(0, -1);
+    updateReplayUiControls();
+  });
+  el('replayScrubber')?.addEventListener('input', (e) => {
+    if (!replayData) return;
+    const target = Number(e.target.value) || 0;
+    const prev = Math.floor(replayIndex);
+    replayIndex = target;
+    renderReplayFrame(target, target > prev ? prev : -1);
+    updateReplayUiControls();
+  });
+  el('replayBuilderSelect')?.addEventListener('change', (e) => {
+    replayBuilderFilter = e.target.value || '';
+    if (replayActive) loadReplayData(false);
+  });
+  el('replayTimedBtn')?.addEventListener('click', () => {
+    replayOnlyTimed = !replayOnlyTimed;
+    updateReplayUiControls();
+    if (replayActive) loadReplayData(false);
+  });
+  el('replayRefreshBtn')?.addEventListener('click', () => {
+    if (replayActive) loadReplayData(false);
+  });
+})();
+
 // ==================== KEYBOARD SHORTCUTS ====================
 
 document.addEventListener('keydown', (e) => {
@@ -3229,6 +3538,10 @@ document.addEventListener('keydown', (e) => {
     pendingPinCoord = null;
     editingWaypointId = null;
     closeBotDetailModal();
+    if (replayActive) {
+      closeReplay();
+      return;
+    }
     if (wpPendingDeleteId !== null) {
       wpPendingDeleteId = null;
       clearTimeout(wpPendingDeleteTimer);
@@ -3270,6 +3583,11 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'p') el('pinToggleBtn')?.click();
   else if (k === 'f') el('fullscreenBtn')?.click();
   else if (k === 'r' || k === '0') el('zoomResetBtn')?.click();
+  else if (e.code === 'Space' && replayActive) {
+    e.preventDefault();
+    if (replayPlaying) stopReplayPlayback();
+    else startReplayPlayback();
+  }
   else if (e.key === '/') {
     e.preventDefault();
     activateTab('team');

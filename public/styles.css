@@ -724,6 +724,71 @@ select:focus-visible {
   pointer-events: none;
 }
 
+.map-stage.replay-open .map-hud-float {
+  bottom: 78px;
+}
+
+.replay-bar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: rgba(9, 11, 18, 0.92);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(192, 132, 252, 0.45);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+.replay-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.replay-play-btn {
+  min-width: 72px;
+  color: #e9d5ff;
+  border-color: rgba(192, 132, 252, 0.55);
+  background: rgba(126, 34, 206, 0.35);
+}
+
+.replay-scrubber {
+  flex: 1 1 160px;
+  min-width: 120px;
+  accent-color: #a855f7;
+  cursor: pointer;
+}
+
+.replay-select {
+  background: rgba(15, 23, 42, 0.9);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.replay-meta {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 680px) {
+  .map-stage.replay-open .map-hud-float {
+    bottom: 112px;
+  }
+}
+
 /* ==================== SIDE PANEL ==================== */
 
 .side-panel {

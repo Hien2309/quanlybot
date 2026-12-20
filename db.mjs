@@ -90,8 +90,16 @@ export async function createDb({ dataDir }) {
       CREATE TABLE IF NOT EXISTS built_cells (
         cell_key INTEGER PRIMARY KEY,
         px INTEGER NOT NULL,
-        pz INTEGER NOT NULL
+        pz INTEGER NOT NULL,
+        built_seq BIGINT,
+        built_at TEXT,
+        builder TEXT NOT NULL DEFAULT ''
       );
+
+      ALTER TABLE built_cells ADD COLUMN IF NOT EXISTS built_seq BIGINT;
+      ALTER TABLE built_cells ADD COLUMN IF NOT EXISTS built_at TEXT;
+      ALTER TABLE built_cells ADD COLUMN IF NOT EXISTS builder TEXT NOT NULL DEFAULT '';
+      CREATE INDEX IF NOT EXISTS idx_built_cells_seq ON built_cells (built_seq);
 
       CREATE TABLE IF NOT EXISTS progress_snapshots (
         id SERIAL PRIMARY KEY,
@@ -118,6 +126,26 @@ export async function createDb({ dataDir }) {
       );
     `);
 
+    // Non-destructive one-time backfill for legacy built_cells using physical insertion order (ctid)
+    const missingSeqPg = await pool.query('SELECT 1 FROM built_cells WHERE built_seq IS NULL LIMIT 1');
+    if (missingSeqPg.rowCount > 0) {
+      await pool.query(`
+        WITH base AS (
+          SELECT COALESCE(MAX(built_seq), 0) AS max_seq FROM built_cells
+        ),
+        ordered AS (
+          SELECT b.cell_key, base.max_seq + ROW_NUMBER() OVER (ORDER BY b.ctid ASC) AS rn
+          FROM built_cells b
+          CROSS JOIN base
+          WHERE b.built_seq IS NULL
+        )
+        UPDATE built_cells tgt
+        SET built_seq = ordered.rn
+        FROM ordered
+        WHERE tgt.cell_key = ordered.cell_key
+      `);
+    }
+
     return {
       mode: 'postgres',
       async all(sql, params = []) {
@@ -131,23 +159,38 @@ export async function createDb({ dataDir }) {
       async run(sql, params = []) {
         return pool.query(toPgSql(sql), params);
       },
-      async insertBuiltCells(pairs) {
-        if (!pairs.length) return;
-        const CHUNK = 500;
-        for (let start = 0; start < pairs.length; start += CHUNK) {
-          const slice = pairs.slice(start, start + CHUNK);
+      async listBuiltCellsOrdered() {
+        const res = await pool.query(
+          `SELECT cell_key, px, pz, built_seq, built_at, builder
+           FROM built_cells
+           ORDER BY built_seq ASC NULLS LAST, ctid ASC`
+        );
+        return res.rows;
+      },
+      async insertBuiltCells(entries) {
+        if (!entries.length) return;
+        const CHUNK = 400;
+        for (let start = 0; start < entries.length; start += CHUNK) {
+          const slice = entries.slice(start, start + CHUNK);
           const values = [];
           const placeholders = [];
           let i = 0;
-          for (const [px, pz] of slice) {
+          for (const entry of slice) {
+            const px = entry[0];
+            const pz = entry[1];
             if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
             const key = (px << 10) | pz;
-            placeholders.push(`($${++i}, $${++i}, $${++i})`);
-            values.push(key, px, pz);
+            const builtSeq = entry.length >= 3 && Number.isFinite(Number(entry[2])) ? Number(entry[2]) : null;
+            const builtAt = entry.length >= 4 && entry[3] ? String(entry[3]) : null;
+            const builder = entry.length >= 5 && entry[4] ? String(entry[4]).slice(0, 64) : '';
+            placeholders.push(`($${++i}, $${++i}, $${++i}, $${++i}, $${++i}, $${++i})`);
+            values.push(key, px, pz, builtSeq, builtAt, builder);
           }
           if (!values.length) continue;
           await pool.query(
-            `INSERT INTO built_cells (cell_key, px, pz) VALUES ${placeholders.join(', ')} ON CONFLICT (cell_key) DO NOTHING`,
+            `INSERT INTO built_cells (cell_key, px, pz, built_seq, built_at, builder)
+             VALUES ${placeholders.join(', ')}
+             ON CONFLICT (cell_key) DO NOTHING`,
             values
           );
         }
@@ -345,6 +388,28 @@ export async function createDb({ dataDir }) {
 
   try { sqlite.exec("ALTER TABLE members ADD COLUMN telemetry TEXT NOT NULL DEFAULT '{}'"); } catch {}
   try { sqlite.exec('ALTER TABLE members ADD COLUMN total_built INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { sqlite.exec('ALTER TABLE built_cells ADD COLUMN built_seq INTEGER'); } catch {}
+  try { sqlite.exec('ALTER TABLE built_cells ADD COLUMN built_at TEXT'); } catch {}
+  try { sqlite.exec("ALTER TABLE built_cells ADD COLUMN builder TEXT NOT NULL DEFAULT ''"); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_built_cells_seq ON built_cells (built_seq)'); } catch {}
+
+  const missingSeqSqlite = sqlite.prepare('SELECT 1 FROM built_cells WHERE built_seq IS NULL LIMIT 1').get();
+  if (missingSeqSqlite) {
+    const maxRow = sqlite.prepare('SELECT COALESCE(MAX(built_seq), 0) AS max_seq FROM built_cells').get();
+    let seqCursor = Number(maxRow?.max_seq || 0);
+    const legacyRows = sqlite.prepare('SELECT cell_key FROM built_cells WHERE built_seq IS NULL ORDER BY rowid ASC').all();
+    const upd = sqlite.prepare('UPDATE built_cells SET built_seq = ? WHERE cell_key = ?');
+    sqlite.exec('BEGIN');
+    try {
+      for (const r of legacyRows) {
+        upd.run(++seqCursor, r.cell_key);
+      }
+      sqlite.exec('COMMIT');
+    } catch (err) {
+      sqlite.exec('ROLLBACK');
+      throw err;
+    }
+  }
 
   return {
     mode: 'sqlite',
@@ -357,14 +422,28 @@ export async function createDb({ dataDir }) {
     async run(sql, params = []) {
       return sqlite.prepare(sql).run(...params);
     },
-    async insertBuiltCells(pairs) {
-      if (!pairs.length) return;
-      const stmt = sqlite.prepare('INSERT OR IGNORE INTO built_cells (cell_key, px, pz) VALUES (?, ?, ?)');
+    async listBuiltCellsOrdered() {
+      return sqlite.prepare(
+        `SELECT cell_key, px, pz, built_seq, built_at, builder
+         FROM built_cells
+         ORDER BY CASE WHEN built_seq IS NULL THEN 1 ELSE 0 END ASC, built_seq ASC, rowid ASC`
+      ).all();
+    },
+    async insertBuiltCells(entries) {
+      if (!entries.length) return;
+      const stmt = sqlite.prepare(
+        'INSERT OR IGNORE INTO built_cells (cell_key, px, pz, built_seq, built_at, builder) VALUES (?, ?, ?, ?, ?, ?)'
+      );
       sqlite.exec('BEGIN');
       try {
-        for (const [px, pz] of pairs) {
+        for (const entry of entries) {
+          const px = entry[0];
+          const pz = entry[1];
           if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
-          stmt.run((px << 10) | pz, px, pz);
+          const builtSeq = entry.length >= 3 && Number.isFinite(Number(entry[2])) ? Number(entry[2]) : null;
+          const builtAt = entry.length >= 4 && entry[3] ? String(entry[3]) : null;
+          const builder = entry.length >= 5 && entry[4] ? String(entry[4]).slice(0, 64) : '';
+          stmt.run((px << 10) | pz, px, pz, builtSeq, builtAt, builder);
         }
         sqlite.exec('COMMIT');
       } catch (err) {

@@ -81,6 +81,15 @@ const regionsList = [];
 const regionsMap = new Map();
 const membersMap = new Map();
 const builtCellMap = new Map();
+const builtTimelineFlat = []; // stride 4: [px, pz, tsMs (0 = legacy), builderIdx (0 = legacy/unknown)]
+const builderDict = [''];
+const builderIdxMap = new Map([['', 0]]);
+const builderCountsMap = new Map();
+let maxBuiltSeq = 0;
+let timelineTimedCount = 0;
+let timelineLegacyCount = 0;
+let timelineFirstTs = 0;
+let timelineLastTs = 0;
 let cellsVersion = 0;
 const recentCellsLog = [];
 let suppliesCache = [];
@@ -96,7 +105,9 @@ async function hydrateMemoryFromDb() {
     db.all('SELECT * FROM members ORDER BY name ASC'),
     db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100'),
     db.all('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50'),
-    db.all('SELECT cell_key, px, pz FROM built_cells'),
+    typeof db.listBuiltCellsOrdered === 'function'
+      ? db.listBuiltCellsOrdered()
+      : db.all('SELECT cell_key, px, pz FROM built_cells'),
     typeof db.listWaypoints === 'function' ? db.listWaypoints() : Promise.resolve([]),
     typeof db.getSnapshotsSince === 'function' ? db.getSnapshotsSince(since24h, 1500) : Promise.resolve([]),
   ]);
@@ -149,9 +160,39 @@ async function hydrateMemoryFromDb() {
   logsCache = logsRows;
 
   builtCellMap.clear();
+  builtTimelineFlat.length = 0;
+  builderDict.length = 1;
+  builderDict[0] = '';
+  builderIdxMap.clear();
+  builderIdxMap.set('', 0);
+  builderCountsMap.clear();
+  maxBuiltSeq = 0;
+  timelineTimedCount = 0;
+  timelineLegacyCount = 0;
+  timelineFirstTs = 0;
+  timelineLastTs = 0;
   recentCellsLog.length = 0;
   for (const c of cellRows) {
-    builtCellMap.set(Number(c.cell_key), [Number(c.px), Number(c.pz)]);
+    const px = Number(c.px);
+    const pz = Number(c.pz);
+    builtCellMap.set(Number(c.cell_key), [px, pz]);
+    const seq = c.built_seq != null && Number.isFinite(Number(c.built_seq)) ? Number(c.built_seq) : 0;
+    if (seq > maxBuiltSeq) maxBuiltSeq = seq;
+    const rawTs = c.built_at ? Date.parse(c.built_at) : NaN;
+    const tsMs = !Number.isNaN(rawTs) && rawTs > 0 ? Math.floor(rawTs) : 0;
+    const builder = c.builder ? String(c.builder).trim().slice(0, 64) : '';
+    const bIdx = getOrAddBuilderIdx(builder);
+    builtTimelineFlat.push(px, pz, tsMs, bIdx);
+    if (tsMs > 0) {
+      timelineTimedCount++;
+      if (timelineFirstTs === 0 || tsMs < timelineFirstTs) timelineFirstTs = tsMs;
+      if (tsMs > timelineLastTs) timelineLastTs = tsMs;
+    } else {
+      timelineLegacyCount++;
+    }
+    if (builder) {
+      builderCountsMap.set(builder, (builderCountsMap.get(builder) || 0) + 1);
+    }
   }
   cellsVersion = builtCellMap.size > 0 ? 1 : 0;
 
@@ -560,18 +601,108 @@ function getFlatBuiltCells() {
   return flat;
 }
 
-function recordBuiltCell(px, pz) {
+function getOrAddBuilderIdx(name) {
+  const safe = name ? String(name).trim().slice(0, 64) : '';
+  if (!safe) return 0;
+  let idx = builderIdxMap.get(safe);
+  if (idx === undefined) {
+    idx = builderDict.length;
+    builderDict.push(safe);
+    builderIdxMap.set(safe, idx);
+  }
+  return idx;
+}
+
+function recordBuiltCell(px, pz, builderName = '', builtAtIso = nowIso()) {
   const key = (px << 10) | pz;
   if (builtCellMap.has(key)) return null;
   const pt = [px, pz];
+  const safeBuilder = builderName ? String(builderName).trim().slice(0, 64) : '';
+  const seq = ++maxBuiltSeq;
+  const parsedTs = Date.parse(builtAtIso);
+  const tsMs = !Number.isNaN(parsedTs) && parsedTs > 0 ? Math.floor(parsedTs) : Date.now();
+  const bIdx = getOrAddBuilderIdx(safeBuilder);
   builtCellMap.set(key, pt);
-  dirtyCells.set(key, pt);
+  dirtyCells.set(key, [px, pz, seq, builtAtIso, safeBuilder]);
+  builtTimelineFlat.push(px, pz, tsMs, bIdx);
+  timelineTimedCount++;
+  if (timelineFirstTs === 0 || tsMs < timelineFirstTs) timelineFirstTs = tsMs;
+  if (tsMs > timelineLastTs) timelineLastTs = tsMs;
+  if (safeBuilder) {
+    builderCountsMap.set(safeBuilder, (builderCountsMap.get(safeBuilder) || 0) + 1);
+  }
   cellsVersion++;
   recentCellsLog.push({ v: cellsVersion, px, pz });
   if (recentCellsLog.length > CELLS_LOG_MAX) {
     recentCellsLog.splice(0, recentCellsLog.length - CELLS_LOG_MAX);
   }
   return pt;
+}
+
+function buildReplayResponse(builderFilter = '', onlyTimed = false) {
+  const targetBuilder = builderFilter ? String(builderFilter).trim().toLowerCase() : '';
+  const builderCounts = Object.fromEntries(builderCountsMap.entries());
+  if (!targetBuilder && !onlyTimed) {
+    return {
+      total: builtTimelineFlat.length / 4,
+      timed_count: timelineTimedCount,
+      legacy_count: timelineLegacyCount,
+      builders: builderDict,
+      builder_counts: builderCounts,
+      first_ts: timelineFirstTs || null,
+      last_ts: timelineLastTs || null,
+      source_note: 'Ô cũ chưa có giờ đặt được xếp theo thứ tự lưu DB (ctid/rowid); ô mới ghi chính xác thời gian & tên bot.',
+      cells_version: cellsVersion,
+      frames: builtTimelineFlat,
+    };
+  }
+  const matchIdx = targetBuilder
+    ? builderDict.findIndex((b, idx) => idx > 0 && b.toLowerCase() === targetBuilder)
+    : -1;
+  if (targetBuilder && targetBuilder !== '__legacy__' && matchIdx === -1) {
+    return {
+      total: 0,
+      timed_count: timelineTimedCount,
+      legacy_count: timelineLegacyCount,
+      builders: builderDict,
+      builder_counts: builderCounts,
+      first_ts: timelineFirstTs || null,
+      last_ts: timelineLastTs || null,
+      source_note: 'Ô cũ chưa có giờ đặt được xếp theo thứ tự lưu DB (ctid/rowid); ô mới ghi chính xác thời gian & tên bot.',
+      cells_version: cellsVersion,
+      frames: [],
+    };
+  }
+  const wantLegacy = targetBuilder === '__legacy__';
+  const frames = [];
+  let firstTs = 0;
+  let lastTs = 0;
+  for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
+    const px = builtTimelineFlat[i];
+    const pz = builtTimelineFlat[i + 1];
+    const ts = builtTimelineFlat[i + 2];
+    const bIdx = builtTimelineFlat[i + 3];
+    if (onlyTimed && ts <= 0) continue;
+    if (wantLegacy && bIdx !== 0) continue;
+    if (!wantLegacy && targetBuilder && bIdx !== matchIdx) continue;
+    frames.push(px, pz, ts, bIdx);
+    if (ts > 0) {
+      if (firstTs === 0 || ts < firstTs) firstTs = ts;
+      if (ts > lastTs) lastTs = ts;
+    }
+  }
+  return {
+    total: frames.length / 4,
+    timed_count: timelineTimedCount,
+    legacy_count: timelineLegacyCount,
+    builders: builderDict,
+    builder_counts: builderCounts,
+    first_ts: firstTs || null,
+    last_ts: lastTs || null,
+    source_note: 'Ô cũ chưa có giờ đặt được xếp theo thứ tự lưu DB (ctid/rowid); ô mới ghi chính xác thời gian & tên bot.',
+    cells_version: cellsVersion,
+    frames,
+  };
 }
 
 function getBuiltCellsPayload(sinceRaw) {
@@ -1429,6 +1560,12 @@ const server = http.createServer(async (req, res) => {
       }, req);
     }
 
+    if (method === 'GET' && pathname === '/api/replay') {
+      const builderFilter = (url.searchParams.get('builder') || '').trim();
+      const onlyTimed = url.searchParams.get('timed') === '1';
+      return sendJson(res, 200, buildReplayResponse(builderFilter, onlyTimed), req);
+    }
+
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
       const decodedId = safeDecodeSegment(pathname.slice('/api/regions/'.length));
       if (!decodedId) return sendJson(res, 400, { error: 'Invalid region id' });
@@ -1688,7 +1825,7 @@ const server = http.createServer(async (req, res) => {
           const px = Number(pair[0]);
           const pz = Number(pair[1]);
           if (Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < MAP_IMG_W && pz >= 0 && pz < MAP_IMG_H) {
-            const pt = recordBuiltCell(px, pz);
+            const pt = recordBuiltCell(px, pz, name, ts);
             if (pt) {
               newPairs.push(pt);
             }

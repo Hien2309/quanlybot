@@ -8,8 +8,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="preload" as="image" href="/logo-preview.png?v=7" />
-  <link rel="stylesheet" href="/styles.css?v=7" />
+  <link rel="preload" as="image" href="/logo-preview.png?v=8" />
+  <link rel="stylesheet" href="/styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
@@ -103,6 +103,7 @@
           <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)">Lưới</button>
           <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" title="Ẩn/hiện nhãn tên bot (phím L)">Tên bot</button>
           <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" title="Ẩn/hiện vệt di chuyển (phím T)">Vệt bay</button>
+          <button type="button" class="btn-chip" id="replayToggleBtn" aria-pressed="false" title="Xem lại từng ô bot đã build từ đầu đến hiện tại">Replay</button>
           <button type="button" class="btn-chip" id="measureToggleBtn" aria-pressed="false" title="Đo khoảng cách 2 điểm trên bản đồ (phím M)">Đo</button>
           <button type="button" class="btn-chip" id="pinToggleBtn" aria-pressed="false" title="Ghim tọa độ Stash/EChest/Landing cho cả đội (phím P)">Ghim</button>
           <button type="button" class="btn-chip" id="followBotBtn" aria-pressed="false" title="Tự bám theo bot đang chọn khi di chuyển">Theo dõi</button>
@@ -118,7 +119,7 @@
 
       <div class="map-stage" id="mapStage">
         <div class="map-viewport" id="mapViewport">
-          <img src="/logo-preview.png?v=6" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
+          <img src="/logo-preview.png?v=8" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
           <canvas id="builtCanvas" width="704" height="464" class="built-canvas"></canvas>
           <canvas id="heatCanvas" width="704" height="464" class="built-canvas"></canvas>
           <canvas id="trailCanvas" width="704" height="464" class="built-canvas"></canvas>
@@ -128,6 +129,27 @@
           <div class="markers-layer" id="markersLayer"></div>
         </div>
         <div class="measure-badge mono hidden" id="measureBadge" title="Nhấn để xóa đường đo"></div>
+        <div class="replay-bar hidden" id="replayBar" role="region" aria-label="Phát lại tiến độ xây dựng">
+          <div class="replay-row">
+            <button type="button" class="btn-mini replay-play-btn" id="replayPlayBtn" title="Phát / Tạm dừng (Space)">Phát</button>
+            <button type="button" class="btn-mini" id="replayRestartBtn" title="Xem lại từ đầu">↺</button>
+            <input type="range" id="replayScrubber" class="replay-scrubber" min="0" max="0" value="0" aria-label="Thanh tua tiến độ" />
+            <select id="replaySpeedSelect" class="replay-select" title="Tốc độ phát (ô/giây)">
+              <option value="20">1× (20/s)</option>
+              <option value="100">5× (100/s)</option>
+              <option value="400" selected>20× (400/s)</option>
+              <option value="1500">75× (1500/s)</option>
+              <option value="4000">200× (4000/s)</option>
+            </select>
+            <select id="replayBuilderSelect" class="replay-select" title="Lọc theo bot">
+              <option value="">Tất cả bot</option>
+            </select>
+            <button type="button" class="btn-mini" id="replayTimedBtn" aria-pressed="false" title="Chỉ xem các ô mới có giờ đặt chính xác">Chỉ ô có giờ</button>
+            <button type="button" class="btn-mini" id="replayRefreshBtn" title="Tải lại dữ liệu replay mới nhất">↻</button>
+            <button type="button" class="btn-mini" id="replayCloseBtn" title="Đóng Replay (Esc)">Đóng</button>
+          </div>
+          <div class="replay-meta mono" id="replayMeta">Đang chờ tải dữ liệu replay...</div>
+        </div>
         <div class="map-hud-float mono" id="mapHud">Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Phím G/L/T/M/P/R/F</div>
       </div>
     </section>
@@ -349,6 +371,6 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=7" defer></script>
+  <script src="/app.js?v=8" defer></script>
 </body>
 </html>
