@@ -582,8 +582,14 @@ function recordSpeedSample() {
   });
 }
 
+function getNormalizedMembers(nowMs = Date.now()) {
+  return Array.from(membersMap.values())
+    .map((m) => (!isBotOnlineServer(m, nowMs) && m.status !== 'offline' ? { ...m, status: 'offline' } : m))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 function getMemoryState() {
-  const members = Array.from(membersMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+  const members = getNormalizedMembers();
   return {
     regions: regionsList,
     members,
@@ -1636,7 +1642,7 @@ const server = http.createServer(async (req, res) => {
         exported_at: nowIso(),
         summary: computeSummary(),
         regions: regionsList,
-        members: Array.from(membersMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+        members: getNormalizedMembers(),
         waypoints: waypointsCache,
         logs: logsCache,
         built_cells_count: builtCellMap.size,
