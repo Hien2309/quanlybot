@@ -527,15 +527,14 @@ textarea:focus-visible,
   background: rgba(239, 83, 80, 0.26);
 }
 
-/* ==================== WORKSPACE (FLUSH SPLIT PANE) ==================== */
+/* ==================== WORKSPACE ==================== */
 
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 404px;
-  gap: 0;
-  padding: 0;
-  align-items: stretch;
-  min-height: calc(100vh - 112px);
+  grid-template-columns: minmax(520px, 1.85fr) minmax(360px, 1fr);
+  gap: 12px;
+  padding: 10px 18px 18px;
+  align-items: start;
 }
 
 .panel {
@@ -578,8 +577,10 @@ textarea:focus-visible,
 /* ==================== MAP PANEL (HERO) ==================== */
 
 .map-panel {
-  background: var(--bg-basalt);
-  padding: 10px 14px 16px;
+  background: var(--surface-slab);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-deck);
+  padding: 8px 10px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1275,24 +1276,28 @@ input[type="range"] {
   flex-shrink: 0;
 }
 
-/* ==================== SIDE RAIL (FLAT HAIRLINE) ==================== */
+/* ==================== SIDE PANEL ==================== */
 
 .side-panel {
   display: flex;
   flex-direction: column;
-  background: var(--surface-slab);
-  border-left: 1px solid var(--border);
+  gap: 10px;
+  background: transparent;
   min-width: 0;
 }
 
 .inspector {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
+  background: var(--surface-slab);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-deck);
+  padding: 10px 12px;
 }
 
 .tabs-panel {
-  padding: 8px 14px 16px;
-  flex: 1 1 auto;
+  background: var(--surface-slab);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-deck);
+  padding: 8px 12px 12px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1590,8 +1595,7 @@ textarea:disabled {
 }
 
 .list-box {
-  max-height: calc(100vh - 340px);
-  min-height: 240px;
+  max-height: 430px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -1754,6 +1758,7 @@ body.tv-mode .telemetry-strip .metric-block {
 
 body.tv-mode .workspace {
   grid-template-columns: 1fr;
+  padding: 7px 14px 10px;
 }
 
 body.tv-mode .side-panel {
@@ -1761,21 +1766,21 @@ body.tv-mode .side-panel {
 }
 
 body.tv-mode .map-panel {
-  padding: 8px 14px 10px;
+  padding: 7px 10px 8px;
   gap: 6px;
 }
 
 body.tv-mode .map-stage {
-  width: min(100%, calc((100vh - 196px) * 5632 / 3712));
-  width: min(100%, calc((100dvh - 196px) * 5632 / 3712));
+  width: min(100%, calc((100vh - 228px) * 5632 / 3712));
+  width: min(100%, calc((100dvh - 228px) * 5632 / 3712));
   height: auto;
   aspect-ratio: 5632 / 3712;
   margin: 0 auto;
 }
 
 body.tv-mode .map-panel.has-replay .map-stage {
-  width: min(100%, calc((100vh - 372px) * 5632 / 3712));
-  width: min(100%, calc((100dvh - 372px) * 5632 / 3712));
+  width: min(100%, calc((100vh - 410px) * 5632 / 3712));
+  width: min(100%, calc((100dvh - 410px) * 5632 / 3712));
   min-width: min(100%, 420px);
 }
 
@@ -2425,12 +2430,6 @@ body.tv-mode .map-panel.has-replay .map-stage {
 
 /* ==================== RESPONSIVE ==================== */
 
-@media (min-width: 1540px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr) 428px;
-  }
-}
-
 @media (max-width: 1360px) {
   .metric-block {
     padding: 7px 11px;
@@ -2445,7 +2444,7 @@ body.tv-mode .map-panel.has-replay .map-stage {
     width: 92px;
   }
   .workspace {
-    grid-template-columns: minmax(0, 1fr) 372px;
+    padding: 10px 14px 16px;
   }
 }
 
@@ -2455,15 +2454,9 @@ body.tv-mode .map-panel.has-replay .map-stage {
   }
   .workspace {
     grid-template-columns: 1fr;
-    min-height: auto;
-  }
-  .side-panel {
-    border-left: none;
-    border-top: 1px solid var(--border);
   }
   .list-box {
-    max-height: 360px;
-    min-height: 0;
+    max-height: 340px;
   }
 }
 
@@ -2549,15 +2542,19 @@ body.tv-mode .map-panel.has-replay .map-stage {
   .alert-strip {
     padding: 5px 10px;
   }
+  .workspace {
+    padding: 8px 10px 16px;
+    gap: 10px;
+  }
   .map-panel {
-    padding: 8px 10px 10px;
+    padding: 7px 8px 8px;
     gap: 6px;
   }
   .inspector {
-    padding: 10px 12px;
+    padding: 9px 10px;
   }
   .tabs-panel {
-    padding: 6px 12px 16px;
+    padding: 8px 10px 12px;
   }
   .map-toolbar {
     gap: 5px;
