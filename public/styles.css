@@ -814,11 +814,28 @@ input[type="range"] {
   opacity: 0;
 }
 
+.world-overview-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 0.14s ease;
+}
+
+.world-overview-canvas.hidden-layer {
+  opacity: 0;
+  visibility: hidden;
+}
+
 .tiles-layer {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 2;
+  z-index: 3;
   transition: opacity 0.14s ease;
 }
 

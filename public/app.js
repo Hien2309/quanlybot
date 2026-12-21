@@ -7,10 +7,12 @@ const MAP_IMG_H = 464;
 const TILE_SIZE = 256;
 const TILES_X = 22;
 const TILES_Z = 15;
-const TILE_BYTES = 16384;
+const TILE_BYTES = 65536;
+const OVERVIEW_W = 1408;
+const OVERVIEW_H = 928;
 const MAX_MAP_ZOOM = 32;
 const DETAIL_ZOOM_THRESHOLD = 2.2;
-const TILE_CACHE_MAX = 48;
+const TILE_CACHE_MAX = 64;
 const BOT_ONLINE_MS = 45000;
 const BOT_DELAYED_MS = 15000;
 const SSE_WATCHDOG_MS = 38000;
@@ -87,6 +89,10 @@ const tileCache = new Map(); // "tx,tz" -> { tx, tz, version, buf, canvas, ctx, 
 const tileInFlight = new Set();
 let tileSyncTimer = null;
 let totalBlocks1x1 = 0;
+let overviewBuf = null;
+let overviewVersion = 0;
+let overviewInFlight = false;
+let overviewRefreshTimer = null;
 
 let reloadTimer = null;
 let reloadTimerIncludeCells = false;
@@ -594,6 +600,8 @@ function applyLivePatch(msg) {
   }
   if (Array.isArray(msg.blocks_flat) && msg.blocks_flat.length > 0) {
     applyLiveBlocksFlat(msg.blocks_flat, msg.tile_versions || null);
+  } else if (msg.tile_versions && typeof msg.tile_versions === 'object') {
+    applyLiveTileVersions(msg.tile_versions);
   }
   scheduleRender('live');
 }
@@ -2957,18 +2965,61 @@ document.addEventListener('visibilitychange', () => {
 
 // ==================== 1×1 MINIMAP TILE RENDERER ====================
 
-function getTileColorRgba(code, wx, wz) {
-  const odd = (wx + wz) & 1;
-  if (code === 1) return odd ? [64, 54, 114, 245] : [50, 42, 92, 245]; // Obsidian 2-tone block grid
-  if (code === 2) return odd ? [220, 108, 255, 255] : [192, 76, 240, 255]; // Crying Obsidian amethyst
-  if (code === 3) return odd ? [126, 144, 174, 238] : [108, 124, 152, 238]; // Other solid
-  return [0, 0, 0, 0];
+const MC_MAP_BASE_RGB = [
+  [0, 0, 0], [127, 178, 56], [247, 233, 163], [199, 199, 199],
+  [255, 0, 0], [160, 160, 255], [167, 167, 167], [34, 118, 38],
+  [255, 255, 255], [164, 168, 184], [151, 109, 77], [112, 112, 112],
+  [58, 108, 196], [143, 119, 72], [255, 252, 245], [216, 127, 51],
+  [178, 76, 216], [102, 153, 216], [229, 229, 51], [127, 204, 25],
+  [242, 127, 165], [76, 76, 76], [153, 153, 153], [76, 127, 153],
+  [127, 63, 178], [51, 76, 178], [102, 76, 51], [102, 127, 51],
+  [153, 51, 51], [25, 25, 25], [250, 238, 77], [92, 219, 213],
+  [74, 128, 255], [0, 217, 58], [129, 86, 49], [112, 2, 0],
+  [209, 177, 161], [159, 82, 36], [149, 87, 108], [112, 108, 138],
+  [186, 133, 36], [103, 117, 53], [160, 77, 78], [57, 41, 35],
+  [135, 107, 98], [87, 92, 92], [122, 73, 88], [76, 62, 92],
+  [76, 50, 35], [76, 82, 42], [142, 60, 46], [37, 22, 16],
+  [189, 48, 49], [148, 63, 97], [92, 25, 29], [22, 126, 134],
+  [58, 142, 140], [86, 44, 62], [20, 180, 133], [100, 100, 100],
+  [216, 175, 147], [127, 167, 150], [214, 92, 255], [32, 22, 52],
+];
+const MAP_SHADE_MUL = [180, 220, 255, 135];
+const MAP_PALETTE_RGBA = new Uint8ClampedArray(256 * 4);
+for (let cid = 1; cid < 64; cid++) {
+  const [br, bg, bb] = MC_MAP_BASE_RGB[cid];
+  for (let sh = 0; sh < 4; sh++) {
+    const mul = (cid === 62 || cid === 63) ? 255 : MAP_SHADE_MUL[sh];
+    const p = ((cid << 2) | sh) * 4;
+    MAP_PALETTE_RGBA[p] = Math.min(255, (br * mul) / 255);
+    MAP_PALETTE_RGBA[p + 1] = Math.min(255, (bg * mul) / 255);
+    MAP_PALETTE_RGBA[p + 2] = Math.min(255, (bb * mul) / 255);
+    MAP_PALETTE_RGBA[p + 3] = 255;
+  }
+}
+const MAP_COLOR_LABELS = [
+  'Trống', 'Cỏ', 'Cát', 'Len/Trắng', 'Dung nham', 'Băng', 'Kim loại', 'Lá cây',
+  'Tuyết', 'Đất sét', 'Đất', 'Đá', 'Nước', 'Gỗ sồi', 'Thạch anh', 'Cam',
+  'Hồng tím', 'Xanh nhạt', 'Vàng', 'Xanh chanh', 'Hồng', 'Xám', 'Xám nhạt', 'Xanh ngọc',
+  'Tím', 'Xanh dương', 'Nâu', 'Rêu/Xanh lá', 'Đỏ', 'Đen', 'Vàng kim', 'Kim cương',
+  'Lapis', 'Ngọc lục bảo', 'Gỗ vân sam', 'Nether', 'Gốm trắng', 'Gốm cam', 'Gốm tím', 'Gốm xanh nhạt',
+  'Gốm vàng', 'Gốm xanh', 'Gốm hồng', 'Gốm xám', 'Gốm xám nhạt', 'Gốm ngọc', 'Gốm tím đậm', 'Gốm xanh đậm',
+  'Gốm nâu', 'Gốm rêu', 'Gốm đỏ', 'Gốm đen', 'Crimson', 'Thân Crimson', 'Hyphae Crimson', 'Warped',
+  'Thân Warped', 'Hyphae Warped', 'Wart Warped', 'Deepslate', 'Sắt thô', 'Địa y sáng', 'Crying Obsidian', 'Obsidian',
+];
+const LEGACY_TO_R8_UI = new Uint8Array([0, 253, 250, 45]);
+
+function getTileColorRgba(code) {
+  const b = code & 0xFF;
+  if (b === 0) return [0, 0, 0, 0];
+  const p = b * 4;
+  return [MAP_PALETTE_RGBA[p], MAP_PALETTE_RGBA[p + 1], MAP_PALETTE_RGBA[p + 2], MAP_PALETTE_RGBA[p + 3]];
 }
 
-function getTileBlockStyle(code, wx, wz) {
-  const [r, g, b, a] = getTileColorRgba(code, wx, wz);
-  if (a === 0) return null;
-  return `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+function getTileBlockStyle(code) {
+  const b = code & 0xFF;
+  if (b === 0) return null;
+  const p = b * 4;
+  return `rgb(${MAP_PALETTE_RGBA[p]},${MAP_PALETTE_RGBA[p + 1]},${MAP_PALETTE_RGBA[p + 2]})`;
 }
 
 function getLoadedBlockCodeAtWorld(wx, wz) {
@@ -2978,11 +3029,24 @@ function getLoadedBlockCodeAtWorld(wx, wz) {
   const tx = rx >> 8;
   const tz = rz >> 8;
   const entry = tileCache.get(`${tx},${tz}`);
-  if (!entry || !entry.buf) return -1;
-  const lx = rx & 255;
-  const lz = rz & 255;
-  const idx = (lz << 8) | lx;
-  return (entry.buf[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
+  if (entry && entry.buf) {
+    return entry.buf[((rz & 255) << 8) | (rx & 255)];
+  }
+  if (overviewBuf) {
+    const ox = rx >> 2;
+    const oz = rz >> 2;
+    if (ox >= 0 && ox < OVERVIEW_W && oz >= 0 && oz < OVERVIEW_H) {
+      return overviewBuf[oz * OVERVIEW_W + ox];
+    }
+  }
+  return -1;
+}
+
+function getBlockLabelFromCode(code) {
+  if (code < 0) return '';
+  if (code === 0) return ' • Block: Chưa quét';
+  const name = MAP_COLOR_LABELS[code >>> 2] || 'Khác';
+  return ` • Block: ${name}`;
 }
 
 function evictTileCacheIfNeeded(keepKeys) {
@@ -3024,25 +3088,75 @@ function renderDecodedTileCanvas(tx, tz, buf, version) {
 
   const imgData = entry.ctx.createImageData(TILE_SIZE, TILE_SIZE);
   const data = imgData.data;
-  const baseX = MAP_MIN_X + tx * TILE_SIZE;
-  const baseZ = MAP_MIN_Z + tz * TILE_SIZE;
-  for (let lz = 0; lz < TILE_SIZE; lz++) {
-    const wz = baseZ + lz;
-    const rowOff = lz << 8;
-    for (let lx = 0; lx < TILE_SIZE; lx++) {
-      const idx = rowOff | lx;
-      const code = (buf[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
-      if (code === 0) continue;
-      const [r, g, b, a] = getTileColorRgba(code, baseX + lx, wz);
-      const p = idx << 2;
-      data[p] = r;
-      data[p + 1] = g;
-      data[p + 2] = b;
-      data[p + 3] = a;
-    }
+  for (let idx = 0; idx < TILE_BYTES; idx++) {
+    const b = buf[idx];
+    if (b === 0) continue;
+    const sp = b * 4;
+    const dp = idx << 2;
+    data[dp] = MAP_PALETTE_RGBA[sp];
+    data[dp + 1] = MAP_PALETTE_RGBA[sp + 1];
+    data[dp + 2] = MAP_PALETTE_RGBA[sp + 2];
+    data[dp + 3] = 255;
   }
   entry.ctx.putImageData(imgData, 0, 0);
   return entry;
+}
+
+function renderWorldOverviewCanvas(buf) {
+  const canvas = el('worldOverviewCanvas');
+  if (!canvas || !buf || buf.length !== OVERVIEW_W * OVERVIEW_H) return;
+  if (canvas.width !== OVERVIEW_W || canvas.height !== OVERVIEW_H) {
+    canvas.width = OVERVIEW_W;
+    canvas.height = OVERVIEW_H;
+  }
+  const ctx = canvas.getContext('2d');
+  const imgData = ctx.createImageData(OVERVIEW_W, OVERVIEW_H);
+  const data = imgData.data;
+  const total = OVERVIEW_W * OVERVIEW_H;
+  for (let i = 0; i < total; i++) {
+    const b = buf[i];
+    if (b === 0) continue;
+    const sp = b * 4;
+    const dp = i << 2;
+    data[dp] = MAP_PALETTE_RGBA[sp];
+    data[dp + 1] = MAP_PALETTE_RGBA[sp + 1];
+    data[dp + 2] = MAP_PALETTE_RGBA[sp + 2];
+    data[dp + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+async function fetchWorldOverview(expectedVersion = 0) {
+  if (overviewInFlight) return;
+  if (expectedVersion > 0 && overviewBuf && overviewVersion >= expectedVersion) return;
+  overviewInFlight = true;
+  try {
+    const url = expectedVersion > 0 ? `/api/tiles/overview?v=${expectedVersion}` : '/api/tiles/overview';
+    const resp = await fetch(url, { cache: 'no-cache' });
+    if (resp.status === 204 || resp.status === 404) {
+      overviewBuf = null;
+      overviewVersion = 0;
+      syncVisibleTiles();
+      return;
+    }
+    if (!resp.ok) return;
+    const arr = await resp.arrayBuffer();
+    if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) return;
+    overviewBuf = new Uint8Array(arr);
+    overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
+    renderWorldOverviewCanvas(overviewBuf);
+    syncVisibleTiles();
+  } catch {} finally {
+    overviewInFlight = false;
+  }
+}
+
+function scheduleOverviewRefresh(delayMs = 700) {
+  if (overviewRefreshTimer) return;
+  overviewRefreshTimer = setTimeout(() => {
+    overviewRefreshTimer = null;
+    fetchWorldOverview(0);
+  }, delayMs);
 }
 
 async function fetchTile(tx, tz, expectedVersion = 1) {
@@ -3072,9 +3186,31 @@ async function fetchTileIndex() {
     if (data && data.tiles && typeof data.tiles === 'object') {
       tileIndex = data.tiles;
       totalBlocks1x1 = Number(data.total_blocks_1x1 || 0);
+      const ov = Number(data.overview_version || 0);
+      if (totalBlocks1x1 > 0 && (!overviewBuf || ov > overviewVersion)) {
+        fetchWorldOverview(ov);
+      }
       syncVisibleTiles();
     }
   } catch {}
+}
+
+function applyLiveTileVersions(tileVersions) {
+  if (!tileVersions || typeof tileVersions !== 'object') return;
+  let anyChanged = false;
+  for (const [k, v] of Object.entries(tileVersions)) {
+    const nextV = Number(v) || 1;
+    const prev = tileIndex[k];
+    if (!prev || prev.v < nextV) {
+      tileIndex[k] = { v: nextV, n: prev ? prev.n : 1 };
+      anyChanged = true;
+    }
+  }
+  if (!anyChanged) return;
+  if (detail1x1Enabled && !replayActive) {
+    if (mapZoom >= DETAIL_ZOOM_THRESHOLD) scheduleTileSync();
+    scheduleOverviewRefresh(700);
+  }
 }
 
 function applyLiveBlocksFlat(flat, tileVersions) {
@@ -3088,7 +3224,8 @@ function applyLiveBlocksFlat(flat, tileVersions) {
   for (let i = 0; i + 2 < flat.length; i += 3) {
     const wx = Number(flat[i]);
     const wz = Number(flat[i + 1]);
-    const code = Number(flat[i + 2]) & 3;
+    const rawCode = Number(flat[i + 2]) & 0xFF;
+    const code = rawCode <= 3 ? LEGACY_TO_R8_UI[rawCode] : rawCode;
     if (!Number.isInteger(wx) || !Number.isInteger(wz)) continue;
     const rx = wx - MAP_MIN_X;
     const rz = wz - MAP_MIN_Z;
@@ -3103,10 +3240,7 @@ function applyLiveBlocksFlat(flat, tileVersions) {
     if (!entry) continue;
     const lx = rx & 255;
     const lz = rz & 255;
-    const idx = (lz << 8) | lx;
-    const byteIdx = idx >>> 2;
-    const shift = (idx & 3) << 1;
-    entry.buf[byteIdx] = (entry.buf[byteIdx] & ~(3 << shift)) | (code << shift);
+    entry.buf[(lz << 8) | lx] = code;
     entry.lastUsed = Date.now();
     if (tileVersions && tileVersions[key] != null) {
       entry.version = Number(tileVersions[key]) || entry.version;
@@ -3114,15 +3248,16 @@ function applyLiveBlocksFlat(flat, tileVersions) {
     if (code === 0) {
       entry.ctx.clearRect(lx, lz, 1, 1);
     } else {
-      const style = getTileBlockStyle(code, wx, wz);
+      const style = getTileBlockStyle(code);
       if (style) {
         entry.ctx.fillStyle = style;
         entry.ctx.fillRect(lx, lz, 1, 1);
       }
     }
   }
-  if (detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive) {
-    scheduleTileSync();
+  if (detail1x1Enabled && !replayActive) {
+    if (mapZoom >= DETAIL_ZOOM_THRESHOLD) scheduleTileSync();
+    scheduleOverviewRefresh(1200);
   }
 }
 
@@ -3135,6 +3270,10 @@ function scheduleTileSync() {
 }
 
 function syncVisibleTiles() {
+  const overviewCanvas = el('worldOverviewCanvas');
+  if (overviewCanvas) {
+    overviewCanvas.classList.toggle('hidden-layer', !(detail1x1Enabled && !replayActive && overviewBuf !== null));
+  }
   const layer = el('tilesLayer');
   const stage = el('mapStage');
   if (!layer || !stage) return;
@@ -3306,8 +3445,8 @@ function setupMapInteractions() {
       const rid = `R${row}C${col}`;
       const reg = state.regions.find((x) => x.id === rid);
       const regPct = reg && reg.total_blocks > 0 ? ((reg.placed_blocks / reg.total_blocks) * 100).toFixed(1) : null;
-      const bCode = (detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD) ? getLoadedBlockCodeAtWorld(wx, wz) : -1;
-      const bLabel = bCode === 1 ? ' • Block: Obsidian' : (bCode === 2 ? ' • Block: Crying Obsidian' : (bCode === 3 ? ' • Block: Khác' : (bCode === 0 ? ' • Block: Chưa đặt' : '')));
+      const bCode = detail1x1Enabled ? getLoadedBlockCodeAtWorld(wx, wz) : -1;
+      const bLabel = getBlockLabelFromCode(bCode);
       const extra = reg ? ` (${regPct}% • ${STATUS_LABEL[reg.status] || reg.status})` : '';
       hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
     }
@@ -4098,9 +4237,6 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
     detail1x1Enabled = !detail1x1Enabled;
     savePrefs();
     syncToggleUi();
-    if (detail1x1Enabled && mapZoom < DETAIL_ZOOM_THRESHOLD) {
-      showToast('Phóng to ≥2.2× để xem chi tiết từng block 1×1');
-    }
   });
 
   el('followBotBtn')?.addEventListener('click', () => {

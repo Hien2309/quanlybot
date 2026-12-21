@@ -105,7 +105,7 @@
             <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)">Lưới</button>
             <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" title="Ẩn/hiện nhãn tên bot (phím L)">Tên bot</button>
             <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" title="Ẩn/hiện vệt di chuyển (phím T)">Vệt bay</button>
-            <button type="button" class="btn-chip active" id="detailToggleBtn" aria-pressed="true" title="Hiện từng block 1×1 chi tiết như Minimap khi phóng to (phím B)">1×1</button>
+            <button type="button" class="btn-chip active" id="detailToggleBtn" aria-pressed="true" title="Ẩn/hiện bản đồ thế giới 1×1 đã render (phím B)">1×1</button>
           </div>
           <div class="toolbar-group" role="group" aria-label="Công cụ bản đồ">
             <button type="button" class="btn-chip" id="replayToggleBtn" aria-pressed="false" title="Xem lại từng ô bot đã build từ đầu đến hiện tại">Replay</button>
@@ -129,6 +129,7 @@
         <div class="map-viewport" id="mapViewport">
           <img src="/logo-preview.png?v=10" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
           <canvas id="builtCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
+          <canvas id="worldOverviewCanvas" width="1408" height="928" class="world-overview-canvas hidden-layer" aria-hidden="true"></canvas>
           <div class="tiles-layer hidden-layer" id="tilesLayer" aria-hidden="true"></div>
           <canvas id="heatCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
           <canvas id="trailCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
