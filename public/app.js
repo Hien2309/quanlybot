@@ -35,7 +35,9 @@ const builtCellKeys = new Set();
 let speedHistory = [];
 let historyRange = '10m';
 let historyStats = null;
+let historyStatsRange = '10m';
 let historySamples = [];
+let historyFetchSeq = 0;
 const heatCells = [];
 let heatRafId = null;
 
@@ -74,8 +76,10 @@ let mapPanY = 0;
 let mapDragMoved = false;
 
 let reloadTimer = null;
+let reloadTimerIncludeCells = false;
 let reloadInFlight = false;
 let reloadQueued = false;
+let reloadQueuedIncludeCells = false;
 let sharedAudioCtx = null;
 let lastAlertSig = '';
 let alertsInitialized = false;
@@ -86,6 +90,8 @@ let eventSource = null;
 let hadSseDisconnect = false;
 let lastEventId = 0;
 let lastCellsVersion = 0;
+let serverCellsVersion = 0;
+let hasBootstrappedCells = false;
 let lastSyncAt = 0;
 let lastSseActivityAt = 0;
 let sseFailCount = 0;
@@ -96,10 +102,11 @@ let pollingTimer = null;
 let sseProbeTimer = null;
 let bootstrapRetryTimer = null;
 let bootstrapFailCount = 0;
-let detailInFlight = false;
 let replayActive = false;
 let replayPlaying = false;
 let replayLoading = false;
+let replayLoadSeq = 0;
+let replayAbortController = null;
 let replayData = null;
 let replayDataRaw = null;
 let replayIndex = 0;
@@ -370,9 +377,22 @@ async function copyText(text, okMsg) {
 }
 
 async function api(path, options = {}) {
-  const { timeoutMs = 10000, ...fetchOptions } = options;
+  const { timeoutMs = 10000, signal: externalSignal, ...fetchOptions } = options;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let abortedByExternal = false;
+  const onExternalAbort = () => {
+    abortedByExternal = true;
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      abortedByExternal = true;
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
   let res;
   try {
     res = await fetch(path, {
@@ -382,11 +402,17 @@ async function api(path, options = {}) {
     });
   } catch (err) {
     if (err?.name === 'AbortError') {
+      if (abortedByExternal) {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       throw new Error('Quá thời gian chờ mạng, thử lại sau');
     }
     throw new Error('Không thể kết nối máy chủ');
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -395,7 +421,7 @@ async function api(path, options = {}) {
   return res.json();
 }
 
-function trackEventMeta(msg, allowReset = false) {
+function trackEventMeta(msg, allowReset = false, applyCellsVersion = false) {
   if (!msg || typeof msg !== 'object') return;
   if (msg.event_id !== undefined && msg.event_id !== null) {
     const evId = Number(msg.event_id);
@@ -405,8 +431,11 @@ function trackEventMeta(msg, allowReset = false) {
   }
   if (msg.cells_version !== undefined && msg.cells_version !== null) {
     const cv = Number(msg.cells_version);
-    if (Number.isInteger(cv) && cv >= 0 && (allowReset || cv > lastCellsVersion)) {
-      lastCellsVersion = cv;
+    if (Number.isInteger(cv) && cv >= 0) {
+      serverCellsVersion = cv;
+      if (applyCellsVersion && (allowReset || cv > lastCellsVersion)) {
+        lastCellsVersion = cv;
+      }
       if (replayActive && typeof updateReplayNewBadge === 'function') updateReplayNewBadge();
     }
   }
@@ -555,16 +584,17 @@ function applyLivePatch(msg) {
 async function loadState(includeCells = true) {
   if (reloadInFlight) {
     reloadQueued = true;
+    reloadQueuedIncludeCells = reloadQueuedIncludeCells || Boolean(includeCells);
     return;
   }
   reloadInFlight = true;
   try {
     if (includeCells) {
-      const canDelta = lastCellsVersion > 0 && builtCells.length > 0;
+      const canDelta = hasBootstrappedCells && lastCellsVersion > 0 && builtCells.length > 0;
       const bootUrl = canDelta ? `/api/bootstrap?cells_since=${lastCellsVersion}` : '/api/bootstrap';
       const boot = await api(bootUrl, { timeoutMs: 15000 });
       const isDelta = boot.cells_mode === 'delta';
-      trackEventMeta(boot, !isDelta);
+      let appliedCells = false;
       if (Array.isArray(boot.cells_flat)) {
         if (isDelta) {
           if (boot.cells_flat.length > 0) {
@@ -574,6 +604,7 @@ async function loadState(includeCells = true) {
         } else {
           replaceBuiltCellsFromFlat(boot.cells_flat);
         }
+        appliedCells = true;
         delete boot.cells_flat;
       } else if (Array.isArray(boot.cells)) {
         const flat = [];
@@ -588,13 +619,16 @@ async function loadState(includeCells = true) {
         } else {
           replaceBuiltCellsFromFlat(flat);
         }
+        appliedCells = true;
         delete boot.cells;
       }
+      if (appliedCells) hasBootstrappedCells = true;
+      trackEventMeta(boot, !isDelta, appliedCells);
       mergeSpeedHistory(boot.speed_history);
       state = boot;
     } else {
       const next = await api('/api/state', { timeoutMs: 10000 });
-      trackEventMeta(next);
+      trackEventMeta(next, false, false);
       mergeSpeedHistory(next.speed_history);
       state = next;
     }
@@ -632,8 +666,10 @@ async function loadState(includeCells = true) {
   } finally {
     reloadInFlight = false;
     if (reloadQueued) {
+      const nextIncludeCells = reloadQueuedIncludeCells;
       reloadQueued = false;
-      scheduleReload(200, false);
+      reloadQueuedIncludeCells = false;
+      scheduleReload(200, nextIncludeCells);
     }
   }
 }
@@ -653,10 +689,21 @@ function hydrateFromCache() {
 }
 
 function scheduleReload(delayMs = 900, includeCells = false) {
-  if (reloadTimer) return;
+  const wantCells = Boolean(includeCells);
+  if (reloadTimer) {
+    if (wantCells && !reloadTimerIncludeCells) {
+      clearTimeout(reloadTimer);
+      reloadTimer = null;
+    } else {
+      return;
+    }
+  }
+  reloadTimerIncludeCells = wantCells;
   reloadTimer = setTimeout(() => {
+    const runWithCells = reloadTimerIncludeCells;
     reloadTimer = null;
-    loadState(includeCells).catch(() => {});
+    reloadTimerIncludeCells = false;
+    loadState(runWithCells).catch(() => {});
   }, delayMs);
 }
 
@@ -849,7 +896,7 @@ function hasBotWarning(m) {
   if (!m) return false;
   const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
   const staleSec = Number.isNaN(ts) ? 9999 : Math.floor((Date.now() - ts) / 1000);
-  if (m.status !== 'offline' && staleSec >= Math.floor(BOT_DELAYED_MS / 1000) && staleSec < 600) return true;
+  if ((m.status !== 'offline' || m.stale_offline) && staleSec >= Math.floor(BOT_DELAYED_MS / 1000) && staleSec < 600) return true;
   if (!isBotOnline(m)) return false;
   const t = getTele(m);
   if (t.hp !== undefined && Number(t.hp) > 0 && Number(t.hp) <= 10) return true;
@@ -1043,10 +1090,13 @@ function renderMeasureOverlay() {
 
 async function fetchHistory(range = historyRange) {
   historyRange = range;
+  const seq = ++historyFetchSeq;
   try {
     const data = await api(`/api/history?range=${encodeURIComponent(range)}`);
+    if (seq !== historyFetchSeq) return;
     historySamples = Array.isArray(data.samples) ? data.samples : [];
     historyStats = data.stats || null;
+    historyStatsRange = data.range || range;
     if (Array.isArray(data.speed_history) && data.speed_history.length > 0) {
       mergeSpeedHistory(data.speed_history);
     }
@@ -1160,12 +1210,13 @@ function renderHistoryChart() {
       sum += b;
       if (b > peak) peak = b;
     }
-    const avg = historyStats && historyRange !== '10m' ? historyStats.avgBpm : (samples.length ? Math.round(sum / samples.length) : 0);
-    const pk = historyStats && historyRange !== '10m' ? historyStats.peakBpm : peak;
-    const delta = historyStats && historyRange !== '10m'
+    const useServerStats = Boolean(historyStats && historyRange !== '10m' && historyStatsRange === historyRange);
+    const avg = useServerStats ? historyStats.avgBpm : (samples.length ? Math.round(sum / samples.length) : 0);
+    const pk = useServerStats ? historyStats.peakBpm : peak;
+    const delta = useServerStats
       ? historyStats.deltaPlaced
       : (samples.length >= 2 ? Math.max(0, Number(samples[samples.length - 1].placed || 0) - Number(samples[0].placed || 0)) : 0);
-    const rateForEta = historyStats && historyRange !== '10m' ? (historyStats.sustainedBpm || avg) : avg;
+    const rateForEta = useServerStats ? (historyStats.sustainedBpm || avg) : avg;
     const remLive = Number(state.summary?.remainingBlocks || 0);
     const etaMin = rateForEta > 0 && remLive > 0 ? (remLive / rateForEta) : null;
     statsBox.innerHTML = `
@@ -1505,37 +1556,42 @@ function renderAlerts() {
     const t = getTele(m);
     const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
     const staleSec = Number.isNaN(ts) ? 9999 : Math.floor((Date.now() - ts) / 1000);
-    if (m.status !== 'offline' && staleSec >= 25 && staleSec < 600) {
-      alerts.push({ bot: m.name, critical: true, label: `${m.name}: mất tín hiệu ${staleSec}s (${m.current_region || '?'})` });
+    if ((m.status !== 'offline' || m.stale_offline) && staleSec >= 25 && staleSec < 600) {
+      alerts.push({
+        bot: m.name,
+        critical: true,
+        sigKey: `${m.name}:signal_lost:${m.current_region || '?'}`,
+        label: `${m.name}: mất tín hiệu ${staleSec}s (${m.current_region || '?'})`,
+      });
     }
     if (!isBotOnline(m)) continue;
     if (t.hp !== undefined && Number(t.hp) > 0 && Number(t.hp) <= 10) {
-      alerts.push({ bot: m.name, critical: true, label: `${m.name}: máu thấp (${t.hp}/20)` });
+      alerts.push({ bot: m.name, critical: true, sigKey: `${m.name}:hp`, label: `${m.name}: máu thấp (${t.hp}/20)` });
     }
     if (t.totems !== undefined && Number(t.totems) === 0) {
-      alerts.push({ bot: m.name, critical: true, label: `${m.name}: hết Totem` });
+      alerts.push({ bot: m.name, critical: true, sigKey: `${m.name}:totem`, label: `${m.name}: hết Totem` });
     }
     if (t.echests !== undefined && Number(t.echests) === 0) {
-      alerts.push({ bot: m.name, critical: true, label: `${m.name}: hết EChest` });
+      alerts.push({ bot: m.name, critical: true, sigKey: `${m.name}:echest`, label: `${m.name}: hết EChest` });
     }
     if (t.elytra !== undefined && t.elytra >= 0 && t.elytra <= 20) {
-      alerts.push({ bot: m.name, critical: t.elytra <= 10, label: `${m.name}: Elytra ${t.elytra}%` });
+      alerts.push({ bot: m.name, critical: t.elytra <= 10, sigKey: `${m.name}:elytra:${t.elytra <= 10 ? 'crit' : 'warn'}`, label: `${m.name}: Elytra ${t.elytra}%` });
     }
     if (t.shulkers !== undefined && t.shulkers <= 1) {
-      alerts.push({ bot: m.name, critical: false, label: `${m.name}: còn ${t.shulkers} Shulker` });
+      alerts.push({ bot: m.name, critical: false, sigKey: `${m.name}:shulkers`, label: `${m.name}: còn ${t.shulkers} Shulker` });
     }
     if (t.fireworks !== undefined && t.fireworks < 16) {
-      alerts.push({ bot: m.name, critical: false, label: `${m.name}: thiếu pháo (${t.fireworks})` });
+      alerts.push({ bot: m.name, critical: false, sigKey: `${m.name}:fireworks`, label: `${m.name}: thiếu pháo (${t.fireworks})` });
     }
     if (t.egaps !== undefined && t.egaps <= 2) {
-      alerts.push({ bot: m.name, critical: false, label: `${m.name}: ít Egap (${t.egaps})` });
+      alerts.push({ bot: m.name, critical: false, sigKey: `${m.name}:egaps`, label: `${m.name}: ít Egap (${t.egaps})` });
     }
     if (t.ping !== undefined && Number(t.ping) >= 400) {
-      alerts.push({ bot: m.name, critical: false, label: `${m.name}: ping cao (${t.ping}ms)` });
+      alerts.push({ bot: m.name, critical: false, sigKey: `${m.name}:ping`, label: `${m.name}: ping cao (${t.ping}ms)` });
     }
   }
 
-  const sig = alerts.map((a) => a.label).join('|');
+  const sig = alerts.map((a) => a.sigKey).join('|');
   if (alerts.length === 0) {
     strip.classList.add('hidden');
     if (strip.innerHTML) strip.innerHTML = '';
@@ -1545,13 +1601,14 @@ function renderAlerts() {
   }
 
   strip.classList.remove('hidden');
+  const shown = alerts.slice(0, 8);
   if (sig !== lastAlertSig) {
     strip.innerHTML = '';
-    const shown = alerts.slice(0, 8);
     for (const a of shown) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `alert-pill${a.critical ? ' critical' : ''}`;
+      btn.dataset.alertKey = a.sigKey;
       btn.textContent = a.label;
       btn.title = `Nhấn để tìm ${a.bot} trên bản đồ`;
       btn.addEventListener('click', () => focusBotByName(a.bot, 2.8));
@@ -1565,6 +1622,13 @@ function renderAlerts() {
     }
     if (alertsInitialized) playBeep('warn');
     lastAlertSig = sig;
+  } else {
+    const pills = strip.querySelectorAll('.alert-pill');
+    for (let i = 0; i < shown.length && i < pills.length; i++) {
+      if (pills[i].textContent !== shown[i].label) {
+        pills[i].textContent = shown[i].label;
+      }
+    }
   }
   alertsInitialized = true;
 }
@@ -1893,7 +1957,7 @@ function renderGrid() {
         </div>
       `;
       const selectCell = () => {
-        if (mapDragMoved || measureMode || pinMode) return;
+        if (replayActive || mapDragMoved || measureMode || pinMode) return;
         selectedId = r.id;
         savePrefs();
         renderGrid();
@@ -1905,6 +1969,7 @@ function renderGrid() {
         if (replayActive) return;
         if (ev.key === 'Enter' || ev.key === ' ') {
           ev.preventDefault();
+          mapDragMoved = false;
           selectCell();
         }
       });
@@ -2627,21 +2692,29 @@ function stopPollingFallback() {
 async function runPollCycle() {
   if (!usingPolling || isOffline) return;
   try {
-    if (state.regions.length === 0) {
+    if (state.regions.length === 0 || !hasBootstrappedCells) {
       await loadState(true);
     } else {
       await loadState(false);
-      if (lastCellsVersion > 0) {
-        const delta = await api(`/api/built-cells?since=${lastCellsVersion}`, { timeoutMs: 10000 });
-        trackEventMeta(delta);
-        if (Array.isArray(delta.cells_flat) && delta.cells_flat.length > 0) {
+      if (lastCellsVersion === 0 || serverCellsVersion !== lastCellsVersion) {
+        const url = lastCellsVersion > 0 ? `/api/built-cells?since=${lastCellsVersion}` : '/api/built-cells';
+        const delta = await api(url, { timeoutMs: 10000 });
+        if (Array.isArray(delta.cells_flat)) {
           if (delta.cells_mode === 'delta') {
-            appendFlatCells(delta.cells_flat);
-            pushHeatCells(delta.cells_flat);
+            if (delta.cells_flat.length > 0) {
+              appendFlatCells(delta.cells_flat);
+              pushHeatCells(delta.cells_flat);
+            }
           } else {
             replaceBuiltCellsFromFlat(delta.cells_flat);
           }
-          scheduleRender('live');
+          hasBootstrappedCells = true;
+          trackEventMeta(delta, delta.cells_mode !== 'delta', true);
+          if (delta.cells_flat.length > 0 || delta.cells_mode !== 'delta') {
+            scheduleRender('live');
+          }
+        } else {
+          trackEventMeta(delta, false, false);
         }
       }
     }
@@ -2715,7 +2788,7 @@ function connectSSE(isProbe = false) {
     if (eventSource !== es) return;
     lastSseActivityAt = Date.now();
     try {
-      trackEventMeta(JSON.parse(ev.data));
+      trackEventMeta(JSON.parse(ev.data), false, false);
     } catch {}
     updateLiveBadge();
   });
@@ -2731,24 +2804,27 @@ function connectSSE(isProbe = false) {
     }
     if (msg.type === 'connected') {
       if (Number.isInteger(Number(msg.event_id)) && lastEventId === 0) {
-        trackEventMeta(msg);
+        trackEventMeta(msg, false, false);
       } else {
-        lastSyncAt = Date.now();
+        trackEventMeta({ cells_version: msg.cells_version }, false, false);
       }
       updateLiveBadge();
       return;
     }
     if (msg.type === 'resync') {
-      trackEventMeta(msg, true);
+      trackEventMeta(msg, true, false);
       loadState(true).catch(() => {});
       return;
     }
-    trackEventMeta(msg);
     if (msg.type === 'patch') {
+      const hasCells = (Array.isArray(msg.cells_flat) && msg.cells_flat.length > 0)
+        || (Array.isArray(msg.cells) && msg.cells.length > 0);
       applyLivePatch(msg);
+      trackEventMeta(msg, false, hasCells && hasBootstrappedCells);
       updateLiveBadge();
       return;
     }
+    trackEventMeta(msg, false, false);
     if (msg.type === 'speed') {
       if (msg.sample) pushSpeedSample(msg.sample);
       if (msg.summary) state.summary = msg.summary;
@@ -3010,6 +3086,9 @@ function setupMapInteractions() {
     if (dragging && activePointers.size === 0) {
       dragging = false;
       stage.classList.remove('dragging');
+    }
+    if (activePointers.size === 0 && mapDragMoved) {
+      setTimeout(() => { mapDragMoved = false; }, 0);
     }
   }
   window.addEventListener('pointerup', endPointer);
@@ -3980,10 +4059,11 @@ function updateReplayNewBadge() {
   const btn = el('replayRefreshBtn');
   if (!btn) return;
   const refVer = replayDataRaw?.cells_version ?? replayData?.cells_version ?? 0;
-  const hasNew = Boolean(replayData && lastCellsVersion > refVer);
+  const latestVer = Math.max(lastCellsVersion, serverCellsVersion);
+  const hasNew = Boolean(replayData && latestVer > refVer);
   btn.classList.toggle('has-new', hasNew);
   btn.title = hasNew
-    ? `Có dữ liệu mới (phiên bản ${lastCellsVersion} > ${refVer}) — nhấn để tải lại`
+    ? `Có dữ liệu mới (phiên bản ${latestVer} > ${refVer}) — nhấn để tải lại`
     : 'Tải lại dữ liệu replay mới nhất';
 }
 
@@ -4797,6 +4877,13 @@ function seekReplayToTime(targetTsMs, pauseAfter = false) {
 
 async function loadReplayData(autoPlay = false) {
   stopReplayPlayback();
+  if (replayAbortController) {
+    try { replayAbortController.abort(); } catch {}
+    replayAbortController = null;
+  }
+  const seq = ++replayLoadSeq;
+  const ac = new AbortController();
+  replayAbortController = ac;
   replayLoading = true;
   replayDrawnIndex = 0;
   replayCurrentTsMs = 0;
@@ -4811,8 +4898,8 @@ async function loadReplayData(autoPlay = false) {
     }
     if (replayOnlyTimed) params.set('timed', '1');
     const qs = params.toString();
-    const data = await api(`/api/replay${qs ? `?${qs}` : ''}`, { timeoutMs: 25000 });
-    if (!replayActive) return;
+    const data = await api(`/api/replay${qs ? `?${qs}` : ''}`, { timeoutMs: 25000, signal: ac.signal });
+    if (seq !== replayLoadSeq || !replayActive) return;
     if (replayOnlyTimed && !replayAutoFallbackDone && (data.total || 0) === 0 && (data.legacy_count || 0) > 0 && !replayBuilderFilter) {
       replayAutoFallbackDone = true;
       replayWindow = 'all';
@@ -4825,8 +4912,11 @@ async function loadReplayData(autoPlay = false) {
     }
     replayDataRaw = data;
     replayLoading = false;
+    if (replayAbortController === ac) replayAbortController = null;
     applyReplayViewSlice(autoPlay);
   } catch (err) {
+    if (seq !== replayLoadSeq || err?.name === 'AbortError' || !replayActive) return;
+    if (replayAbortController === ac) replayAbortController = null;
     replayLoading = false;
     replayData = null;
     replayDataRaw = null;
@@ -4876,6 +4966,11 @@ function openReplay() {
 
 function closeReplay() {
   if (!replayActive) return;
+  replayLoadSeq++;
+  if (replayAbortController) {
+    try { replayAbortController.abort(); } catch {}
+    replayAbortController = null;
+  }
   stopReplayPlayback();
   replayActive = false;
   replayFlashBox = null;

@@ -14,7 +14,8 @@ function isTransientPoolErr(err) {
   return err?.code === '53300'
     || msg.includes('EMAXCONNSESSION')
     || msg.includes('max clients reached')
-    || msg.includes('remaining connection slots');
+    || msg.includes('remaining connection slots')
+    || msg.includes('timeout exceeded when trying to connect');
 }
 
 async function withDbRetry(fn, attempts = 5) {
@@ -25,7 +26,8 @@ async function withDbRetry(fn, attempts = 5) {
     } catch (err) {
       lastErr = err;
       if (!isTransientPoolErr(err) || i === attempts - 1) throw err;
-      const delayMs = 1500 * (i + 1);
+      const baseDelay = 1200 * (i + 1);
+      const delayMs = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
       console.warn(`Postgres pool busy (${err?.message || err}); retrying in ${delayMs}ms (${i + 1}/${attempts})...`);
       await new Promise((r) => setTimeout(r, delayMs));
     }
@@ -125,6 +127,7 @@ export async function createDb({ dataDir }) {
       ALTER TABLE built_cells ADD COLUMN IF NOT EXISTS built_at TEXT;
       ALTER TABLE built_cells ADD COLUMN IF NOT EXISTS builder TEXT NOT NULL DEFAULT '';
       CREATE INDEX IF NOT EXISTS idx_built_cells_seq ON built_cells (built_seq);
+      CREATE INDEX IF NOT EXISTS idx_built_cells_seq_key ON built_cells (built_seq, cell_key);
 
       CREATE TABLE IF NOT EXISTS progress_snapshots (
         id SERIAL PRIMARY KEY,
@@ -151,24 +154,34 @@ export async function createDb({ dataDir }) {
       );
     `));
 
-    // Non-destructive one-time backfill for legacy built_cells using physical insertion order (ctid)
+    // Non-destructive batched backfill for legacy built_cells using physical insertion order (ctid)
     const missingSeqPg = await withDbRetry(() => pool.query('SELECT 1 FROM built_cells WHERE built_seq IS NULL LIMIT 1'));
     if (missingSeqPg.rowCount > 0) {
-      await withDbRetry(() => pool.query(`
-        WITH base AS (
-          SELECT COALESCE(MAX(built_seq), 0) AS max_seq FROM built_cells
-        ),
-        ordered AS (
-          SELECT b.cell_key, base.max_seq + ROW_NUMBER() OVER (ORDER BY b.ctid ASC) AS rn
-          FROM built_cells b
-          CROSS JOIN base
-          WHERE b.built_seq IS NULL
-        )
-        UPDATE built_cells tgt
-        SET built_seq = ordered.rn
-        FROM ordered
-        WHERE tgt.cell_key = ordered.cell_key
-      `));
+      const BACKFILL_CHUNK = 25000;
+      while (true) {
+        const upd = await withDbRetry(() => pool.query(`
+          WITH base AS (
+            SELECT COALESCE(MAX(built_seq), 0) AS max_seq FROM built_cells
+          ),
+          batch AS (
+            SELECT cell_key, ctid
+            FROM built_cells
+            WHERE built_seq IS NULL
+            ORDER BY ctid ASC
+            LIMIT $1
+          ),
+          ordered AS (
+            SELECT b.cell_key, base.max_seq + ROW_NUMBER() OVER (ORDER BY b.ctid ASC) AS rn
+            FROM batch b
+            CROSS JOIN base
+          )
+          UPDATE built_cells tgt
+          SET built_seq = ordered.rn
+          FROM ordered
+          WHERE tgt.cell_key = ordered.cell_key
+        `, [BACKFILL_CHUNK]));
+        if (!upd.rowCount || upd.rowCount < BACKFILL_CHUNK) break;
+      }
     }
 
     return {
@@ -182,15 +195,68 @@ export async function createDb({ dataDir }) {
         return res.rows[0] || undefined;
       },
       async run(sql, params = []) {
-        return pool.query(toPgSql(sql), params);
+        return withDbRetry(() => pool.query(toPgSql(sql), params), 3);
       },
       async listBuiltCellsOrdered() {
-        const res = await withDbRetry(() => pool.query(
-          `SELECT cell_key, px, pz, built_seq, built_at, builder
-           FROM built_cells
-           ORDER BY built_seq ASC NULLS LAST, ctid ASC`
-        ), 4);
-        return res.rows;
+        const PAGE_SIZE = 50000;
+        const allRows = [];
+        let hasCursor = false;
+        let lastSeq = 0;
+        let lastKey = 0;
+        while (true) {
+          const res = await withDbRetry(() => (hasCursor
+            ? pool.query(
+              `SELECT cell_key, px, pz, built_seq, built_at, builder
+               FROM built_cells
+               WHERE built_seq IS NOT NULL
+                 AND (built_seq > $1 OR (built_seq = $1 AND cell_key > $2))
+               ORDER BY built_seq ASC, cell_key ASC
+               LIMIT $3`,
+              [lastSeq, lastKey, PAGE_SIZE]
+            )
+            : pool.query(
+              `SELECT cell_key, px, pz, built_seq, built_at, builder
+               FROM built_cells
+               WHERE built_seq IS NOT NULL
+               ORDER BY built_seq ASC, cell_key ASC
+               LIMIT $1`,
+              [PAGE_SIZE]
+            )), 4);
+          if (res.rows.length === 0) break;
+          for (const row of res.rows) allRows.push(row);
+          if (res.rows.length < PAGE_SIZE) break;
+          const tail = res.rows[res.rows.length - 1];
+          lastSeq = Number(tail.built_seq);
+          lastKey = Number(tail.cell_key);
+          hasCursor = true;
+        }
+        let hasNullCursor = false;
+        let lastNullKey = 0;
+        while (true) {
+          const res = await withDbRetry(() => (hasNullCursor
+            ? pool.query(
+              `SELECT cell_key, px, pz, built_seq, built_at, builder
+               FROM built_cells
+               WHERE built_seq IS NULL AND cell_key > $1
+               ORDER BY cell_key ASC
+               LIMIT $2`,
+              [lastNullKey, PAGE_SIZE]
+            )
+            : pool.query(
+              `SELECT cell_key, px, pz, built_seq, built_at, builder
+               FROM built_cells
+               WHERE built_seq IS NULL
+               ORDER BY cell_key ASC
+               LIMIT $1`,
+              [PAGE_SIZE]
+            )), 4);
+          if (res.rows.length === 0) break;
+          for (const row of res.rows) allRows.push(row);
+          if (res.rows.length < PAGE_SIZE) break;
+          lastNullKey = Number(res.rows[res.rows.length - 1].cell_key);
+          hasNullCursor = true;
+        }
+        return allRows;
       },
       async insertBuiltCells(entries) {
         if (!entries.length) return;
@@ -212,16 +278,14 @@ export async function createDb({ dataDir }) {
             values.push(key, px, pz, builtSeq, builtAt, builder);
           }
           if (!values.length) continue;
-          await pool.query(
-            `INSERT INTO built_cells (cell_key, px, pz, built_seq, built_at, builder)
+          const sql = `INSERT INTO built_cells (cell_key, px, pz, built_seq, built_at, builder)
              VALUES ${placeholders.join(', ')}
-             ON CONFLICT (cell_key) DO NOTHING`,
-            values
-          );
+             ON CONFLICT (cell_key) DO NOTHING`;
+          await withDbRetry(() => pool.query(sql, values), 3);
         }
       },
       async upsertMemberHeartbeat(m) {
-        const res = await pool.query(
+        const res = await withDbRetry(() => pool.query(
           `INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
            VALUES ($1, 'Builder', $2, $3, $4, $5, $6, $7, $8, $9, $10)
            ON CONFLICT(name) DO UPDATE SET
@@ -236,11 +300,11 @@ export async function createDb({ dataDir }) {
              last_seen = excluded.last_seen
            RETURNING id`,
           [m.name, m.status, m.current_region, m.pos_x, m.pos_y, m.pos_z, m.detail, m.telemetryJson, m.total_built, m.last_seen]
-        );
+        ), 3);
         return res.rows[0]?.id ?? m.id;
       },
       async syncRegionSnapshot(r) {
-        await pool.query(
+        await withDbRetry(() => pool.query(
           `UPDATE regions
            SET placed_blocks = LEAST(total_blocks, $1),
                status = $2,
@@ -248,62 +312,66 @@ export async function createDb({ dataDir }) {
                updated_at = $4
            WHERE id = $5`,
           [Math.max(0, Number(r.placed_blocks) || 0), r.status, r.assignee || '', r.updated_at, r.id]
-        );
+        ), 3);
       },
       async insertActivityLog(entry) {
-        const res = await pool.query(
+        const res = await withDbRetry(() => pool.query(
           `INSERT INTO activity_logs (actor, action, region_id, detail, created_at)
            VALUES ($1, $2, $3, $4, $5) RETURNING id`,
           [entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at]
-        );
+        ), 3);
         return Number(res.rows[0]?.id || Date.now());
       },
       async insertSnapshot(s) {
-        await pool.query(
+        await withDbRetry(() => pool.query(
           `INSERT INTO progress_snapshots (ts, bpm, online, building, refilling, placed)
            VALUES ($1, $2, $3, $4, $5, $6)`,
           [s.ts, s.bpm, s.online, s.building, s.refilling, s.placed]
-        );
+        ), 3);
       },
       async getSnapshotsSince(sinceIso, limit = 1500) {
         const res = await withDbRetry(() => pool.query(
           `SELECT ts, bpm, online, building, refilling, placed
-           FROM progress_snapshots
-           WHERE ts >= $1
-           ORDER BY ts ASC
-           LIMIT $2`,
+           FROM (
+             SELECT ts, bpm, online, building, refilling, placed
+             FROM progress_snapshots
+             WHERE ts >= $1
+             ORDER BY ts DESC
+             LIMIT $2
+           ) sub
+           ORDER BY ts ASC`,
           [sinceIso, limit]
         ), 3);
         return res.rows;
       },
       async pruneSnapshots(beforeIso) {
-        await pool.query('DELETE FROM progress_snapshots WHERE ts < $1', [beforeIso]);
+        await withDbRetry(() => pool.query('DELETE FROM progress_snapshots WHERE ts < $1', [beforeIso]), 3);
       },
       async listWaypoints() {
         const res = await withDbRetry(() => pool.query('SELECT * FROM waypoints ORDER BY id ASC LIMIT 200'), 3);
         return res.rows;
       },
       async insertWaypoint(wp) {
-        const res = await pool.query(
+        const res = await withDbRetry(() => pool.query(
           `INSERT INTO waypoints (name, kind, x, y, z, note, created_by, created_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            RETURNING *`,
           [wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, wp.created_by, wp.created_at]
-        );
+        ), 3);
         return res.rows[0];
       },
       async updateWaypoint(id, wp) {
-        const res = await pool.query(
+        const res = await withDbRetry(() => pool.query(
           `UPDATE waypoints
            SET name = $1, kind = $2, x = $3, y = $4, z = $5, note = $6
            WHERE id = $7
            RETURNING *`,
           [wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, id]
-        );
+        ), 3);
         return res.rows[0] || null;
       },
       async deleteWaypoint(id) {
-        const res = await pool.query('DELETE FROM waypoints WHERE id = $1 RETURNING *', [id]);
+        const res = await withDbRetry(() => pool.query('DELETE FROM waypoints WHERE id = $1 RETURNING *', [id]), 3);
         return res.rows[0] || null;
       },
       async close() {
@@ -520,10 +588,14 @@ export async function createDb({ dataDir }) {
     async getSnapshotsSince(sinceIso, limit = 1500) {
       return sqlite.prepare(
         `SELECT ts, bpm, online, building, refilling, placed
-         FROM progress_snapshots
-         WHERE ts >= ?
-         ORDER BY ts ASC
-         LIMIT ?`
+         FROM (
+           SELECT ts, bpm, online, building, refilling, placed
+           FROM progress_snapshots
+           WHERE ts >= ?
+           ORDER BY ts DESC
+           LIMIT ?
+         ) sub
+         ORDER BY ts ASC`
       ).all(sinceIso, limit);
     },
     async pruneSnapshots(beforeIso) {

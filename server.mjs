@@ -1,9 +1,14 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { brotliCompress, brotliCompressSync, constants as zlibConstants, gzip, gzipSync } from 'node:zlib';
 import { createDb } from './db.mjs';
+
+const brotliCompressAsync = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3080);
@@ -17,14 +22,26 @@ const BOT_ONLINE_WINDOW_MS = 45000;
 const SSE_PING_INTERVAL_MS = 15000;
 const SSE_REPLAY_MAX_EVENTS = 180;
 const SSE_REPLAY_MAX_BYTES = 512 * 1024;
+const MAX_SSE_CLIENTS = 64;
+const MAX_HEARTBEAT_CELLS = 3000;
 const CELLS_LOG_MAX = 8000;
 const BODY_READ_TIMEOUT_MS = 15000;
 const SPEED_SAMPLE_INTERVAL_MS = 10000;
 const SPEED_HISTORY_MAX = 60;
 const SNAPSHOT_INTERVAL_MS = 60000;
 const SNAPSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
+const OFFLINE_BOT_PRUNE_MS = 24 * 60 * 60 * 1000;
+const HEALTH_DB_FORCE_THROTTLE_MS = 30_000;
 const DISCORD_WEBHOOK_URL = (process.env.DISCORD_WEBHOOK_URL || '').trim();
 const DISCORD_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+const MANAGER_PIN = (process.env.MANAGER_PIN || '').trim();
+const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
+const ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
 const PUBLIC_ROOT = path.resolve(PUBLIC_DIR) + path.sep;
 
 const db = await createDb({ dataDir: DATA_DIR });
@@ -94,9 +111,13 @@ let cellsVersion = 0;
 const recentCellsLog = [];
 let cachedFullCellsFlat = null;
 let cachedFullCellsFlatVersion = -1;
+let cachedFlatCellsJson = null;
+let cachedFlatCellsJsonVersion = -1;
+let cachedBootstrapFullResp = null;
 let cachedBuiltCellsFullResp = null;
 const replayEncodedCache = new Map();
 const REPLAY_CACHE_MAX = 12;
+let stateRevision = 0;
 let suppliesCache = [];
 let logsCache = [];
 let waypointsCache = [];
@@ -377,8 +398,34 @@ const botHistoryMap = new Map();
 const BOT_HISTORY_MAX = 60;
 let lastDbSnapshotMs = 0;
 let lastPruneMs = 0;
+let lastBotCachePruneMs = 0;
 const discordAlertCooldowns = new Map();
 const seenOnlineBotsForAlert = new Set();
+
+function pruneStaleBotCaches(nowMs = Date.now()) {
+  for (const name of botHistoryMap.keys()) {
+    const m = membersMap.get(name);
+    if (!m) {
+      botHistoryMap.delete(name);
+      continue;
+    }
+    const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    if (!isBotOnlineServer(m, nowMs) && (Number.isNaN(ts) || (nowMs - ts) > OFFLINE_BOT_PRUNE_MS)) {
+      botHistoryMap.delete(name);
+    }
+  }
+  for (const name of seenOnlineBotsForAlert) {
+    const m = membersMap.get(name);
+    if (!m) {
+      seenOnlineBotsForAlert.delete(name);
+      continue;
+    }
+    const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    if (!isBotOnlineServer(m, nowMs) && (Number.isNaN(ts) || (nowMs - ts) > OFFLINE_BOT_PRUNE_MS)) {
+      seenOnlineBotsForAlert.delete(name);
+    }
+  }
+}
 
 function sendDiscordWebhook(title, description, color = 0xa855f7) {
   if (!DISCORD_WEBHOOK_URL) return;
@@ -574,6 +621,11 @@ function recordSpeedSample() {
       db.pruneSnapshots(before).catch(() => {});
     }
   }
+  if (nowMs - lastBotCachePruneMs >= 15 * 60 * 1000) {
+    lastBotCachePruneMs = nowMs;
+    pruneStaleBotCaches(nowMs);
+  }
+  stateRevision++;
   checkDiscordFleetAlerts();
   pushSseEvent({
     type: 'speed',
@@ -584,7 +636,7 @@ function recordSpeedSample() {
 
 function getNormalizedMembers(nowMs = Date.now()) {
   return Array.from(membersMap.values())
-    .map((m) => (!isBotOnlineServer(m, nowMs) && m.status !== 'offline' ? { ...m, status: 'offline' } : m))
+    .map((m) => (!isBotOnlineServer(m, nowMs) && m.status !== 'offline' ? { ...m, status: 'offline', stale_offline: true } : m))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -614,6 +666,24 @@ function getFlatBuiltCells() {
   cachedFullCellsFlat = flat;
   cachedFullCellsFlatVersion = cellsVersion;
   return flat;
+}
+
+function getFlatBuiltCellsJson() {
+  if (cachedFlatCellsJson !== null && cachedFlatCellsJsonVersion === cellsVersion) {
+    return cachedFlatCellsJson;
+  }
+  cachedFlatCellsJson = JSON.stringify(getFlatBuiltCells());
+  cachedFlatCellsJsonVersion = cellsVersion;
+  return cachedFlatCellsJson;
+}
+
+function isKnownReplayBuilder(builderFilter) {
+  const norm = builderFilter ? String(builderFilter).trim().toLowerCase() : '';
+  if (!norm || norm === '__legacy__') return true;
+  for (let i = 1; i < builderDict.length; i++) {
+    if (builderDict[i].toLowerCase() === norm) return true;
+  }
+  return false;
 }
 
 function getOrAddBuilderIdx(name) {
@@ -834,9 +904,30 @@ const dirtyMembers = new Set();
 const dirtyRegions = new Set();
 const dirtyCells = new Map();
 const deletedMembersInFlight = new Set();
+const regionWriteRev = new Map();
 let flushInFlight = false;
+let flushInFlightPromise = null;
 let flushTimer = null;
 let shuttingDown = false;
+
+async function runWithConcurrency(taskFns, maxConcurrency = 2) {
+  if (taskFns.length === 0) return;
+  let nextIdx = 0;
+  let firstErr = null;
+  const workerCount = Math.min(maxConcurrency, taskFns.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIdx < taskFns.length) {
+      const idx = nextIdx++;
+      try {
+        await taskFns[idx]();
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (firstErr) throw firstErr;
+}
 
 function scheduleDbFlush(delayMs = 1200) {
   if (flushTimer || shuttingDown) return;
@@ -847,7 +938,7 @@ function scheduleDbFlush(delayMs = 1200) {
 }
 
 async function flushDirtyToDb() {
-  if (flushInFlight) return;
+  if (flushInFlight) return flushInFlightPromise;
   if (dirtyMembers.size === 0 && dirtyRegions.size === 0 && dirtyCells.size === 0) return;
   flushInFlight = true;
 
@@ -859,46 +950,93 @@ async function flushDirtyToDb() {
   dirtyCells.clear();
   const cellsBatch = cellsEntries.map(([, pt]) => pt);
 
-  try {
-    const ops = [];
-    for (const name of memberNames) {
-      const m = membersMap.get(name);
-      if (!m || deletedMembersInFlight.has(name)) continue;
-      const memberRef = m;
-      ops.push(
-        db.upsertMemberHeartbeat({
+  const failedMembers = [];
+  const failedRegions = [];
+  let cellsFailed = false;
+
+  const runPromise = (async () => {
+    try {
+      const taskFns = [];
+      for (const name of memberNames) {
+        const m = membersMap.get(name);
+        if (!m || deletedMembersInFlight.has(name)) continue;
+        const memberRef = m;
+        const memberSnap = {
           ...memberRef,
           telemetryJson: JSON.stringify(memberRef.telemetry || {}),
-        }).then((realId) => {
-          if (realId && membersMap.get(name) === memberRef && memberRef.id !== Number(realId)) {
-            memberRef.id = Number(realId);
+        };
+        taskFns.push(async () => {
+          if (deletedMembersInFlight.has(name) || membersMap.get(name) !== memberRef) return;
+          try {
+            const realId = await db.upsertMemberHeartbeat(memberSnap);
+            if (realId && membersMap.get(name) === memberRef && !deletedMembersInFlight.has(name) && memberRef.id !== Number(realId)) {
+              memberRef.id = Number(realId);
+            }
+          } catch (err) {
+            failedMembers.push(name);
+            throw err;
           }
-        })
-      );
+        });
+      }
+      for (const id of regionIds) {
+        const r = regionsMap.get(id);
+        if (!r) continue;
+        const revAtSnapshot = regionWriteRev.get(id) || 0;
+        const regionSnap = {
+          id: r.id,
+          placed_blocks: r.placed_blocks,
+          status: r.status,
+          assignee: r.assignee || '',
+          updated_at: r.updated_at,
+        };
+        taskFns.push(async () => {
+          if ((regionWriteRev.get(id) || 0) !== revAtSnapshot) return;
+          try {
+            await db.syncRegionSnapshot(regionSnap);
+          } catch (err) {
+            if ((regionWriteRev.get(id) || 0) === revAtSnapshot) {
+              failedRegions.push(id);
+            }
+            throw err;
+          }
+        });
+      }
+      if (cellsBatch.length > 0) {
+        taskFns.push(async () => {
+          try {
+            await db.insertBuiltCells(cellsBatch);
+          } catch (err) {
+            cellsFailed = true;
+            throw err;
+          }
+        });
+      }
+      await runWithConcurrency(taskFns, 2);
+    } catch (err) {
+      for (const n of failedMembers) {
+        if (membersMap.has(n) && !deletedMembersInFlight.has(n)) dirtyMembers.add(n);
+      }
+      for (const id of failedRegions) dirtyRegions.add(id);
+      if (cellsFailed) {
+        for (const [k, pt] of cellsEntries) {
+          if (!dirtyCells.has(k)) dirtyCells.set(k, pt);
+        }
+      }
+      console.error('Batched DB flush failed (re-queued):', err?.message || err);
+    } finally {
+      flushInFlight = false;
+      if (!shuttingDown && (dirtyMembers.size > 0 || dirtyRegions.size > 0 || dirtyCells.size > 0)) {
+        scheduleDbFlush(1500);
+      }
     }
-    for (const id of regionIds) {
-      const r = regionsMap.get(id);
-      if (!r) continue;
-      ops.push(db.syncRegionSnapshot(r));
-    }
-    if (cellsBatch.length > 0) {
-      ops.push(db.insertBuiltCells(cellsBatch));
-    }
-    await Promise.all(ops);
-  } catch (err) {
-    for (const n of memberNames) {
-      if (membersMap.has(n) && !deletedMembersInFlight.has(n)) dirtyMembers.add(n);
-    }
-    for (const id of regionIds) dirtyRegions.add(id);
-    for (const [k, pt] of cellsEntries) {
-      if (!dirtyCells.has(k)) dirtyCells.set(k, pt);
-    }
-    console.error('Batched DB flush failed (re-queued):', err?.message || err);
+  })();
+
+  flushInFlightPromise = runPromise;
+  try {
+    await runPromise;
   } finally {
-    deletedMembersInFlight.clear();
-    flushInFlight = false;
-    if (!shuttingDown && (dirtyMembers.size > 0 || dirtyRegions.size > 0 || dirtyCells.size > 0)) {
-      scheduleDbFlush(1500);
+    if (flushInFlightPromise === runPromise) {
+      flushInFlightPromise = null;
     }
   }
 }
@@ -920,16 +1058,28 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
       clearTimeout(pendingPatchTimer);
       pendingPatchTimer = null;
     }
-    const hardExit = setTimeout(() => process.exit(0), 5000);
+    const hardExit = setTimeout(() => process.exit(0), 12000);
     hardExit.unref();
     try {
       for (const res of sseClients) {
         try { res.end(); } catch {}
+        try { res.destroy(); } catch {}
       }
       sseClients.clear();
-      await new Promise((resolve) => server.close(() => resolve()));
-      while (flushInFlight) {
-        await new Promise((r) => setTimeout(r, 40));
+      const closePromise = new Promise((resolve) => server.close(() => resolve()));
+      if (typeof server.closeIdleConnections === 'function') {
+        try { server.closeIdleConnections(); } catch {}
+      }
+      while (flushInFlight && flushInFlightPromise) {
+        await flushInFlightPromise;
+      }
+      await flushDirtyToDb();
+      await Promise.race([
+        closePromise,
+        new Promise((r) => setTimeout(r, 3000)),
+      ]);
+      while (flushInFlight && flushInFlightPromise) {
+        await flushInFlightPromise;
       }
       await flushDirtyToDb();
       if (typeof db.close === 'function') await db.close();
@@ -1076,12 +1226,80 @@ function broadcastSync(reason = 'update', extra = null) {
   });
 }
 
-// ==================== HTTP COMPRESSION (BROTLI + GZIP) & STATIC CACHE ====================
+// ==================== HTTP COMPRESSION (BROTLI + GZIP), AUTH, CORS & STATIC CACHE ====================
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'same-origin',
+  'X-Frame-Options': 'DENY',
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
 };
+
+function safeSecretEqual(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = createHash('sha256').update(String(provided), 'utf8').digest();
+  const b = createHash('sha256').update(String(expected), 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
+
+function extractAuthToken(req, headerName) {
+  const direct = req.headers[headerName];
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const auth = req.headers['authorization'];
+  if (typeof auth === 'string') {
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    if (m && m[1].trim()) return m[1].trim();
+  }
+  return '';
+}
+
+function requireManagerAuth(req, res) {
+  if (!MANAGER_PIN) return true;
+  const provided = extractAuthToken(req, 'x-manager-pin');
+  if (safeSecretEqual(provided, MANAGER_PIN)) return true;
+  sendJson(res, 401, { error: 'Unauthorized: valid manager PIN required' }, req);
+  return false;
+}
+
+function requireBotAuth(req, res) {
+  if (!BOT_TOKEN) return true;
+  const provided = extractAuthToken(req, 'x-bot-token');
+  if (safeSecretEqual(provided, BOT_TOKEN)) return true;
+  sendJson(res, 401, { error: 'Unauthorized: valid bot token required' }, req);
+  return false;
+}
+
+function getCorsHeaders(req) {
+  if (!req) return {};
+  const originRaw = req.headers['origin'];
+  if (!originRaw || typeof originRaw !== 'string') return {};
+  const origin = originRaw.trim().replace(/\/+$/, '');
+  if (!origin) return {};
+  if (ALLOWED_ORIGINS.has(origin)) {
+    return { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' };
+  }
+  try {
+    const parsed = new URL(origin);
+    const reqHost = String(req.headers.host || '').trim().toLowerCase();
+    if (reqHost && parsed.host.toLowerCase() === reqHost) {
+      return { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' };
+    }
+  } catch {}
+  return {};
+}
+
+function withVaryHeader(headers, extra) {
+  const parts = [];
+  if (headers.Vary) {
+    for (const v of String(headers.Vary).split(',')) {
+      const t = v.trim();
+      if (t && !parts.includes(t)) parts.push(t);
+    }
+  }
+  if (extra && !parts.includes(extra)) parts.push(extra);
+  if (parts.length > 0) headers.Vary = parts.join(', ');
+  return headers;
+}
 
 function safeDecodeSegment(seg) {
   try {
@@ -1091,45 +1309,56 @@ function safeDecodeSegment(seg) {
   }
 }
 
-function encodeJsonCached(data) {
-  const raw = Buffer.from(JSON.stringify(data), 'utf8');
+async function encodeBufferCachedAsync(raw, meta = {}) {
   const compressible = raw.length > 512;
   const brQuality = raw.length > 32768 ? 2 : 4;
   const gzLevel = raw.length > 32768 ? 1 : 4;
-  const br = compressible
-    ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality } })
-    : null;
-  const gz = compressible ? gzipSync(raw, { level: gzLevel }) : null;
-  return { version: cellsVersion, raw, br, gz };
+  const [br, gz] = compressible
+    ? await Promise.all([
+      brotliCompressAsync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality } }),
+      gzipAsync(raw, { level: gzLevel }),
+    ])
+    : [null, null];
+  return { version: cellsVersion, ...meta, raw, br, gz };
+}
+
+async function encodeJsonCachedAsync(data, meta = {}) {
+  const raw = Buffer.from(JSON.stringify(data), 'utf8');
+  return encodeBufferCachedAsync(raw, meta);
 }
 
 function sendPreencoded(res, status, entry, req = null) {
+  if (res.destroyed || res.writableEnded) return;
   const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
+  const cors = getCorsHeaders(req);
   const baseHeaders = {
     ...SECURITY_HEADERS,
+    ...cors,
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
   };
   if (entry.br && acceptEnc.includes('br')) {
-    res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': entry.br.length, Vary: 'Accept-Encoding' });
+    const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': entry.br.length }, 'Accept-Encoding');
+    res.writeHead(status, h);
     return res.end(entry.br);
   }
   if (entry.gz && acceptEnc.includes('gzip')) {
-    res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': entry.gz.length, Vary: 'Accept-Encoding' });
+    const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': entry.gz.length }, 'Accept-Encoding');
+    res.writeHead(status, h);
     return res.end(entry.gz);
   }
   res.writeHead(status, { ...baseHeaders, 'Content-Length': entry.raw.length });
   res.end(entry.raw);
 }
 
-function sendJson(res, status, data, req = null) {
-  const bodyBuf = Buffer.from(JSON.stringify(data), 'utf8');
+async function sendRawJsonBuf(res, status, bodyBuf, req = null) {
+  if (res.destroyed || res.writableEnded) return;
   const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
+  const cors = getCorsHeaders(req);
   const baseHeaders = {
     ...SECURITY_HEADERS,
+    ...cors,
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
   };
 
@@ -1137,20 +1366,42 @@ function sendJson(res, status, data, req = null) {
     const brQuality = bodyBuf.length > 32768 ? 2 : 4;
     const gzLevel = bodyBuf.length > 32768 ? 1 : 4;
     if (acceptEnc.includes('br')) {
-      const br = brotliCompressSync(bodyBuf, {
+      const br = await brotliCompressAsync(bodyBuf, {
         params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality },
       });
-      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': br.length, Vary: 'Accept-Encoding' });
+      if (res.destroyed || res.writableEnded) return;
+      const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': br.length }, 'Accept-Encoding');
+      res.writeHead(status, h);
       return res.end(br);
     }
     if (acceptEnc.includes('gzip')) {
-      const gz = gzipSync(bodyBuf, { level: gzLevel });
-      res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': gz.length, Vary: 'Accept-Encoding' });
+      const gz = await gzipAsync(bodyBuf, { level: gzLevel });
+      if (res.destroyed || res.writableEnded) return;
+      const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': gz.length }, 'Accept-Encoding');
+      res.writeHead(status, h);
       return res.end(gz);
     }
   }
   res.writeHead(status, { ...baseHeaders, 'Content-Length': bodyBuf.length });
   res.end(bodyBuf);
+}
+
+function sendJson(res, status, data, req = null) {
+  if (res.destroyed || res.writableEnded) return;
+  const bodyBuf = Buffer.from(JSON.stringify(data), 'utf8');
+  if (bodyBuf.length <= 512) {
+    const cors = getCorsHeaders(req);
+    res.writeHead(status, {
+      ...SECURITY_HEADERS,
+      ...cors,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': bodyBuf.length,
+    });
+    res.end(bodyBuf);
+    return;
+  }
+  return sendRawJsonBuf(res, status, bodyBuf, req);
 }
 
 function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
@@ -1334,6 +1585,7 @@ function serveStatic(req, res, pathname) {
 }
 
 let lastDbPingAt = 0;
+let lastDbPingOk = true;
 
 const server = http.createServer(async (req, res) => {
   let url;
@@ -1347,22 +1599,30 @@ const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
 
   if (method === 'OPTIONS') {
+    const cors = getCorsHeaders(req);
     res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
+      ...SECURITY_HEADERS,
+      ...cors,
       'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Manager-Pin, X-Bot-Token',
     });
     return res.end();
   }
 
   if (pathname === '/health' && (method === 'GET' || method === 'HEAD')) {
     const now = Date.now();
-    let dbOk = true;
-    if (now - lastDbPingAt >= 3600_000 || url.searchParams.get('db') === '1') {
+    const forceDb = url.searchParams.get('db') === '1';
+    const needDbPing = (now - lastDbPingAt >= 3600_000) || (forceDb && (now - lastDbPingAt >= HEALTH_DB_FORCE_THROTTLE_MS));
+    let dbOk = lastDbPingOk;
+    if (needDbPing) {
       try {
         await db.get('SELECT 1 AS ok');
         lastDbPingAt = now;
+        lastDbPingOk = true;
+        dbOk = true;
       } catch (e) {
+        lastDbPingAt = now;
+        lastDbPingOk = false;
         dbOk = false;
         console.error('Health DB ping error:', e?.message || e);
       }
@@ -1401,12 +1661,22 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (method === 'GET' && pathname === '/api/events') {
+      if (sseClients.size >= MAX_SSE_CLIENTS) {
+        for (const client of sseClients) {
+          if (client.destroyed || client.writableEnded) sseClients.delete(client);
+        }
+        if (sseClients.size >= MAX_SSE_CLIENTS) {
+          return sendJson(res, 503, { error: 'Too many active SSE clients' }, req);
+        }
+      }
+      const cors = getCorsHeaders(req);
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        ...cors,
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
-        'Access-Control-Allow-Origin': '*',
       });
       res.flushHeaders?.();
       res.write('retry: 3000\n');
@@ -1439,7 +1709,31 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/bootstrap') {
-      const cellsPayload = getBuiltCellsPayload(url.searchParams.get('cells_since'));
+      const sinceRaw = url.searchParams.get('cells_since');
+      const cellsPayload = getBuiltCellsPayload(sinceRaw);
+      if (cellsPayload.cells_mode === 'full') {
+        const nowMs = Date.now();
+        if (
+          !cachedBootstrapFullResp
+          || cachedBootstrapFullResp.version !== cellsVersion
+          || cachedBootstrapFullResp.stateRev !== stateRevision
+          || (nowMs - cachedBootstrapFullResp.cachedAt) > 2000
+        ) {
+          const headObj = {
+            ...getMemoryState(),
+            event_id: sseEventId,
+            cells_mode: 'full',
+            cells_version: cellsVersion,
+          };
+          const headJson = JSON.stringify(headObj);
+          const raw = Buffer.from(`${headJson.slice(0, -1)},"cells_flat":${getFlatBuiltCellsJson()}}`, 'utf8');
+          cachedBootstrapFullResp = await encodeBufferCachedAsync(raw, {
+            stateRev: stateRevision,
+            cachedAt: nowMs,
+          });
+        }
+        return sendPreencoded(res, 200, cachedBootstrapFullResp, req);
+      }
       return sendJson(res, 200, {
         ...getMemoryState(),
         event_id: sseEventId,
@@ -1462,8 +1756,12 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname.startsWith('/api/bot/') && pathname.endsWith('/history')) {
       const rawName = pathname.slice('/api/bot/'.length, -'/history'.length);
       const botName = safeDecodeSegment(rawName);
-      if (!botName) return sendJson(res, 400, { error: 'Invalid bot name' });
-      const member = membersMap.get(botName) || null;
+      if (!botName) return sendJson(res, 400, { error: 'Invalid bot name' }, req);
+      const rawMember = membersMap.get(botName) || null;
+      const online = rawMember ? isBotOnlineServer(rawMember) : false;
+      const member = rawMember && !online && rawMember.status !== 'offline'
+        ? { ...rawMember, status: 'offline', stale_offline: true }
+        : rawMember;
       const samples = botHistoryMap.get(botName) || [];
       let sumBpm = 0;
       let peakBpm = 0;
@@ -1473,7 +1771,7 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, {
         name: botName,
-        online: member ? isBotOnlineServer(member) : false,
+        online,
         member,
         samples,
         stats: {
@@ -1508,6 +1806,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/waypoints') {
+      if (!requireManagerAuth(req, res)) return;
       const body = await readJsonBody(req);
       const name = String(body.name || '').trim().slice(0, 48);
       const validKinds = new Set(['stash', 'echest', 'landing', 'note']);
@@ -1520,16 +1819,16 @@ const server = http.createServer(async (req, res) => {
       const note = String(body.note || '').trim().slice(0, 160);
       const createdBy = String(body.created_by || 'Manager').trim().slice(0, 48);
       if (!name || !Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(y)) {
-        return sendJson(res, 400, { error: 'Name and valid X/Z coordinates are required' });
+        return sendJson(res, 400, { error: 'Name and valid X/Z coordinates are required' }, req);
       }
       if (waypointsCache.length >= 200) {
-        return sendJson(res, 400, { error: 'Đã đạt giới hạn 200 điểm ghim' });
+        return sendJson(res, 400, { error: 'Đã đạt giới hạn 200 điểm ghim' }, req);
       }
       const rx = Math.round(x);
       const ry = Math.max(-64, Math.min(384, Math.round(y)));
       const rz = Math.round(z);
       if (Math.abs(rx) > 30000000 || Math.abs(rz) > 30000000) {
-        return sendJson(res, 400, { error: 'Coordinates out of range' });
+        return sendJson(res, 400, { error: 'Coordinates out of range' }, req);
       }
       const saved = await db.insertWaypoint({
         name, kind, x: rx, y: ry, z: rz, note, created_by: createdBy, created_at: nowIso(),
@@ -1546,16 +1845,18 @@ const server = http.createServer(async (req, res) => {
         created_at: saved.created_at,
       };
       waypointsCache.push(wp);
+      stateRevision++;
       await addLog(createdBy, 'WAYPOINT_ADD', detectRegionFast(rx, rz), `Ghim ${name} (${rx}, ${ry}, ${rz})`);
       broadcastSync('waypoint', { waypoints: waypointsCache });
-      return sendJson(res, 200, { ok: true, waypoint: wp });
+      return sendJson(res, 200, { ok: true, waypoint: wp }, req);
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/waypoints/')) {
+      if (!requireManagerAuth(req, res)) return;
       const id = Number(pathname.slice('/api/waypoints/'.length));
-      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid waypoint id' });
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid waypoint id' }, req);
       const existing = waypointsCache.find((w) => w.id === id);
-      if (!existing) return sendJson(res, 404, { error: 'Waypoint not found' });
+      if (!existing) return sendJson(res, 404, { error: 'Waypoint not found' }, req);
       const body = await readJsonBody(req);
       const name = body.name !== undefined ? String(body.name || '').trim().slice(0, 48) : existing.name;
       const validKinds = new Set(['stash', 'echest', 'landing', 'note']);
@@ -1567,16 +1868,16 @@ const server = http.createServer(async (req, res) => {
       const z = body.z !== undefined ? Number(body.z) : existing.z;
       const note = body.note !== undefined ? String(body.note || '').trim().slice(0, 160) : existing.note;
       if (!name || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-        return sendJson(res, 400, { error: 'Name and valid X/Y/Z coordinates are required' });
+        return sendJson(res, 400, { error: 'Name and valid X/Y/Z coordinates are required' }, req);
       }
       const rx = Math.round(x);
       const ry = Math.max(-64, Math.min(384, Math.round(y)));
       const rz = Math.round(z);
       if (Math.abs(rx) > 30000000 || Math.abs(rz) > 30000000) {
-        return sendJson(res, 400, { error: 'Coordinates out of range' });
+        return sendJson(res, 400, { error: 'Coordinates out of range' }, req);
       }
       const saved = await db.updateWaypoint(id, { name, kind, x: rx, y: ry, z: rz, note });
-      if (!saved) return sendJson(res, 404, { error: 'Waypoint not found' });
+      if (!saved) return sendJson(res, 404, { error: 'Waypoint not found' }, req);
       const updated = {
         id: Number(saved.id),
         name: saved.name,
@@ -1589,28 +1890,36 @@ const server = http.createServer(async (req, res) => {
         created_at: saved.created_at || existing.created_at,
       };
       waypointsCache = waypointsCache.map((w) => (w.id === id ? updated : w));
+      stateRevision++;
       await addLog('Manager', 'WAYPOINT_EDIT', detectRegionFast(rx, rz), `Sửa ghim ${name} (${rx}, ${ry}, ${rz})`);
       broadcastSync('waypoint', { waypoints: waypointsCache });
-      return sendJson(res, 200, { ok: true, waypoint: updated });
+      return sendJson(res, 200, { ok: true, waypoint: updated }, req);
     }
 
     if (method === 'DELETE' && pathname.startsWith('/api/waypoints/')) {
+      if (!requireManagerAuth(req, res)) return;
       const id = Number(pathname.slice('/api/waypoints/'.length));
-      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid waypoint id' });
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid waypoint id' }, req);
       const deleted = await db.deleteWaypoint(id);
       waypointsCache = waypointsCache.filter((w) => w.id !== id);
+      stateRevision++;
       if (deleted) {
         await addLog('Manager', 'WAYPOINT_DEL', '', `Gỡ ghim ${deleted.name}`);
         broadcastSync('waypoint', { waypoints: waypointsCache });
       }
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true }, req);
     }
 
     if (method === 'GET' && pathname === '/api/export') {
       const format = (url.searchParams.get('format') || 'json').toLowerCase();
       const stamp = nowIso().slice(0, 19).replace(/[:T]/g, '-');
       if (format === 'csv') {
-        const csvEsc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        const csvEsc = (v) => {
+          if (typeof v === 'number') return `"${v}"`;
+          let s = String(v ?? '');
+          if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+          return `"${s.replace(/"/g, '""')}"`;
+        };
         const header = ['id', 'status', 'placed_blocks', 'total_blocks', 'percent', 'obsidian', 'crying_obsidian', 'assignee', 'center_x', 'y', 'center_z', 'note', 'updated_at'];
         const rows = regionsList.map((r) => [
           r.id,
@@ -1663,7 +1972,7 @@ const server = http.createServer(async (req, res) => {
       const cellsPayload = getBuiltCellsPayload(sinceRaw);
       if (cellsPayload.cells_mode === 'full') {
         if (!cachedBuiltCellsFullResp || cachedBuiltCellsFullResp.version !== cellsVersion) {
-          cachedBuiltCellsFullResp = encodeJsonCached({
+          cachedBuiltCellsFullResp = await encodeJsonCachedAsync({
             cells: Array.from(builtCellMap.values()),
             ...cellsPayload,
           });
@@ -1676,6 +1985,9 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/replay') {
       const builderFilter = (url.searchParams.get('builder') || '').trim();
       const onlyTimed = url.searchParams.get('timed') === '1';
+      if (!isKnownReplayBuilder(builderFilter)) {
+        return sendJson(res, 200, buildReplayResponse(builderFilter, onlyTimed), req);
+      }
       const cacheKey = `${builderFilter.toLowerCase()}\0${onlyTimed ? '1' : '0'}`;
       let entry = replayEncodedCache.get(cacheKey);
       if (!entry || entry.version !== cellsVersion) {
@@ -1683,25 +1995,33 @@ const server = http.createServer(async (req, res) => {
           const firstKey = replayEncodedCache.keys().next().value;
           if (firstKey !== undefined) replayEncodedCache.delete(firstKey);
         }
-        entry = encodeJsonCached(buildReplayResponse(builderFilter, onlyTimed));
+        entry = await encodeJsonCachedAsync(buildReplayResponse(builderFilter, onlyTimed));
         replayEncodedCache.set(cacheKey, entry);
       }
       return sendPreencoded(res, 200, entry, req);
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
+      if (!requireManagerAuth(req, res)) return;
       const decodedId = safeDecodeSegment(pathname.slice('/api/regions/'.length));
-      if (!decodedId) return sendJson(res, 400, { error: 'Invalid region id' });
+      if (!decodedId) return sendJson(res, 400, { error: 'Invalid region id' }, req);
       const id = decodedId.toUpperCase();
       const existing = regionsMap.get(id);
-      if (!existing) return sendJson(res, 404, { error: 'Region not found' });
+      if (!existing) return sendJson(res, 404, { error: 'Region not found' }, req);
 
       const body = await readJsonBody(req);
+      // Invalidate any queued/in-flight heartbeat flush for this region and wait for active flush to finish
+      regionWriteRev.set(id, (regionWriteRev.get(id) || 0) + 1);
+      dirtyRegions.delete(id);
+      while (flushInFlight && flushInFlightPromise) {
+        await flushInFlightPromise;
+      }
+
       const validStatuses = new Set(['todo', 'in_progress', 'review', 'done']);
       const nextStatus = validStatuses.has(body.status) ? body.status : existing.status;
       const nextAssignee = body.assignee !== undefined ? String(body.assignee).trim().slice(0, 64) : existing.assignee;
       let nextPlaced = existing.placed_blocks;
-      if (body.placed_blocks !== undefined) {
+      if (body.placed_blocks !== undefined && body.placed_blocks !== null && body.placed_blocks !== '') {
         const parsedPlaced = Number(body.placed_blocks);
         if (Number.isFinite(parsedPlaced)) {
           nextPlaced = Math.max(0, Math.min(existing.total_blocks, Math.round(parsedPlaced)));
@@ -1725,7 +2045,9 @@ const server = http.createServer(async (req, res) => {
       existing.placed_blocks = nextPlaced;
       existing.note = nextNote;
       existing.updated_at = ts;
+      regionWriteRev.set(id, (regionWriteRev.get(id) || 0) + 1);
       dirtyRegions.delete(id);
+      stateRevision++;
 
       await db.run(`
         UPDATE regions
@@ -1742,16 +2064,17 @@ const server = http.createServer(async (req, res) => {
       }
 
       broadcastSync('region', { region: existing, summary: computeSummary() });
-      return sendJson(res, 200, { ok: true, region: existing });
+      return sendJson(res, 200, { ok: true, region: existing }, req);
     }
 
     if (method === 'POST' && pathname === '/api/members') {
+      if (!requireManagerAuth(req, res)) return;
       const body = await readJsonBody(req);
-      const name = String(body.name || '').trim();
-      if (!name) return sendJson(res, 400, { error: 'Member name is required' });
-      const role = String(body.role || 'Builder').trim();
-      const status = String(body.status || 'online').trim();
-      const currentRegion = String(body.current_region || '').trim();
+      const name = String(body.name || '').trim().slice(0, 64);
+      if (!name) return sendJson(res, 400, { error: 'Member name is required' }, req);
+      const role = String(body.role || 'Builder').trim().slice(0, 32) || 'Builder';
+      const status = String(body.status || 'online').trim().slice(0, 32) || 'online';
+      const currentRegion = String(body.current_region || '').trim().toUpperCase().slice(0, 16);
       const ts = nowIso();
 
       await db.run(`
@@ -1782,14 +2105,16 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      stateRevision++;
       await addLog(name, 'MEMBER_JOIN', currentRegion, `Vai trò: ${role}`);
       broadcastSync('member');
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true }, req);
     }
 
     if (method === 'DELETE' && pathname.startsWith('/api/members/')) {
+      if (!requireManagerAuth(req, res)) return;
       const id = Number(pathname.slice('/api/members/'.length));
-      if (!Number.isInteger(id) || id === 0) return sendJson(res, 400, { error: 'Invalid member id' });
+      if (!Number.isInteger(id) || id === 0) return sendJson(res, 400, { error: 'Invalid member id' }, req);
 
       let targetName = null;
       for (const m of membersMap.values()) {
@@ -1798,19 +2123,38 @@ const server = http.createServer(async (req, res) => {
           break;
         }
       }
+      const guardedNames = new Set();
       if (targetName) {
+        guardedNames.add(targetName);
+        deletedMembersInFlight.add(targetName);
         membersMap.delete(targetName);
         dirtyMembers.delete(targetName);
-        if (flushInFlight) deletedMembersInFlight.add(targetName);
       }
-      if (id > 0) {
-        const existing = await db.get('SELECT name FROM members WHERE id = ?', [id]);
-        if (existing) {
-          targetName = targetName || existing.name;
-          membersMap.delete(existing.name);
-          dirtyMembers.delete(existing.name);
-          if (flushInFlight) deletedMembersInFlight.add(existing.name);
-          await db.run('DELETE FROM members WHERE id = ?', [id]);
+      try {
+        while (flushInFlight && flushInFlightPromise) {
+          await flushInFlightPromise;
+        }
+        if (id > 0) {
+          const existing = await db.get('SELECT name FROM members WHERE id = ?', [id]);
+          if (existing) {
+            targetName = targetName || existing.name;
+            guardedNames.add(existing.name);
+            deletedMembersInFlight.add(existing.name);
+            membersMap.delete(existing.name);
+            dirtyMembers.delete(existing.name);
+            await db.run('DELETE FROM members WHERE id = ?', [id]);
+          }
+        }
+        if (targetName) {
+          membersMap.delete(targetName);
+          dirtyMembers.delete(targetName);
+          if (id < 0) {
+            await db.run('DELETE FROM members WHERE name = ?', [targetName]);
+          }
+        }
+      } finally {
+        for (const n of guardedNames) {
+          deletedMembersInFlight.delete(n);
         }
       }
       if (targetName) {
@@ -1819,20 +2163,22 @@ const server = http.createServer(async (req, res) => {
         for (const k of discordAlertCooldowns.keys()) {
           if (k.startsWith(`${targetName}:`)) discordAlertCooldowns.delete(k);
         }
+        stateRevision++;
         await addLog('Manager', 'MEMBER_REMOVE', '', `Xóa thành viên ${targetName}`);
         broadcastSync('member');
       }
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true }, req);
     }
 
     if (method === 'POST' && pathname === '/api/supplies') {
+      if (!requireManagerAuth(req, res)) return;
       const body = await readJsonBody(req);
-      const regionId = String(body.region_id || '').trim().toUpperCase();
-      const requester = String(body.requester || '').trim();
-      const itemType = String(body.item_type || 'obsidian_shulker').trim();
-      const quantity = Math.max(1, Number(body.quantity) || 1);
-      const note = String(body.note || '').trim();
-      if (!regionId || !requester) return sendJson(res, 400, { error: 'region_id and requester are required' });
+      const regionId = String(body.region_id || '').trim().toUpperCase().slice(0, 16);
+      const requester = String(body.requester || '').trim().slice(0, 64);
+      const itemType = String(body.item_type || 'obsidian_shulker').trim().slice(0, 48) || 'obsidian_shulker';
+      const quantity = Math.max(1, Math.min(100000, Math.floor(Number(body.quantity) || 1)));
+      const note = String(body.note || '').trim().slice(0, 240);
+      if (!regionId || !requester) return sendJson(res, 400, { error: 'region_id and requester are required' }, req);
 
       await db.run(`
         INSERT INTO supply_requests (region_id, requester, item_type, quantity, status, note, created_at)
@@ -1840,40 +2186,46 @@ const server = http.createServer(async (req, res) => {
       `, [regionId, requester, itemType, quantity, note, nowIso()]);
 
       suppliesCache = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
+      stateRevision++;
       await addLog(requester, 'SUPPLY_REQ', regionId, `Yêu cầu ${quantity}× ${itemType}${note ? ` (${note})` : ''}`);
       broadcastSync('supply');
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true }, req);
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/supplies/')) {
+      if (!requireManagerAuth(req, res)) return;
       const id = Number(pathname.slice('/api/supplies/'.length));
-      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid supply id' });
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid supply id' }, req);
       const body = await readJsonBody(req);
       const status = body.status === 'fulfilled' ? 'fulfilled' : 'pending';
       const existing = await db.get('SELECT * FROM supply_requests WHERE id = ?', [id]);
-      if (!existing) return sendJson(res, 404, { error: 'Supply request not found' });
+      if (!existing) return sendJson(res, 404, { error: 'Supply request not found' }, req);
 
       await db.run('UPDATE supply_requests SET status = ? WHERE id = ?', [status, id]);
       suppliesCache = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
-      await addLog(String(body.actor || 'Logistics'), 'SUPPLY_STATUS', existing.region_id, `${existing.item_type} → ${status}`);
+      stateRevision++;
+      await addLog(String(body.actor || 'Logistics').trim().slice(0, 64), 'SUPPLY_STATUS', existing.region_id, `${existing.item_type} → ${status}`);
       broadcastSync('supply');
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true }, req);
     }
 
     if (method === 'DELETE' && pathname.startsWith('/api/supplies/')) {
+      if (!requireManagerAuth(req, res)) return;
       const id = Number(pathname.slice('/api/supplies/'.length));
-      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid supply id' });
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid supply id' }, req);
       await db.run('DELETE FROM supply_requests WHERE id = ?', [id]);
       suppliesCache = await db.all('SELECT * FROM supply_requests ORDER BY status ASC, id DESC LIMIT 100');
+      stateRevision++;
       broadcastSync('supply');
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true }, req);
     }
 
     // Real-time bot/account heartbeat endpoint (RAM-first + 100ms SSE patch + batched DB persistence)
     if (method === 'POST' && pathname === '/api/bot/heartbeat') {
+      if (!requireBotAuth(req, res)) return;
       const body = await readJsonBody(req);
       const name = String(body.name || '').trim().slice(0, 64);
-      if (!name) return sendJson(res, 400, { error: 'Bot/player name required' });
+      if (!name) return sendJson(res, 400, { error: 'Bot/player name required' }, req);
 
       const sessionId = String(body.session_id || '').trim().slice(0, 64);
       const seq = Number.isInteger(Number(body.seq)) ? Number(body.seq) : 0;
@@ -1881,7 +2233,7 @@ const server = http.createServer(async (req, res) => {
       const y = body.y !== undefined && Number.isFinite(Number(body.y)) ? Math.round(Number(body.y)) : null;
       const z = body.z !== undefined && Number.isFinite(Number(body.z)) ? Math.round(Number(body.z)) : null;
 
-      let posRegionId = String(body.region_id || '').trim().toUpperCase();
+      let posRegionId = String(body.region_id || '').trim().toUpperCase().slice(0, 16);
       if (!posRegionId && x !== null && z !== null) {
         posRegionId = detectRegionFast(x, z);
       }
@@ -1924,7 +2276,7 @@ const server = http.createServer(async (req, res) => {
             deduped: true,
             detected_region: placedRegionId || posRegionId,
             server_time: nowIso(),
-          });
+          }, req);
         }
         delta = rawDelta;
       }
@@ -1936,14 +2288,16 @@ const server = http.createServer(async (req, res) => {
           deduped: true,
           detected_region: placedRegionId || posRegionId,
           server_time: nowIso(),
-        });
+        }, req);
       }
       advanceSessionSeq(sessionId, seq);
       const ts = nowIso();
 
       const newPairs = [];
       if (Array.isArray(body.cells) && body.cells.length > 0) {
-        for (const pair of body.cells) {
+        const cellLimit = Math.min(body.cells.length, MAX_HEARTBEAT_CELLS);
+        for (let ci = 0; ci < cellLimit; ci++) {
+          const pair = body.cells[ci];
           if (!Array.isArray(pair) || pair.length < 2) continue;
           const px = Number(pair[0]);
           const pz = Number(pair[1]);
@@ -1957,9 +2311,12 @@ const server = http.createServer(async (req, res) => {
       }
 
       const memberRegionToSave = (botStatus === 'refilling' && delta === 0) ? '' : (placedRegionId || posRegionId);
-      const regionToUpdate = delta > 0 ? placedRegionId : (botStatus === 'building' ? posRegionId : '');
+      const regionToUpdate = (staleSeq && delta === 0)
+        ? ''
+        : (delta > 0 ? placedRegionId : (botStatus === 'building' ? posRegionId : ''));
 
       let member = membersMap.get(name);
+      let memberMutated = false;
       if (!member) {
         member = {
           id: nextTempMemberId--,
@@ -1976,6 +2333,7 @@ const server = http.createServer(async (req, res) => {
           last_seen: ts,
         };
         membersMap.set(name, member);
+        memberMutated = true;
       } else {
         if (!staleSeq) {
           member.status = botStatus;
@@ -1986,17 +2344,27 @@ const server = http.createServer(async (req, res) => {
           if (detail) member.detail = detail;
           if (telemetryObj && Object.keys(telemetryObj).length > 0) member.telemetry = telemetryObj;
           member.last_seen = ts;
+          memberMutated = true;
         }
-        member.total_built += delta;
+        if (delta > 0) {
+          member.total_built += delta;
+          memberMutated = true;
+        }
       }
-      dirtyMembers.add(name);
+      if (memberMutated) {
+        dirtyMembers.add(name);
+      }
 
       let regionProgress = null;
       if (regionToUpdate) {
         const reg = regionsMap.get(regionToUpdate);
         if (reg) {
-          if (body.placed_blocks !== undefined) {
-            reg.placed_blocks = Math.min(reg.total_blocks, Math.max(0, Number(body.placed_blocks) || 0));
+          const hasValidPlacedBlocks = body.placed_blocks !== undefined
+            && body.placed_blocks !== null
+            && body.placed_blocks !== ''
+            && Number.isFinite(Number(body.placed_blocks));
+          if (hasValidPlacedBlocks) {
+            reg.placed_blocks = Math.min(reg.total_blocks, Math.max(0, Math.round(Number(body.placed_blocks))));
           } else if (delta > 0) {
             reg.placed_blocks = Math.min(reg.total_blocks, reg.placed_blocks + delta);
           }
@@ -2027,9 +2395,12 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Push live patch to browsers immediately (~100ms coalesce) & persist to DB asynchronously
-      queueHeartbeatPatch(name, regionToUpdate, newPairs);
-      scheduleDbFlush(botStatus === 'offline' ? 200 : 1200);
+      if (memberMutated || regionToUpdate || newPairs.length > 0) {
+        stateRevision++;
+        // Push live patch to browsers immediately (~100ms coalesce) & persist to DB asynchronously
+        queueHeartbeatPatch(memberMutated ? name : '', regionToUpdate, newPairs);
+        scheduleDbFlush(botStatus === 'offline' ? 200 : 1200);
+      }
 
       return sendJson(res, 200, {
         ok: true,
@@ -2037,14 +2408,14 @@ const server = http.createServer(async (req, res) => {
         detected_region: regionToUpdate || posRegionId,
         region_progress: regionProgress,
         server_time: ts,
-      });
+      }, req);
     }
 
     if (method === 'GET') {
       return serveStatic(req, res, pathname);
     }
 
-    return sendJson(res, 404, { error: 'Endpoint not found' });
+    return sendJson(res, 404, { error: 'Endpoint not found' }, req);
   } catch (err) {
     if (err instanceof SyntaxError || err?.message === 'Body too large' || err?.code === 'REQUEST_TIMEOUT') {
       if (err?.code === 'REQUEST_TIMEOUT') {
@@ -2072,10 +2443,10 @@ const server = http.createServer(async (req, res) => {
         req.resume();
         return;
       }
-      return sendJson(res, 400, { error: err.message });
+      return sendJson(res, 400, { error: err instanceof SyntaxError ? 'Invalid JSON body' : err.message }, req);
     }
     console.error('Server error:', err);
-    return sendJson(res, 500, { error: err.message || 'Internal server error' });
+    return sendJson(res, 500, { error: 'Internal server error' }, req);
   }
 });
 
