@@ -898,6 +898,22 @@ function detectRegionFast(x, z) {
   return '';
 }
 
+function hasBuiltCellsInRegion(region) {
+  if (!region) return false;
+  const minX = Number(region.min_x);
+  const maxX = Number(region.max_x);
+  const minZ = Number(region.min_z);
+  const maxZ = Number(region.max_z);
+  for (const [px, pz] of builtCellMap.values()) {
+    const wx = -2816 + px * 8;
+    const wz = -1856 + pz * 8;
+    if (wx >= minX && wx <= maxX && wz >= minZ && wz <= maxZ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ==================== ASYNC BATCHED DB FLUSHER (CUTS SUPABASE QUERIES BY ~90%) ====================
 
 const dirtyMembers = new Set();
@@ -2028,6 +2044,8 @@ const server = http.createServer(async (req, res) => {
         }
       } else if (nextStatus === 'done' && existing.placed_blocks === 0) {
         nextPlaced = existing.total_blocks;
+      } else if (nextStatus === 'todo' && existing.placed_blocks > 0 && (existing.placed_blocks >= existing.total_blocks || !hasBuiltCellsInRegion(existing))) {
+        nextPlaced = 0;
       }
       const nextNote = body.note !== undefined ? String(body.note).slice(0, 240) : existing.note;
       const ts = nowIso();
