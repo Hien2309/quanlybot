@@ -31,7 +31,14 @@ const OVERVIEW_SCALE = 4;
 const OVERVIEW_W = MAP_W / OVERVIEW_SCALE; // 1408
 const OVERVIEW_H = MAP_H / OVERVIEW_SCALE; // 928
 const MAX_HEARTBEAT_BLOCKS = 6000;
-const MAX_HEARTBEAT_CHUNKS = 64;
+const MAX_HEARTBEAT_CHUNKS = 96;
+const MAX_RAW_BODY_BYTES = 1024 * 1024;
+const MAX_DECOMPRESSED_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_SURFACE_CHUNKS_GZ_BYTES = 256 * 1024;
+const MAX_BATCH_TILES = 16;
+const TILE_GZIP_LEVEL = 4;
+const FAST_FLUSH_DELAY_MS = 1200;
+const TILE_FLUSH_MIN_INTERVAL_MS = 3500;
 const LEGACY_CODE_TO_R8 = new Uint8Array([0, 253, 250, 45]);
 const BOT_ONLINE_WINDOW_MS = 45000;
 const SSE_PING_INTERVAL_MS = 15000;
@@ -114,11 +121,17 @@ const regionsMap = new Map();
 const membersMap = new Map();
 const builtCellMap = new Map();
 const mapTiles = new Map(); // tileKey -> { tile_key, tx, tz, buf: Uint8Array(65536), blockCount, version, updatedAt, gzipCache }
+const dirtyMembers = new Set();
+const dirtyRegions = new Set();
+const dirtyCells = new Map();
+const dirtyTiles = new Set();
 let totalBlocks1x1 = 0;
-let overviewBuf = null;
+const overviewBuf = new Uint8Array(OVERVIEW_W * OVERVIEW_H);
+const dirtyOverviewTiles = new Set();
+const overviewFreqScratch = new Uint8Array(256);
+const overviewTouchedScratch = new Uint8Array(OVERVIEW_SCALE * OVERVIEW_SCALE);
 let overviewGzipCache = null;
 let overviewVersion = 0;
-let overviewDirty = true;
 const builtTimelineFlat = []; // stride 4: [px, pz, tsMs (0 = legacy), builderIdx (0 = legacy/unknown)]
 const builderDict = [''];
 const builderIdxMap = new Map([['', 0]]);
@@ -245,6 +258,8 @@ async function hydrateMemoryFromDb() {
 
   mapTiles.clear();
   totalBlocks1x1 = 0;
+  overviewBuf.fill(0);
+  dirtyOverviewTiles.clear();
   for (const row of tileRows) {
     try {
       const tx = Number(row.tx);
@@ -271,6 +286,7 @@ async function hydrateMemoryFromDb() {
           gzipCache: rawGz,
         });
         totalBlocks1x1 += bc;
+        if (bc > 0) dirtyOverviewTiles.add(tileKey);
       } else if (raw.length === LEGACY_TILE_BYTES_V1) {
         const upgraded = upgradeLegacyTileV1ToR8(raw);
         mapTiles.set(tileKey, {
@@ -285,14 +301,13 @@ async function hydrateMemoryFromDb() {
         });
         totalBlocks1x1 += upgraded.blockCount;
         dirtyTiles.add(tileKey);
+        if (upgraded.blockCount > 0) dirtyOverviewTiles.add(tileKey);
       }
     } catch (err) {
       console.warn('Skipping corrupt map_tile row:', row?.tile_key, err?.message || err);
     }
   }
-  overviewBuf = null;
   overviewGzipCache = null;
-  overviewDirty = true;
   overviewVersion = totalBlocks1x1 > 0 ? 1 : 0;
 
   waypointsCache = wpRows.map((w) => ({
@@ -1032,88 +1047,102 @@ function setMapTileBlock(wx, wz, rawCode, ts = nowIso()) {
   tile.gzipCache = null;
   tile.updatedAt = ts;
   dirtyTiles.add(tileKey);
-  overviewDirty = true;
+  dirtyOverviewTiles.add(tileKey);
   overviewGzipCache = null;
   overviewVersion++;
   return { tx, tz, version: tile.version, wx, wz, code: c };
 }
 
-function applyMapSurfaceChunk(cx, cz, raw256, ts = nowIso()) {
+function applyMapSurfaceChunk(cx, cz, raw256, ts = nowIso(), changedTileVersions = null) {
   if (!Number.isInteger(cx) || !Number.isInteger(cz) || !raw256 || raw256.length !== 256) return null;
-  const baseX = cx << 4;
-  const baseZ = cz << 4;
-  if (baseX + 15 < MAP_MIN_X || baseX >= MAP_MIN_X + MAP_W) return null;
-  if (baseZ + 15 < MAP_MIN_Z || baseZ >= MAP_MIN_Z + MAP_H) return null;
-
-  const touchedTiles = new Set();
+  const rx0 = (cx << 4) - MAP_MIN_X;
+  const rz0 = (cz << 4) - MAP_MIN_Z;
+  if (rx0 < 0 || rx0 >= MAP_W || rz0 < 0 || rz0 >= MAP_H) return null;
+  const tx = rx0 >> 8;
+  const tz = rz0 >> 8;
+  if (tx < 0 || tx >= TILES_X || tz < 0 || tz >= TILES_Z) return null;
+  const tileKey = (tx << 5) | tz;
+  let tile = mapTiles.get(tileKey);
+  if (!tile) {
+    let hasNonZero = false;
+    for (let i = 0; i < 256; i++) {
+      if (raw256[i] !== 0) {
+        hasNonZero = true;
+        break;
+      }
+    }
+    if (!hasNonZero) return null;
+    tile = {
+      tile_key: tileKey,
+      tx,
+      tz,
+      buf: new Uint8Array(TILE_BYTES),
+      blockCount: 0,
+      version: 0,
+      updatedAt: ts,
+      gzipCache: null,
+    };
+    mapTiles.set(tileKey, tile);
+  }
+  const tbuf = tile.buf;
+  const baseLx = rx0 & 255;
+  const baseLz = rz0 & 255;
+  let modified = false;
+  let countDelta = 0;
   for (let lz = 0; lz < 16; lz++) {
-    const rz = baseZ + lz - MAP_MIN_Z;
-    if (rz < 0 || rz >= MAP_H) continue;
-    const tz = rz >> 8;
-    const tileLz = rz & 255;
-    const rowOff = tileLz << 8;
+    const rowOff = ((baseLz + lz) << 8) | baseLx;
     const srcRow = lz << 4;
     for (let lx = 0; lx < 16; lx++) {
-      const rx = baseX + lx - MAP_MIN_X;
-      if (rx < 0 || rx >= MAP_W) continue;
       const c = raw256[srcRow | lx] & 0xFF;
-      const tx = rx >> 8;
-      if (tx < 0 || tx >= TILES_X || tz < 0 || tz >= TILES_Z) continue;
-      const tileKey = (tx << 5) | tz;
-      let tile = mapTiles.get(tileKey);
-      if (!tile) {
-        if (c === 0) continue;
-        tile = {
-          tile_key: tileKey,
-          tx,
-          tz,
-          buf: new Uint8Array(TILE_BYTES),
-          blockCount: 0,
-          version: 0,
-          updatedAt: ts,
-          gzipCache: null,
-        };
-        mapTiles.set(tileKey, tile);
-      }
-      const idx = rowOff | (rx & 255);
-      const prev = tile.buf[idx];
+      const idx = rowOff + lx;
+      const prev = tbuf[idx];
       if (prev === c) continue;
-      tile.buf[idx] = c;
-      if (prev === 0 && c > 0) {
-        tile.blockCount++;
-        totalBlocks1x1++;
-      } else if (prev > 0 && c === 0) {
-        tile.blockCount = Math.max(0, tile.blockCount - 1);
-        totalBlocks1x1 = Math.max(0, totalBlocks1x1 - 1);
-      }
-      touchedTiles.add(tileKey);
+      tbuf[idx] = c;
+      modified = true;
+      if (prev === 0 && c > 0) countDelta++;
+      else if (prev > 0 && c === 0) countDelta--;
     }
   }
-  if (touchedTiles.size === 0) return null;
-  const changed = new Map();
-  for (const tileKey of touchedTiles) {
-    const tile = mapTiles.get(tileKey);
-    if (!tile) continue;
-    tile.version++;
-    tile.gzipCache = null;
-    tile.updatedAt = ts;
-    dirtyTiles.add(tileKey);
-    changed.set(`${tile.tx},${tile.tz}`, tile.version);
+  if (!modified) return null;
+  if (countDelta !== 0) {
+    tile.blockCount = Math.max(0, tile.blockCount + countDelta);
+    totalBlocks1x1 = Math.max(0, totalBlocks1x1 + countDelta);
   }
-  overviewDirty = true;
+  tile.version++;
+  tile.gzipCache = null;
+  tile.updatedAt = ts;
+  dirtyTiles.add(tileKey);
+  dirtyOverviewTiles.add(tileKey);
   overviewGzipCache = null;
   overviewVersion++;
-  return changed;
+  const keyStr = `${tx},${tz}`;
+  if (changedTileVersions) {
+    changedTileVersions.set(keyStr, tile.version);
+    return changedTileVersions;
+  }
+  return new Map([[keyStr, tile.version]]);
 }
 
 function rebuildWorldOverviewIfNeeded() {
-  if (!overviewDirty && overviewBuf) return overviewBuf;
-  const out = new Uint8Array(OVERVIEW_W * OVERVIEW_H);
+  if (dirtyOverviewTiles.size === 0) return overviewBuf;
   const cellsPerTile = TILE_SIZE / OVERVIEW_SCALE; // 64
-  for (const tile of mapTiles.values()) {
-    if (!tile || tile.blockCount <= 0) continue;
-    const baseOx = tile.tx * cellsPerTile;
-    const baseOz = tile.tz * cellsPerTile;
+  for (const tileKey of dirtyOverviewTiles) {
+    const tx = tileKey >> 5;
+    const tz = tileKey & 31;
+    const baseOx = tx * cellsPerTile;
+    const baseOz = tz * cellsPerTile;
+    if (baseOx >= OVERVIEW_W || baseOz >= OVERVIEW_H) continue;
+    const tile = mapTiles.get(tileKey);
+    if (!tile || tile.blockCount <= 0) {
+      const rowLen = Math.min(cellsPerTile, OVERVIEW_W - baseOx);
+      for (let oz = 0; oz < cellsPerTile; oz++) {
+        const goz = baseOz + oz;
+        if (goz >= OVERVIEW_H) break;
+        const dstRow = goz * OVERVIEW_W + baseOx;
+        overviewBuf.fill(0, dstRow, dstRow + rowLen);
+      }
+      continue;
+    }
     const tbuf = tile.buf;
     for (let oz = 0; oz < cellsPerTile; oz++) {
       const goz = baseOz + oz;
@@ -1128,7 +1157,7 @@ function rebuildWorldOverviewIfNeeded() {
         let obsByte = 0;
         let bestTerrain = 0;
         let bestCount = 0;
-        const counts = new Map();
+        let touchedCount = 0;
         for (let dy = 0; dy < OVERVIEW_SCALE; dy++) {
           const rowOff = (sz0 + dy) << 8;
           for (let dx = 0; dx < OVERVIEW_SCALE; dx++) {
@@ -1140,8 +1169,10 @@ function rebuildWorldOverviewIfNeeded() {
             } else if (cid === 63) {
               if (!obsByte) obsByte = b;
             } else {
-              const cnt = (counts.get(b) || 0) + 1;
-              counts.set(b, cnt);
+              const prev = overviewFreqScratch[b];
+              if (prev === 0) overviewTouchedScratch[touchedCount++] = b;
+              const cnt = prev + 1;
+              overviewFreqScratch[b] = cnt;
               if (cnt > bestCount) {
                 bestCount = cnt;
                 bestTerrain = b;
@@ -1149,12 +1180,14 @@ function rebuildWorldOverviewIfNeeded() {
             }
           }
         }
-        out[dstRow + ox] = cryingByte || obsByte || bestTerrain;
+        for (let ti = 0; ti < touchedCount; ti++) {
+          overviewFreqScratch[overviewTouchedScratch[ti]] = 0;
+        }
+        overviewBuf[dstRow + ox] = cryingByte || obsByte || bestTerrain;
       }
     }
   }
-  overviewBuf = out;
-  overviewDirty = false;
+  dirtyOverviewTiles.clear();
   overviewGzipCache = null;
   return overviewBuf;
 }
@@ -1184,15 +1217,14 @@ function hasBuiltCellsInRegion(region) {
 
 // ==================== ASYNC BATCHED DB FLUSHER (CUTS SUPABASE QUERIES BY ~90%) ====================
 
-const dirtyMembers = new Set();
-const dirtyRegions = new Set();
-const dirtyCells = new Map();
-const dirtyTiles = new Set();
 const deletedMembersInFlight = new Set();
 const regionWriteRev = new Map();
 let flushInFlight = false;
 let flushInFlightPromise = null;
 let flushTimer = null;
+let tileFlushTimer = null;
+let lastTileFlushAt = 0;
+let forceNextTileFlush = false;
 let shuttingDown = false;
 
 async function runWithConcurrency(taskFns, maxConcurrency = 2) {
@@ -1214,7 +1246,7 @@ async function runWithConcurrency(taskFns, maxConcurrency = 2) {
   if (firstErr) throw firstErr;
 }
 
-function scheduleDbFlush(delayMs = 1200) {
+function scheduleDbFlush(delayMs = FAST_FLUSH_DELAY_MS) {
   if (flushTimer || shuttingDown) return;
   flushTimer = setTimeout(() => {
     flushTimer = null;
@@ -1222,9 +1254,32 @@ function scheduleDbFlush(delayMs = 1200) {
   }, delayMs);
 }
 
-async function flushDirtyToDb() {
+function scheduleTileFlush() {
+  if (tileFlushTimer || shuttingDown || dirtyTiles.size === 0) return;
+  const elapsed = Date.now() - lastTileFlushAt;
+  const delayMs = elapsed >= TILE_FLUSH_MIN_INTERVAL_MS
+    ? FAST_FLUSH_DELAY_MS
+    : Math.max(200, TILE_FLUSH_MIN_INTERVAL_MS - elapsed);
+  tileFlushTimer = setTimeout(() => {
+    tileFlushTimer = null;
+    flushDirtyToDb().catch((err) => console.error('DB tile flush error:', err?.message || err));
+  }, delayMs);
+}
+
+if (dirtyTiles.size > 0) {
+  scheduleTileFlush();
+}
+
+async function flushDirtyToDb({ forceTiles = false } = {}) {
   if (flushInFlight) return flushInFlightPromise;
-  if (dirtyMembers.size === 0 && dirtyRegions.size === 0 && dirtyCells.size === 0 && dirtyTiles.size === 0) return;
+  const nowMs = Date.now();
+  const shouldFlushTiles = dirtyTiles.size > 0 && (
+    forceTiles || forceNextTileFlush || shuttingDown || (nowMs - lastTileFlushAt) >= TILE_FLUSH_MIN_INTERVAL_MS
+  );
+  if (dirtyMembers.size === 0 && dirtyRegions.size === 0 && dirtyCells.size === 0 && !shouldFlushTiles) {
+    if (!shuttingDown && dirtyTiles.size > 0) scheduleTileFlush();
+    return;
+  }
   flushInFlight = true;
 
   const memberNames = Array.from(dirtyMembers);
@@ -1234,8 +1289,17 @@ async function flushDirtyToDb() {
   const cellsEntries = Array.from(dirtyCells.entries());
   dirtyCells.clear();
   const cellsBatch = cellsEntries.map(([, pt]) => pt);
-  const tileKeys = Array.from(dirtyTiles);
-  dirtyTiles.clear();
+  let tileKeys = [];
+  if (shouldFlushTiles) {
+    if (tileFlushTimer) {
+      clearTimeout(tileFlushTimer);
+      tileFlushTimer = null;
+    }
+    forceNextTileFlush = false;
+    lastTileFlushAt = nowMs;
+    tileKeys = Array.from(dirtyTiles);
+    dirtyTiles.clear();
+  }
 
   const failedMembers = [];
   const failedRegions = [];
@@ -1303,7 +1367,7 @@ async function flushDirtyToDb() {
         for (const tk of tileKeys) {
           const tile = mapTiles.get(tk);
           if (!tile) continue;
-          const gzData = tile.gzipCache || gzipSync(Buffer.from(tile.buf));
+          const gzData = tile.gzipCache || gzipSync(tile.buf, { level: TILE_GZIP_LEVEL });
           tile.gzipCache = gzData;
           const tileSnap = {
             tile_key: tile.tile_key,
@@ -1338,8 +1402,13 @@ async function flushDirtyToDb() {
       console.error('Batched DB flush failed (re-queued):', err?.message || err);
     } finally {
       flushInFlight = false;
-      if (!shuttingDown && (dirtyMembers.size > 0 || dirtyRegions.size > 0 || dirtyCells.size > 0 || dirtyTiles.size > 0)) {
-        scheduleDbFlush(1500);
+      if (!shuttingDown) {
+        if (dirtyMembers.size > 0 || dirtyRegions.size > 0 || dirtyCells.size > 0) {
+          scheduleDbFlush(1500);
+        }
+        if (dirtyTiles.size > 0) {
+          scheduleTileFlush();
+        }
       }
     }
   })();
@@ -1367,6 +1436,10 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
+    if (tileFlushTimer) {
+      clearTimeout(tileFlushTimer);
+      tileFlushTimer = null;
+    }
     if (pendingPatchTimer) {
       clearTimeout(pendingPatchTimer);
       pendingPatchTimer = null;
@@ -1386,7 +1459,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
       while (flushInFlight && flushInFlightPromise) {
         await flushInFlightPromise;
       }
-      await flushDirtyToDb();
+      await flushDirtyToDb({ forceTiles: true });
       await Promise.race([
         closePromise,
         new Promise((r) => setTimeout(r, 3000)),
@@ -1394,7 +1467,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
       while (flushInFlight && flushInFlightPromise) {
         await flushInFlightPromise;
       }
-      await flushDirtyToDb();
+      await flushDirtyToDb({ forceTiles: true });
       if (typeof db.close === 'function') await db.close();
     } catch (err) {
       console.error('Shutdown error:', err?.message || err);
@@ -1739,6 +1812,8 @@ function sendJson(res, status, data, req = null) {
 
 function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
+    const contentEncoding = String(req.headers['content-encoding'] || '').trim().toLowerCase();
+    const isGzip = contentEncoding === 'gzip' || contentEncoding === 'x-gzip';
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
@@ -1757,7 +1832,7 @@ function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
-      if (totalBytes > 1024 * 1024) {
+      if (totalBytes > MAX_RAW_BODY_BYTES) {
         settled = true;
         cleanup();
         req.pause();
@@ -1770,7 +1845,21 @@ function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       cleanup();
-      const raw = Buffer.concat(chunks).toString('utf8');
+      if (totalBytes === 0) return resolve({});
+      let rawBuf = Buffer.concat(chunks, totalBytes);
+      if (isGzip) {
+        try {
+          rawBuf = gunzipSync(rawBuf, { maxOutputLength: MAX_DECOMPRESSED_BODY_BYTES });
+        } catch (e) {
+          if (e?.code === 'ERR_BUFFER_TOO_LARGE' || /maxOutputLength|Cannot create a Buffer larger/i.test(String(e?.message || ''))) {
+            return reject(new Error('Body too large'));
+          }
+          const gzErr = new Error('Invalid gzip body');
+          gzErr.code = 'INVALID_GZIP';
+          return reject(gzErr);
+        }
+      }
+      const raw = rawBuf.toString('utf8');
       if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));
@@ -1937,7 +2026,7 @@ const server = http.createServer(async (req, res) => {
       ...SECURITY_HEADERS,
       ...cors,
       'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Manager-Pin, X-Bot-Token',
+      'Access-Control-Allow-Headers': 'Content-Type, Content-Encoding, Authorization, X-Manager-Pin, X-Bot-Token',
     });
     return res.end();
   }
@@ -2328,27 +2417,28 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && pathname === '/api/tiles/overview') {
       if (totalBlocks1x1 <= 0) {
-        res.writeHead(204, { ...SECURITY_HEADERS, 'Cache-Control': 'no-cache' });
+        res.writeHead(204, { ...SECURITY_HEADERS, ...getCorsHeaders(req), 'Cache-Control': 'no-cache' });
         return res.end();
       }
       const etag = `"overview-v${overviewVersion}"`;
       if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ...SECURITY_HEADERS, ETag: etag, 'Cache-Control': 'no-cache' });
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, 'Cache-Control': 'no-cache' });
         return res.end();
       }
       const buf = rebuildWorldOverviewIfNeeded();
       const acceptEnc = String(req.headers['accept-encoding'] || '');
-      const headers = {
+      const headers = withVaryHeader({
         ...SECURITY_HEADERS,
+        ...getCorsHeaders(req),
         'Content-Type': 'application/octet-stream',
         ETag: etag,
         'X-Overview-Width': String(OVERVIEW_W),
         'X-Overview-Height': String(OVERVIEW_H),
         'X-Overview-Version': String(overviewVersion),
         'Cache-Control': 'no-cache',
-      };
+      }, 'Accept-Encoding');
       if (acceptEnc.includes('gzip')) {
-        if (!overviewGzipCache) overviewGzipCache = gzipSync(Buffer.from(buf));
+        if (!overviewGzipCache) overviewGzipCache = gzipSync(buf, { level: TILE_GZIP_LEVEL });
         headers['Content-Encoding'] = 'gzip';
         headers['Content-Length'] = overviewGzipCache.length;
         res.writeHead(200, headers);
@@ -2360,6 +2450,72 @@ const server = http.createServer(async (req, res) => {
       return res.end(rawBuf);
     }
 
+    if (method === 'GET' && pathname === '/api/tiles/batch') {
+      const keysRaw = (url.searchParams.get('keys') || '').trim();
+      if (!keysRaw) {
+        return sendJson(res, 400, { error: 'Missing keys parameter' }, req);
+      }
+      const parts = keysRaw.split(';');
+      if (parts.length === 0 || parts.length > MAX_BATCH_TILES) {
+        return sendJson(res, 400, { error: `Invalid or too many tile keys (max ${MAX_BATCH_TILES})` }, req);
+      }
+      const seenKeys = new Set();
+      const foundTiles = [];
+      for (const part of parts) {
+        const m = part.match(/^(\d{1,2}),(\d{1,2})$/);
+        if (!m) {
+          return sendJson(res, 400, { error: 'Malformed tile key' }, req);
+        }
+        const tx = Number(m[1]);
+        const tz = Number(m[2]);
+        if (tx < 0 || tx >= TILES_X || tz < 0 || tz >= TILES_Z) {
+          return sendJson(res, 400, { error: 'Tile coordinates out of range' }, req);
+        }
+        const tileKey = (tx << 5) | tz;
+        if (seenKeys.has(tileKey)) continue;
+        seenKeys.add(tileKey);
+        const tile = mapTiles.get(tileKey);
+        if (tile && tile.blockCount > 0) {
+          foundTiles.push(tile);
+        }
+      }
+      if (foundTiles.length === 0) {
+        res.writeHead(204, { ...SECURITY_HEADERS, ...getCorsHeaders(req), 'Cache-Control': 'no-cache' });
+        return res.end();
+      }
+      const entryStride = 6 + TILE_BYTES;
+      const out = Buffer.allocUnsafe(2 + foundTiles.length * entryStride);
+      out.writeUInt16BE(foundTiles.length, 0);
+      let off = 2;
+      for (const tile of foundTiles) {
+        out[off] = tile.tx;
+        out[off + 1] = tile.tz;
+        out.writeUInt32BE(tile.version >>> 0, off + 2);
+        out.set(tile.buf, off + 6);
+        off += entryStride;
+      }
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      const headers = withVaryHeader({
+        ...SECURITY_HEADERS,
+        ...getCorsHeaders(req),
+        'Content-Type': 'application/octet-stream',
+        'X-Tile-Format': 'r8',
+        'X-Tile-Count': String(foundTiles.length),
+        'Cache-Control': 'no-cache',
+      }, 'Accept-Encoding');
+      if (acceptEnc.includes('gzip')) {
+        const gz = await gzipAsync(out, { level: TILE_GZIP_LEVEL });
+        if (res.destroyed || res.writableEnded) return;
+        headers['Content-Encoding'] = 'gzip';
+        headers['Content-Length'] = gz.length;
+        res.writeHead(200, headers);
+        return res.end(gz);
+      }
+      headers['Content-Length'] = out.length;
+      res.writeHead(200, headers);
+      return res.end(out);
+    }
+
     const tileMatch = method === 'GET' ? pathname.match(/^\/api\/tiles\/(\d{1,2})\/(\d{1,2})$/) : null;
     if (tileMatch) {
       const tx = Number(tileMatch[1]);
@@ -2369,26 +2525,27 @@ const server = http.createServer(async (req, res) => {
       }
       const tile = mapTiles.get((tx << 5) | tz);
       if (!tile || tile.blockCount <= 0) {
-        res.writeHead(204, { ...SECURITY_HEADERS, 'Cache-Control': 'no-cache' });
+        res.writeHead(204, { ...SECURITY_HEADERS, ...getCorsHeaders(req), 'Cache-Control': 'no-cache' });
         return res.end();
       }
       const etag = `"tile-${tx}-${tz}-v${tile.version}"`;
       if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ...SECURITY_HEADERS, ETag: etag, 'Cache-Control': 'no-cache' });
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, 'Cache-Control': 'no-cache' });
         return res.end();
       }
       const acceptEnc = String(req.headers['accept-encoding'] || '');
-      const headers = {
+      const headers = withVaryHeader({
         ...SECURITY_HEADERS,
+        ...getCorsHeaders(req),
         'Content-Type': 'application/octet-stream',
         ETag: etag,
         'X-Tile-Format': 'r8',
         'X-Tile-Version': String(tile.version),
         'X-Tile-Blocks': String(tile.blockCount),
         'Cache-Control': 'no-cache',
-      };
+      }, 'Accept-Encoding');
       if (acceptEnc.includes('gzip')) {
-        if (!tile.gzipCache) tile.gzipCache = gzipSync(Buffer.from(tile.buf));
+        if (!tile.gzipCache) tile.gzipCache = gzipSync(tile.buf, { level: TILE_GZIP_LEVEL });
         headers['Content-Encoding'] = 'gzip';
         headers['Content-Length'] = tile.gzipCache.length;
         res.writeHead(200, headers);
@@ -2718,7 +2875,9 @@ const server = http.createServer(async (req, res) => {
 
       const hasIncomingCells = Array.isArray(body.cells) && body.cells.length > 0;
       const hasIncomingBlocks = Array.isArray(body.blocks) && body.blocks.length > 0;
-      const hasIncomingChunks = Array.isArray(body.surface_chunks) && body.surface_chunks.length > 0;
+      const hasLegacyChunks = Array.isArray(body.surface_chunks) && body.surface_chunks.length > 0;
+      const hasGzChunks = typeof body.surface_chunks_gz === 'string' && body.surface_chunks_gz.length > 0;
+      const hasIncomingChunks = hasLegacyChunks || hasGzChunks;
       if (staleSeq && delta === 0 && !hasIncomingCells && !hasIncomingBlocks && !hasIncomingChunks) {
         return sendJson(res, 200, {
           ok: true,
@@ -2727,6 +2886,27 @@ const server = http.createServer(async (req, res) => {
           server_time: nowIso(),
         }, req);
       }
+
+      let surfaceChunksGzRaw = null;
+      if (hasGzChunks) {
+        const b64 = body.surface_chunks_gz;
+        if (b64.length > 512 * 1024) {
+          return sendJson(res, 413, { error: 'surface_chunks_gz payload too large' }, req);
+        }
+        try {
+          const gzBuf = Buffer.from(b64, 'base64');
+          surfaceChunksGzRaw = gunzipSync(gzBuf, { maxOutputLength: MAX_SURFACE_CHUNKS_GZ_BYTES });
+        } catch (e) {
+          if (e?.code === 'ERR_BUFFER_TOO_LARGE' || /maxOutputLength|Cannot create a Buffer larger/i.test(String(e?.message || ''))) {
+            return sendJson(res, 413, { error: 'surface_chunks_gz decompressed payload too large' }, req);
+          }
+          return sendJson(res, 400, { error: 'Invalid surface_chunks_gz payload' }, req);
+        }
+        if (surfaceChunksGzRaw.length < 4) {
+          return sendJson(res, 400, { error: 'Invalid surface_chunks_gz binary header' }, req);
+        }
+      }
+
       advanceSessionSeq(sessionId, seq);
       const ts = nowIso();
 
@@ -2798,8 +2978,23 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      if (hasIncomingChunks) {
-        const chunkLimit = Math.min(body.surface_chunks.length, MAX_HEARTBEAT_CHUNKS);
+      let remainingChunkQuota = MAX_HEARTBEAT_CHUNKS;
+      if (surfaceChunksGzRaw && remainingChunkQuota > 0) {
+        const declaredCount = surfaceChunksGzRaw.readUInt32BE(0);
+        const maxAvailable = Math.floor((surfaceChunksGzRaw.length - 4) / 264);
+        const chunkLimit = Math.min(declaredCount, maxAvailable, remainingChunkQuota);
+        for (let ci = 0; ci < chunkLimit; ci++) {
+          const off = 4 + ci * 264;
+          const cx = surfaceChunksGzRaw.readInt32BE(off);
+          const cz = surfaceChunksGzRaw.readInt32BE(off + 4);
+          const pixels = surfaceChunksGzRaw.subarray(off + 8, off + 264);
+          applyMapSurfaceChunk(cx, cz, pixels, ts, changedTileVersions);
+        }
+        remainingChunkQuota -= chunkLimit;
+      }
+
+      if (hasLegacyChunks && remainingChunkQuota > 0) {
+        const chunkLimit = Math.min(body.surface_chunks.length, remainingChunkQuota);
         for (let ci = 0; ci < chunkLimit; ci++) {
           const item = body.surface_chunks[ci];
           if (!Array.isArray(item) || item.length < 3) continue;
@@ -2814,12 +3009,7 @@ const server = http.createServer(async (req, res) => {
             continue;
           }
           if (buf.length !== 256) continue;
-          const chMap = applyMapSurfaceChunk(cx, cz, buf, ts);
-          if (chMap) {
-            for (const [tk, tv] of chMap.entries()) {
-              changedTileVersions.set(tk, tv);
-            }
-          }
+          applyMapSurfaceChunk(cx, cz, buf, ts, changedTileVersions);
         }
       }
 
@@ -2912,7 +3102,23 @@ const server = http.createServer(async (req, res) => {
         stateRevision++;
         // Push live patch to browsers immediately (~100ms coalesce) & persist to DB asynchronously
         queueHeartbeatPatch(memberMutated ? name : '', regionToUpdate, newPairs, newBlocksFlat, changedTileVersions);
-        scheduleDbFlush(botStatus === 'offline' ? 200 : 1200);
+        if (botStatus === 'offline') {
+          forceNextTileFlush = true;
+          if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          if (tileFlushTimer) {
+            clearTimeout(tileFlushTimer);
+            tileFlushTimer = null;
+          }
+          scheduleDbFlush(200);
+        } else {
+          scheduleDbFlush(FAST_FLUSH_DELAY_MS);
+          if (dirtyTiles.size > 0) {
+            scheduleTileFlush();
+          }
+        }
       }
 
       return sendJson(res, 200, {
@@ -2930,7 +3136,7 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: 'Endpoint not found' }, req);
   } catch (err) {
-    if (err instanceof SyntaxError || err?.message === 'Body too large' || err?.code === 'REQUEST_TIMEOUT') {
+    if (err instanceof SyntaxError || err?.message === 'Body too large' || err?.code === 'REQUEST_TIMEOUT' || err?.code === 'INVALID_GZIP') {
       if (err?.code === 'REQUEST_TIMEOUT') {
         const body = Buffer.from(JSON.stringify({ error: 'Request timeout' }), 'utf8');
         res.writeHead(408, {

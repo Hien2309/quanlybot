@@ -13,6 +13,8 @@ const OVERVIEW_H = 928;
 const MAX_MAP_ZOOM = 32;
 const DETAIL_ZOOM_THRESHOLD = 2.2;
 const TILE_CACHE_MAX = 64;
+const TILE_BATCH_MAX = 16;
+const OVERVIEW_LIVE_THROTTLE_MS = 1500;
 const BOT_ONLINE_MS = 45000;
 const BOT_DELAYED_MS = 15000;
 const SSE_WATCHDOG_MS = 38000;
@@ -85,7 +87,7 @@ let mapPanX = 0;
 let mapPanY = 0;
 let mapDragMoved = false;
 let tileIndex = {};
-const tileCache = new Map(); // "tx,tz" -> { tx, tz, version, buf, canvas, ctx, lastUsed }
+const tileCache = new Map(); // "tx,tz" -> { tx, tz, version, buf, canvas, ctx, imgData, imgU32, lastUsed }
 const tileInFlight = new Set();
 let tileSyncTimer = null;
 let totalBlocks1x1 = 0;
@@ -93,6 +95,13 @@ let overviewBuf = null;
 let overviewVersion = 0;
 let overviewInFlight = false;
 let overviewRefreshTimer = null;
+let overviewStale = false;
+let overviewCtx = null;
+let overviewImgData = null;
+let overviewImgU32 = null;
+let wasDetailZoom = false;
+const overviewFreqScratch = new Uint8Array(256);
+const overviewTouchedScratch = new Uint8Array(16);
 
 let reloadTimer = null;
 let reloadTimerIncludeCells = false;
@@ -2996,6 +3005,7 @@ for (let cid = 1; cid < 64; cid++) {
     MAP_PALETTE_RGBA[p + 3] = 255;
   }
 }
+const MAP_PALETTE_U32 = new Uint32Array(MAP_PALETTE_RGBA.buffer);
 const MAP_COLOR_LABELS = [
   'Trống', 'Cỏ', 'Cát', 'Len/Trắng', 'Dung nham', 'Băng', 'Kim loại', 'Lá cây',
   'Tuyết', 'Đất sét', 'Đất', 'Đá', 'Nước', 'Gỗ sồi', 'Thạch anh', 'Cam',
@@ -3061,6 +3071,89 @@ function evictTileCacheIfNeeded(keepKeys) {
   }
 }
 
+function ensureOverviewSurface() {
+  const canvas = el('worldOverviewCanvas');
+  if (!canvas) return null;
+  if (canvas.width !== OVERVIEW_W || canvas.height !== OVERVIEW_H) {
+    canvas.width = OVERVIEW_W;
+    canvas.height = OVERVIEW_H;
+    overviewCtx = null;
+    overviewImgData = null;
+    overviewImgU32 = null;
+  }
+  if (!overviewCtx || overviewCtx.canvas !== canvas) {
+    overviewCtx = canvas.getContext('2d');
+    overviewImgData = null;
+    overviewImgU32 = null;
+  }
+  if (!overviewCtx) return null;
+  if (!overviewImgData || overviewImgData.width !== OVERVIEW_W || overviewImgData.height !== OVERVIEW_H) {
+    overviewImgData = overviewCtx.createImageData(OVERVIEW_W, OVERVIEW_H);
+    overviewImgU32 = new Uint32Array(overviewImgData.data.buffer);
+  }
+  return { canvas, ctx: overviewCtx, imgData: overviewImgData, u32: overviewImgU32 };
+}
+
+function patchOverviewFromTile(tx, tz, buf) {
+  if (!overviewBuf || !buf || buf.length !== TILE_BYTES) return;
+  const oxBase = tx * 64;
+  const ozBase = tz * 64;
+  const cellW = Math.min(64, OVERVIEW_W - oxBase);
+  const cellH = Math.min(64, OVERVIEW_H - ozBase);
+  if (cellW <= 0 || cellH <= 0) return;
+
+  const surf = ensureOverviewSurface();
+  const dst32 = surf ? surf.u32 : null;
+  const freq = overviewFreqScratch;
+  const touched = overviewTouchedScratch;
+
+  for (let cz = 0; cz < cellH; cz++) {
+    const ovRow = (ozBase + cz) * OVERVIEW_W + oxBase;
+    const baseZ = cz << 2;
+    for (let cx = 0; cx < cellW; cx++) {
+      const baseX = cx << 2;
+      let cryByte = 0;
+      let obsByte = 0;
+      let touchedLen = 0;
+      let bestByte = 0;
+      let bestCount = 0;
+
+      for (let dz = 0; dz < 4; dz++) {
+        const rowOff = ((baseZ + dz) << 8) + baseX;
+        for (let dx = 0; dx < 4; dx++) {
+          const b = buf[rowOff + dx];
+          if (b === 0) continue;
+          const cid = b >>> 2;
+          if (cid === 62) {
+            if (cryByte === 0) cryByte = b;
+          } else if (cid === 63) {
+            if (obsByte === 0) obsByte = b;
+          } else {
+            const prev = freq[b];
+            if (prev === 0) touched[touchedLen++] = b;
+            const next = prev + 1;
+            freq[b] = next;
+            if (next > bestCount) {
+              bestCount = next;
+              bestByte = b;
+            }
+          }
+        }
+      }
+      for (let t = 0; t < touchedLen; t++) {
+        freq[touched[t]] = 0;
+      }
+      const chosen = cryByte || obsByte || bestByte;
+      const ovIdx = ovRow + cx;
+      overviewBuf[ovIdx] = chosen;
+      if (dst32) dst32[ovIdx] = MAP_PALETTE_U32[chosen];
+    }
+  }
+  if (surf) {
+    surf.ctx.putImageData(surf.imgData, 0, 0, oxBase, ozBase, cellW, cellH);
+  }
+}
+
 function renderDecodedTileCanvas(tx, tz, buf, version) {
   const layer = el('tilesLayer');
   if (!layer) return null;
@@ -3076,7 +3169,9 @@ function renderDecodedTileCanvas(tx, tz, buf, version) {
     canvas.style.width = `${(TILE_SIZE / MAP_W) * 100}%`;
     canvas.style.height = `${(TILE_SIZE / MAP_H) * 100}%`;
     const ctx = canvas.getContext('2d');
-    entry = { tx, tz, version, buf, canvas, ctx, lastUsed: Date.now() };
+    const imgData = ctx.createImageData(TILE_SIZE, TILE_SIZE);
+    const imgU32 = new Uint32Array(imgData.data.buffer);
+    entry = { tx, tz, version, buf, canvas, ctx, imgData, imgU32, lastUsed: Date.now() };
     tileCache.set(key, entry);
     layer.appendChild(canvas);
   } else {
@@ -3084,77 +3179,89 @@ function renderDecodedTileCanvas(tx, tz, buf, version) {
     entry.version = version;
     entry.lastUsed = Date.now();
     if (!entry.canvas.parentNode) layer.appendChild(entry.canvas);
+    if (!entry.imgData || !entry.imgU32) {
+      entry.imgData = entry.ctx.createImageData(TILE_SIZE, TILE_SIZE);
+      entry.imgU32 = new Uint32Array(entry.imgData.data.buffer);
+    }
   }
 
-  const imgData = entry.ctx.createImageData(TILE_SIZE, TILE_SIZE);
-  const data = imgData.data;
+  const dst32 = entry.imgU32;
   for (let idx = 0; idx < TILE_BYTES; idx++) {
-    const b = buf[idx];
-    if (b === 0) continue;
-    const sp = b * 4;
-    const dp = idx << 2;
-    data[dp] = MAP_PALETTE_RGBA[sp];
-    data[dp + 1] = MAP_PALETTE_RGBA[sp + 1];
-    data[dp + 2] = MAP_PALETTE_RGBA[sp + 2];
-    data[dp + 3] = 255;
+    dst32[idx] = MAP_PALETTE_U32[buf[idx]];
   }
-  entry.ctx.putImageData(imgData, 0, 0);
+  entry.ctx.putImageData(entry.imgData, 0, 0);
+  if (overviewBuf) {
+    patchOverviewFromTile(tx, tz, buf);
+  }
   return entry;
 }
 
 function renderWorldOverviewCanvas(buf) {
-  const canvas = el('worldOverviewCanvas');
-  if (!canvas || !buf || buf.length !== OVERVIEW_W * OVERVIEW_H) return;
-  if (canvas.width !== OVERVIEW_W || canvas.height !== OVERVIEW_H) {
-    canvas.width = OVERVIEW_W;
-    canvas.height = OVERVIEW_H;
-  }
-  const ctx = canvas.getContext('2d');
-  const imgData = ctx.createImageData(OVERVIEW_W, OVERVIEW_H);
-  const data = imgData.data;
+  if (!buf || buf.length !== OVERVIEW_W * OVERVIEW_H) return;
+  const surf = ensureOverviewSurface();
+  if (!surf) return;
+  const dst32 = surf.u32;
   const total = OVERVIEW_W * OVERVIEW_H;
   for (let i = 0; i < total; i++) {
-    const b = buf[i];
-    if (b === 0) continue;
-    const sp = b * 4;
-    const dp = i << 2;
-    data[dp] = MAP_PALETTE_RGBA[sp];
-    data[dp + 1] = MAP_PALETTE_RGBA[sp + 1];
-    data[dp + 2] = MAP_PALETTE_RGBA[sp + 2];
-    data[dp + 3] = 255;
+    dst32[i] = MAP_PALETTE_U32[buf[i]];
   }
-  ctx.putImageData(imgData, 0, 0);
+  surf.ctx.putImageData(surf.imgData, 0, 0);
 }
 
 async function fetchWorldOverview(expectedVersion = 0) {
   if (overviewInFlight) return;
-  if (expectedVersion > 0 && overviewBuf && overviewVersion >= expectedVersion) return;
+  if (expectedVersion > 0 && overviewBuf && overviewVersion >= expectedVersion && !overviewStale) return;
   overviewInFlight = true;
+  overviewStale = false;
+  let fetchedOk = false;
   try {
     const url = expectedVersion > 0 ? `/api/tiles/overview?v=${expectedVersion}` : '/api/tiles/overview';
     const resp = await fetch(url, { cache: 'no-cache' });
     if (resp.status === 204 || resp.status === 404) {
       overviewBuf = null;
       overviewVersion = 0;
+      overviewStale = false;
       syncVisibleTiles();
       return;
     }
-    if (!resp.ok) return;
+    if (!resp.ok) {
+      overviewStale = true;
+      return;
+    }
     const arr = await resp.arrayBuffer();
-    if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) return;
+    if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) {
+      overviewStale = true;
+      return;
+    }
     overviewBuf = new Uint8Array(arr);
     overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
+    fetchedOk = true;
     renderWorldOverviewCanvas(overviewBuf);
     syncVisibleTiles();
-  } catch {} finally {
+  } catch {
+    overviewStale = true;
+  } finally {
     overviewInFlight = false;
+    if (fetchedOk && overviewStale && detail1x1Enabled && !replayActive && mapZoom < DETAIL_ZOOM_THRESHOLD && !overviewRefreshTimer) {
+      scheduleOverviewRefresh(OVERVIEW_LIVE_THROTTLE_MS);
+    }
   }
 }
 
-function scheduleOverviewRefresh(delayMs = 700) {
+function scheduleOverviewRefresh(delayMs = OVERVIEW_LIVE_THROTTLE_MS) {
+  overviewStale = true;
   if (overviewRefreshTimer) return;
   overviewRefreshTimer = setTimeout(() => {
     overviewRefreshTimer = null;
+    if (!detail1x1Enabled || replayActive || mapZoom >= DETAIL_ZOOM_THRESHOLD) {
+      overviewStale = true;
+      return;
+    }
+    if (overviewInFlight) {
+      overviewStale = true;
+      scheduleOverviewRefresh(OVERVIEW_LIVE_THROTTLE_MS);
+      return;
+    }
     fetchWorldOverview(0);
   }, delayMs);
 }
@@ -3163,10 +3270,14 @@ async function fetchTile(tx, tz, expectedVersion = 1) {
   const key = `${tx},${tz}`;
   if (tileInFlight.has(key)) return;
   tileInFlight.add(key);
+  let receivedVersion = 0;
   try {
     const resp = await fetch(`/api/tiles/${tx}/${tz}?v=${expectedVersion}`, { cache: 'no-cache' });
     if (resp.status === 204 || resp.status === 404) {
-      delete tileIndex[key];
+      const curMeta = tileIndex[key];
+      if (curMeta && curMeta.v <= expectedVersion && !tileCache.has(key)) {
+        delete tileIndex[key];
+      }
       return;
     }
     if (!resp.ok) return;
@@ -3174,9 +3285,105 @@ async function fetchTile(tx, tz, expectedVersion = 1) {
     if (arr.byteLength !== TILE_BYTES) return;
     const buf = new Uint8Array(arr);
     const v = Number(resp.headers.get('x-tile-version')) || expectedVersion;
+    receivedVersion = v;
     renderDecodedTileCanvas(tx, tz, buf, v);
   } catch {} finally {
     tileInFlight.delete(key);
+    const curMeta = tileIndex[key];
+    if (receivedVersion > 0 && curMeta && curMeta.v > receivedVersion) {
+      scheduleTileSync();
+    }
+  }
+}
+
+async function fetchTilesBatch(items) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const batch = [];
+  for (const it of items) {
+    if (batch.length >= TILE_BATCH_MAX) break;
+    if (!tileInFlight.has(it.key)) {
+      tileInFlight.add(it.key);
+      batch.push(it);
+    }
+  }
+  if (batch.length === 0) return;
+
+  const keysParam = batch.map((it) => `${it.tx},${it.tz}`).join(';');
+  const receivedVersions = new Map();
+  let fallback = false;
+  try {
+    const resp = await fetch(`/api/tiles/batch?keys=${keysParam}`, { cache: 'no-cache' });
+    if (resp.status === 204) {
+      for (const it of batch) {
+        const curMeta = tileIndex[it.key];
+        if (curMeta && curMeta.v <= it.v && !tileCache.has(it.key)) {
+          delete tileIndex[it.key];
+        }
+      }
+      return;
+    }
+    if (resp.status !== 200) {
+      fallback = true;
+      return;
+    }
+    const arr = await resp.arrayBuffer();
+    if (arr.byteLength < 2) {
+      fallback = true;
+      return;
+    }
+    const bytes = new Uint8Array(arr);
+    const view = new DataView(arr);
+    const count = view.getUint16(0, false);
+    const ENTRY_HEADER_BYTES = 6;
+    const ENTRY_TOTAL_BYTES = ENTRY_HEADER_BYTES + TILE_BYTES;
+    if (arr.byteLength < 2 + count * ENTRY_TOTAL_BYTES) {
+      fallback = true;
+      return;
+    }
+    let off = 2;
+    for (let i = 0; i < count; i++) {
+      const tx = view.getUint8(off);
+      const tz = view.getUint8(off + 1);
+      const version = view.getUint32(off + 2, false);
+      off += ENTRY_HEADER_BYTES;
+      const buf = new Uint8Array(TILE_BYTES);
+      buf.set(bytes.subarray(off, off + TILE_BYTES));
+      off += TILE_BYTES;
+      if (tx < TILES_X && tz < TILES_Z) {
+        const k = `${tx},${tz}`;
+        receivedVersions.set(k, version);
+        renderDecodedTileCanvas(tx, tz, buf, version);
+      }
+    }
+    for (const it of batch) {
+      if (!receivedVersions.has(it.key)) {
+        const curMeta = tileIndex[it.key];
+        if (curMeta && curMeta.v <= it.v && !tileCache.has(it.key)) {
+          delete tileIndex[it.key];
+        }
+      }
+    }
+  } catch {
+    // Keep silent on transient network error to avoid 16x retry storm
+  } finally {
+    for (const it of batch) {
+      tileInFlight.delete(it.key);
+    }
+    if (fallback) {
+      for (const it of batch) {
+        fetchTile(it.tx, it.tz, it.v);
+      }
+    } else if (receivedVersions.size > 0) {
+      let needsResync = false;
+      for (const [k, rv] of receivedVersions.entries()) {
+        const curMeta = tileIndex[k];
+        if (curMeta && curMeta.v > rv) {
+          needsResync = true;
+          break;
+        }
+      }
+      if (needsResync) scheduleTileSync();
+    }
   }
 }
 
@@ -3188,7 +3395,11 @@ async function fetchTileIndex() {
       totalBlocks1x1 = Number(data.total_blocks_1x1 || 0);
       const ov = Number(data.overview_version || 0);
       if (totalBlocks1x1 > 0 && (!overviewBuf || ov > overviewVersion)) {
-        fetchWorldOverview(ov);
+        if (overviewBuf && mapZoom >= DETAIL_ZOOM_THRESHOLD) {
+          overviewStale = true;
+        } else {
+          fetchWorldOverview(ov);
+        }
       }
       syncVisibleTiles();
     }
@@ -3207,9 +3418,13 @@ function applyLiveTileVersions(tileVersions) {
     }
   }
   if (!anyChanged) return;
+  overviewStale = true;
   if (detail1x1Enabled && !replayActive) {
-    if (mapZoom >= DETAIL_ZOOM_THRESHOLD) scheduleTileSync();
-    scheduleOverviewRefresh(700);
+    if (mapZoom >= DETAIL_ZOOM_THRESHOLD) {
+      scheduleTileSync();
+    } else {
+      scheduleOverviewRefresh(OVERVIEW_LIVE_THROTTLE_MS);
+    }
   }
 }
 
@@ -3221,6 +3436,7 @@ function applyLiveBlocksFlat(flat, tileVersions) {
       tileIndex[k] = { v: Number(v) || 1, n: prev ? prev.n : 1 };
     }
   }
+  const touchedTiles = overviewBuf ? new Set() : null;
   for (let i = 0; i + 2 < flat.length; i += 3) {
     const wx = Number(flat[i]);
     const wz = Number(flat[i + 1]);
@@ -3240,11 +3456,14 @@ function applyLiveBlocksFlat(flat, tileVersions) {
     if (!entry) continue;
     const lx = rx & 255;
     const lz = rz & 255;
-    entry.buf[(lz << 8) | lx] = code;
+    const idx = (lz << 8) | lx;
+    entry.buf[idx] = code;
+    if (entry.imgU32) entry.imgU32[idx] = MAP_PALETTE_U32[code];
     entry.lastUsed = Date.now();
     if (tileVersions && tileVersions[key] != null) {
       entry.version = Number(tileVersions[key]) || entry.version;
     }
+    if (touchedTiles) touchedTiles.add(entry);
     if (code === 0) {
       entry.ctx.clearRect(lx, lz, 1, 1);
     } else {
@@ -3255,9 +3474,18 @@ function applyLiveBlocksFlat(flat, tileVersions) {
       }
     }
   }
+  if (touchedTiles && touchedTiles.size > 0) {
+    for (const ent of touchedTiles) {
+      patchOverviewFromTile(ent.tx, ent.tz, ent.buf);
+    }
+  }
+  overviewStale = true;
   if (detail1x1Enabled && !replayActive) {
-    if (mapZoom >= DETAIL_ZOOM_THRESHOLD) scheduleTileSync();
-    scheduleOverviewRefresh(1200);
+    if (mapZoom >= DETAIL_ZOOM_THRESHOLD) {
+      scheduleTileSync();
+    } else {
+      scheduleOverviewRefresh(OVERVIEW_LIVE_THROTTLE_MS);
+    }
   }
 }
 
@@ -3278,9 +3506,24 @@ function syncVisibleTiles() {
   const stage = el('mapStage');
   if (!layer || !stage) return;
   const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive;
+  const transitionedFromDetail = wasDetailZoom && !active;
+  wasDetailZoom = active;
   layer.classList.toggle('hidden-layer', !active);
   renderBlockGrid();
-  if (!active) return;
+  if (!active) {
+    if (detail1x1Enabled && !replayActive && overviewStale) {
+      if (transitionedFromDetail) {
+        if (overviewRefreshTimer) {
+          clearTimeout(overviewRefreshTimer);
+          overviewRefreshTimer = null;
+        }
+        fetchWorldOverview(0);
+      } else if (!overviewRefreshTimer && !overviewInFlight) {
+        fetchWorldOverview(0);
+      }
+    }
+    return;
+  }
 
   const sw = stage.clientWidth || 1;
   const sh = stage.clientHeight || 1;
@@ -3295,6 +3538,8 @@ function syncVisibleTiles() {
   const tz1 = Math.min(TILES_Z - 1, Math.floor((v1 * MAP_H) / TILE_SIZE));
 
   const keep = new Set();
+  const toFetch = [];
+  const now = Date.now();
   for (let tx = tx0; tx <= tx1; tx++) {
     for (let tz = tz0; tz <= tz1; tz++) {
       const key = `${tx},${tz}`;
@@ -3303,16 +3548,19 @@ function syncVisibleTiles() {
       keep.add(key);
       const cached = tileCache.get(key);
       if (cached) {
-        cached.lastUsed = Date.now();
-        if (cached.version < meta.v) {
-          fetchTile(tx, tz, meta.v);
+        cached.lastUsed = now;
+        if (cached.version < meta.v && !tileInFlight.has(key)) {
+          toFetch.push({ tx, tz, key, v: meta.v });
         }
-      } else {
-        fetchTile(tx, tz, meta.v);
+      } else if (!tileInFlight.has(key)) {
+        toFetch.push({ tx, tz, key, v: meta.v });
       }
     }
   }
   evictTileCacheIfNeeded(keep);
+  for (let i = 0; i < toFetch.length; i += TILE_BATCH_MAX) {
+    fetchTilesBatch(toFetch.slice(i, i + TILE_BATCH_MAX));
+  }
 }
 
 function renderBlockGrid() {
