@@ -814,6 +814,40 @@ input[type="range"] {
   opacity: 0;
 }
 
+.tiles-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 0.14s ease;
+}
+
+.tiles-layer.hidden-layer {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.tile-canvas {
+  position: absolute;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+}
+
+.block-grid-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 9;
+}
+
+.block-grid-canvas.hidden-layer {
+  opacity: 0;
+  visibility: hidden;
+}
+
 .grid-overlay {
   position: absolute;
   inset: 0;
@@ -986,6 +1020,8 @@ input[type="range"] {
 
 .map-stage.replay-open #markersLayer,
 .map-stage.replay-open #waypointsLayer,
+.map-stage.replay-open #tilesLayer,
+.map-stage.replay-open #blockGridCanvas,
 .map-stage.replay-open #trailCanvas,
 .map-stage.replay-open #measureCanvas,
 .map-stage.replay-open #measureBadge {

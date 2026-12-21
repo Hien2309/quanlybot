@@ -4,6 +4,13 @@ const MAP_W = 5632;
 const MAP_H = 3712;
 const MAP_IMG_W = 704;
 const MAP_IMG_H = 464;
+const TILE_SIZE = 256;
+const TILES_X = 22;
+const TILES_Z = 15;
+const TILE_BYTES = 16384;
+const MAX_MAP_ZOOM = 32;
+const DETAIL_ZOOM_THRESHOLD = 2.2;
+const TILE_CACHE_MAX = 48;
 const BOT_ONLINE_MS = 45000;
 const BOT_DELAYED_MS = 15000;
 const SSE_WATCHDOG_MS = 38000;
@@ -48,6 +55,7 @@ let soundEnabled = Boolean(prefs.soundEnabled);
 let gridHidden = Boolean(prefs.gridHidden);
 let labelsHidden = Boolean(prefs.labelsHidden);
 let trailHidden = Boolean(prefs.trailHidden);
+let detail1x1Enabled = prefs.detail1x1Enabled !== false;
 let botSortMode = prefs.botSortMode || 'built';
 let tvMode = Boolean(prefs.tvMode);
 let measureMode = false;
@@ -74,6 +82,11 @@ let mapZoom = 1;
 let mapPanX = 0;
 let mapPanY = 0;
 let mapDragMoved = false;
+let tileIndex = {};
+const tileCache = new Map(); // "tx,tz" -> { tx, tz, version, buf, canvas, ctx, lastUsed }
+const tileInFlight = new Set();
+let tileSyncTimer = null;
+let totalBlocks1x1 = 0;
 
 let reloadTimer = null;
 let reloadTimerIncludeCells = false;
@@ -208,6 +221,7 @@ function savePrefs() {
       gridHidden,
       labelsHidden,
       trailHidden,
+      detail1x1Enabled,
       botSortMode,
       tvMode,
     }));
@@ -265,7 +279,7 @@ function getDefaultMapHudText() {
   if (typeof window !== 'undefined' && window.innerWidth <= 680) {
     return 'Chạm bản đồ xem tọa độ • Chụm 2 ngón để zoom';
   }
-  return 'Rê chuột xem X / Z • Cuộn hoặc chụm để zoom • Phím G/L/T/M/P/R/F';
+  return 'Rê chuột xem X / Z • Cuộn hoặc chụm để zoom (32×) • Phím G/L/T/B/M/P/R/F';
 }
 
 function positionTipClamped(tip, wrap, clientX, edgePad = 6) {
@@ -577,6 +591,9 @@ function applyLivePatch(msg) {
     }
     appendFlatCells(flat);
     pushHeatCells(flat);
+  }
+  if (Array.isArray(msg.blocks_flat) && msg.blocks_flat.length > 0) {
+    applyLiveBlocksFlat(msg.blocks_flat, msg.tile_versions || null);
   }
   scheduleRender('live');
 }
@@ -2821,6 +2838,7 @@ function connectSSE(isProbe = false) {
     if (msg.type === 'resync') {
       trackEventMeta(msg, true, false);
       loadState(true).catch(() => {});
+      fetchTileIndex();
       return;
     }
     if (msg.type === 'patch') {
@@ -2937,6 +2955,299 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+// ==================== 1×1 MINIMAP TILE RENDERER ====================
+
+function getTileColorRgba(code, wx, wz) {
+  const odd = (wx + wz) & 1;
+  if (code === 1) return odd ? [64, 54, 114, 245] : [50, 42, 92, 245]; // Obsidian 2-tone block grid
+  if (code === 2) return odd ? [220, 108, 255, 255] : [192, 76, 240, 255]; // Crying Obsidian amethyst
+  if (code === 3) return odd ? [126, 144, 174, 238] : [108, 124, 152, 238]; // Other solid
+  return [0, 0, 0, 0];
+}
+
+function getTileBlockStyle(code, wx, wz) {
+  const [r, g, b, a] = getTileColorRgba(code, wx, wz);
+  if (a === 0) return null;
+  return `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+}
+
+function getLoadedBlockCodeAtWorld(wx, wz) {
+  const rx = Math.floor(wx) - MAP_MIN_X;
+  const rz = Math.floor(wz) - MAP_MIN_Z;
+  if (rx < 0 || rx >= MAP_W || rz < 0 || rz >= MAP_H) return -1;
+  const tx = rx >> 8;
+  const tz = rz >> 8;
+  const entry = tileCache.get(`${tx},${tz}`);
+  if (!entry || !entry.buf) return -1;
+  const lx = rx & 255;
+  const lz = rz & 255;
+  const idx = (lz << 8) | lx;
+  return (entry.buf[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
+}
+
+function evictTileCacheIfNeeded(keepKeys) {
+  if (tileCache.size <= TILE_CACHE_MAX) return;
+  const entries = Array.from(tileCache.entries())
+    .filter(([k]) => !keepKeys.has(k))
+    .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+  for (const [k, ent] of entries) {
+    if (tileCache.size <= TILE_CACHE_MAX) break;
+    if (ent.canvas && ent.canvas.parentNode) ent.canvas.parentNode.removeChild(ent.canvas);
+    tileCache.delete(k);
+  }
+}
+
+function renderDecodedTileCanvas(tx, tz, buf, version) {
+  const layer = el('tilesLayer');
+  if (!layer) return null;
+  const key = `${tx},${tz}`;
+  let entry = tileCache.get(key);
+  if (!entry) {
+    const canvas = document.createElement('canvas');
+    canvas.width = TILE_SIZE;
+    canvas.height = TILE_SIZE;
+    canvas.className = 'tile-canvas';
+    canvas.style.left = `${((tx * TILE_SIZE) / MAP_W) * 100}%`;
+    canvas.style.top = `${((tz * TILE_SIZE) / MAP_H) * 100}%`;
+    canvas.style.width = `${(TILE_SIZE / MAP_W) * 100}%`;
+    canvas.style.height = `${(TILE_SIZE / MAP_H) * 100}%`;
+    const ctx = canvas.getContext('2d');
+    entry = { tx, tz, version, buf, canvas, ctx, lastUsed: Date.now() };
+    tileCache.set(key, entry);
+    layer.appendChild(canvas);
+  } else {
+    entry.buf = buf;
+    entry.version = version;
+    entry.lastUsed = Date.now();
+    if (!entry.canvas.parentNode) layer.appendChild(entry.canvas);
+  }
+
+  const imgData = entry.ctx.createImageData(TILE_SIZE, TILE_SIZE);
+  const data = imgData.data;
+  const baseX = MAP_MIN_X + tx * TILE_SIZE;
+  const baseZ = MAP_MIN_Z + tz * TILE_SIZE;
+  for (let lz = 0; lz < TILE_SIZE; lz++) {
+    const wz = baseZ + lz;
+    const rowOff = lz << 8;
+    for (let lx = 0; lx < TILE_SIZE; lx++) {
+      const idx = rowOff | lx;
+      const code = (buf[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
+      if (code === 0) continue;
+      const [r, g, b, a] = getTileColorRgba(code, baseX + lx, wz);
+      const p = idx << 2;
+      data[p] = r;
+      data[p + 1] = g;
+      data[p + 2] = b;
+      data[p + 3] = a;
+    }
+  }
+  entry.ctx.putImageData(imgData, 0, 0);
+  return entry;
+}
+
+async function fetchTile(tx, tz, expectedVersion = 1) {
+  const key = `${tx},${tz}`;
+  if (tileInFlight.has(key)) return;
+  tileInFlight.add(key);
+  try {
+    const resp = await fetch(`/api/tiles/${tx}/${tz}?v=${expectedVersion}`, { cache: 'no-cache' });
+    if (resp.status === 204 || resp.status === 404) {
+      delete tileIndex[key];
+      return;
+    }
+    if (!resp.ok) return;
+    const arr = await resp.arrayBuffer();
+    if (arr.byteLength !== TILE_BYTES) return;
+    const buf = new Uint8Array(arr);
+    const v = Number(resp.headers.get('x-tile-version')) || expectedVersion;
+    renderDecodedTileCanvas(tx, tz, buf, v);
+  } catch {} finally {
+    tileInFlight.delete(key);
+  }
+}
+
+async function fetchTileIndex() {
+  try {
+    const data = await api('/api/tiles/index', { timeoutMs: 8000 });
+    if (data && data.tiles && typeof data.tiles === 'object') {
+      tileIndex = data.tiles;
+      totalBlocks1x1 = Number(data.total_blocks_1x1 || 0);
+      syncVisibleTiles();
+    }
+  } catch {}
+}
+
+function applyLiveBlocksFlat(flat, tileVersions) {
+  if (!Array.isArray(flat) || flat.length < 3) return;
+  if (tileVersions && typeof tileVersions === 'object') {
+    for (const [k, v] of Object.entries(tileVersions)) {
+      const prev = tileIndex[k];
+      tileIndex[k] = { v: Number(v) || 1, n: prev ? prev.n : 1 };
+    }
+  }
+  for (let i = 0; i + 2 < flat.length; i += 3) {
+    const wx = Number(flat[i]);
+    const wz = Number(flat[i + 1]);
+    const code = Number(flat[i + 2]) & 3;
+    if (!Number.isInteger(wx) || !Number.isInteger(wz)) continue;
+    const rx = wx - MAP_MIN_X;
+    const rz = wz - MAP_MIN_Z;
+    if (rx < 0 || rx >= MAP_W || rz < 0 || rz >= MAP_H) continue;
+    const tx = rx >> 8;
+    const tz = rz >> 8;
+    const key = `${tx},${tz}`;
+    if (!tileIndex[key] && code > 0) {
+      tileIndex[key] = { v: 1, n: 1 };
+    }
+    const entry = tileCache.get(key);
+    if (!entry) continue;
+    const lx = rx & 255;
+    const lz = rz & 255;
+    const idx = (lz << 8) | lx;
+    const byteIdx = idx >>> 2;
+    const shift = (idx & 3) << 1;
+    entry.buf[byteIdx] = (entry.buf[byteIdx] & ~(3 << shift)) | (code << shift);
+    entry.lastUsed = Date.now();
+    if (tileVersions && tileVersions[key] != null) {
+      entry.version = Number(tileVersions[key]) || entry.version;
+    }
+    if (code === 0) {
+      entry.ctx.clearRect(lx, lz, 1, 1);
+    } else {
+      const style = getTileBlockStyle(code, wx, wz);
+      if (style) {
+        entry.ctx.fillStyle = style;
+        entry.ctx.fillRect(lx, lz, 1, 1);
+      }
+    }
+  }
+  if (detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive) {
+    scheduleTileSync();
+  }
+}
+
+function scheduleTileSync() {
+  if (tileSyncTimer) return;
+  tileSyncTimer = setTimeout(() => {
+    tileSyncTimer = null;
+    syncVisibleTiles();
+  }, 80);
+}
+
+function syncVisibleTiles() {
+  const layer = el('tilesLayer');
+  const stage = el('mapStage');
+  if (!layer || !stage) return;
+  const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive;
+  layer.classList.toggle('hidden-layer', !active);
+  renderBlockGrid();
+  if (!active) return;
+
+  const sw = stage.clientWidth || 1;
+  const sh = stage.clientHeight || 1;
+  const u0 = Math.max(0, -mapPanX / (sw * mapZoom));
+  const v0 = Math.max(0, -mapPanY / (sh * mapZoom));
+  const u1 = Math.min(1, (sw - mapPanX) / (sw * mapZoom));
+  const v1 = Math.min(1, (sh - mapPanY) / (sh * mapZoom));
+
+  const tx0 = Math.max(0, Math.floor((u0 * MAP_W) / TILE_SIZE));
+  const tx1 = Math.min(TILES_X - 1, Math.floor((u1 * MAP_W) / TILE_SIZE));
+  const tz0 = Math.max(0, Math.floor((v0 * MAP_H) / TILE_SIZE));
+  const tz1 = Math.min(TILES_Z - 1, Math.floor((v1 * MAP_H) / TILE_SIZE));
+
+  const keep = new Set();
+  for (let tx = tx0; tx <= tx1; tx++) {
+    for (let tz = tz0; tz <= tz1; tz++) {
+      const key = `${tx},${tz}`;
+      const meta = tileIndex[key];
+      if (!meta || meta.n <= 0) continue;
+      keep.add(key);
+      const cached = tileCache.get(key);
+      if (cached) {
+        cached.lastUsed = Date.now();
+        if (cached.version < meta.v) {
+          fetchTile(tx, tz, meta.v);
+        }
+      } else {
+        fetchTile(tx, tz, meta.v);
+      }
+    }
+  }
+  evictTileCacheIfNeeded(keep);
+}
+
+function renderBlockGrid() {
+  const canvas = el('blockGridCanvas');
+  const stage = el('mapStage');
+  if (!canvas || !stage) return;
+  const showBlock = detail1x1Enabled && mapZoom >= 10 && !replayActive;
+  const showChunk = detail1x1Enabled && mapZoom >= 6 && !replayActive;
+  if (!showChunk) {
+    canvas.classList.add('hidden-layer');
+    return;
+  }
+  canvas.classList.remove('hidden-layer');
+  const w = Math.max(1, stage.clientWidth);
+  const h = Math.max(1, stage.clientHeight);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const tw = Math.round(w * dpr);
+  const th = Math.round(h * dpr);
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const pxPerBlockX = (w * mapZoom) / MAP_W;
+  const pxPerBlockZ = (h * mapZoom) / MAP_H;
+  const wx0 = MAP_MIN_X + (-mapPanX / pxPerBlockX);
+  const wz0 = MAP_MIN_Z + (-mapPanY / pxPerBlockZ);
+  const wx1 = wx0 + w / pxPerBlockX;
+  const wz1 = wz0 + h / pxPerBlockZ;
+
+  if (showBlock && pxPerBlockX >= 1.5 && pxPerBlockZ >= 1.5) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    const sx0 = Math.max(MAP_MIN_X, Math.floor(wx0));
+    const sx1 = Math.min(MAP_MIN_X + MAP_W, Math.ceil(wx1));
+    for (let wx = sx0; wx <= sx1; wx++) {
+      const x = (wx - MAP_MIN_X) * pxPerBlockX + mapPanX;
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+    }
+    const sz0 = Math.max(MAP_MIN_Z, Math.floor(wz0));
+    const sz1 = Math.min(MAP_MIN_Z + MAP_H, Math.ceil(wz1));
+    for (let wz = sz0; wz <= sz1; wz++) {
+      const y = (wz - MAP_MIN_Z) * pxPerBlockZ + mapPanY;
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+    }
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = 'rgba(52, 211, 189, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  const cx0 = Math.max(MAP_MIN_X, Math.floor(wx0 / 16) * 16);
+  const cx1 = Math.min(MAP_MIN_X + MAP_W, Math.ceil(wx1 / 16) * 16);
+  for (let wx = cx0; wx <= cx1; wx += 16) {
+    const x = (wx - MAP_MIN_X) * pxPerBlockX + mapPanX;
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
+  }
+  const cz0 = Math.max(MAP_MIN_Z, Math.floor(wz0 / 16) * 16);
+  const cz1 = Math.min(MAP_MIN_Z + MAP_H, Math.ceil(wz1 / 16) * 16);
+  for (let wz = cz0; wz <= cz1; wz += 16) {
+    const y = (wz - MAP_MIN_Z) * pxPerBlockZ + mapPanY;
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+  }
+  ctx.stroke();
+}
+
 // ==================== MAP ZOOM, PAN & TOUCH PINCH ====================
 
 let focusMapOnPos = null;
@@ -2965,6 +3276,8 @@ function setupMapInteractions() {
       rafPending = false;
       viewport.style.transform = `translate3d(${mapPanX}px, ${mapPanY}px, 0) scale(${mapZoom})`;
       if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
+      renderBlockGrid();
+      scheduleTileSync();
     });
   }
 
@@ -2972,7 +3285,7 @@ function setupMapInteractions() {
     const rect = stage.getBoundingClientRect();
     const ox = clientX - rect.left;
     const oy = clientY - rect.top;
-    const clamped = Math.max(1, Math.min(6, nextZoom));
+    const clamped = Math.max(1, Math.min(MAX_MAP_ZOOM, nextZoom));
     const ratio = clamped / mapZoom;
     mapPanX = ox - (ox - mapPanX) * ratio;
     mapPanY = oy - (oy - mapPanY) * ratio;
@@ -2993,21 +3306,24 @@ function setupMapInteractions() {
       const rid = `R${row}C${col}`;
       const reg = state.regions.find((x) => x.id === rid);
       const regPct = reg && reg.total_blocks > 0 ? ((reg.placed_blocks / reg.total_blocks) * 100).toFixed(1) : null;
+      const bCode = (detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD) ? getLoadedBlockCodeAtWorld(wx, wz) : -1;
+      const bLabel = bCode === 1 ? ' • Block: Obsidian' : (bCode === 2 ? ' • Block: Crying Obsidian' : (bCode === 3 ? ' • Block: Khác' : (bCode === 0 ? ' • Block: Chưa đặt' : '')));
       const extra = reg ? ` (${regPct}% • ${STATUS_LABEL[reg.status] || reg.status})` : '';
-      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}`;
+      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
     }
   }
 
   stage.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
     zoomAt(mapZoom * factor, e.clientX, e.clientY);
     updateHudAt(e.clientX, e.clientY);
   }, { passive: false });
 
   stage.addEventListener('dblclick', (e) => {
     if (e.target.closest('.bot-marker') || e.target.closest('.wp-marker') || measureMode || pinMode) return;
-    zoomAt(mapZoom >= 2.6 ? 1 : Math.min(6, mapZoom * 1.8), e.clientX, e.clientY);
+    const next = mapZoom < 2.5 ? 3.2 : (mapZoom < 9 ? 12 : 1);
+    zoomAt(next, e.clientX, e.clientY);
   });
 
   function clientToWorld(clientX, clientY) {
@@ -3138,7 +3454,7 @@ function setupMapInteractions() {
     if (!rect.width || !rect.height) return;
     const u = Math.min(1, Math.max(0, (wx - MAP_MIN_X) / MAP_W));
     const v = Math.min(1, Math.max(0, (wz - MAP_MIN_Z) / MAP_H));
-    mapZoom = Math.min(6, Math.max(mapZoom, targetZoom));
+    mapZoom = Math.min(MAX_MAP_ZOOM, Math.max(mapZoom, targetZoom));
     mapPanX = rect.width * 0.5 - u * rect.width * mapZoom;
     mapPanY = rect.height * 0.5 - v * rect.height * mapZoom;
     applyTransform();
@@ -3221,6 +3537,13 @@ function syncToggleUi() {
     trBtn.classList.toggle('active', !trailHidden);
     trBtn.setAttribute('aria-pressed', String(!trailHidden));
   }
+
+  const dBtn = el('detailToggleBtn');
+  if (dBtn) {
+    dBtn.classList.toggle('active', detail1x1Enabled);
+    dBtn.setAttribute('aria-pressed', String(detail1x1Enabled));
+  }
+  syncVisibleTiles();
 
   const sBtn = el('soundToggleBtn');
   if (sBtn) {
@@ -3769,6 +4092,15 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
     savePrefs();
     syncToggleUi();
     if (!trailHidden) renderTrailCanvas();
+  });
+
+  el('detailToggleBtn')?.addEventListener('click', () => {
+    detail1x1Enabled = !detail1x1Enabled;
+    savePrefs();
+    syncToggleUi();
+    if (detail1x1Enabled && mapZoom < DETAIL_ZOOM_THRESHOLD) {
+      showToast('Phóng to ≥2.2× để xem chi tiết từng block 1×1');
+    }
   });
 
   el('followBotBtn')?.addEventListener('click', () => {
@@ -5268,6 +5600,7 @@ document.addEventListener('keydown', (e) => {
   if (k === 'g') el('gridToggleBtn')?.click();
   else if (k === 'l') el('labelsToggleBtn')?.click();
   else if (k === 't') el('trailToggleBtn')?.click();
+  else if (k === 'b') el('detailToggleBtn')?.click();
   else if (k === 'm') el('measureToggleBtn')?.click();
   else if (k === 'p') el('pinToggleBtn')?.click();
   else if (k === 'f') el('fullscreenBtn')?.click();
@@ -5316,6 +5649,7 @@ activateTab(activeTab);
 setupMapInteractions();
 hydrateFromCache();
 loadState(true).catch(() => {});
+fetchTileIndex();
 connectSSE();
 
 setInterval(() => {

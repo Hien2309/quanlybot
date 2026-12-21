@@ -152,6 +152,15 @@ export async function createDb({ dataDir }) {
         created_by TEXT NOT NULL DEFAULT 'Manager',
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS map_tiles (
+        tile_key INTEGER PRIMARY KEY,
+        tx INTEGER NOT NULL,
+        tz INTEGER NOT NULL,
+        data BYTEA NOT NULL,
+        block_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
     `));
 
     // Non-destructive batched backfill for legacy built_cells using physical insertion order (ctid)
@@ -374,6 +383,23 @@ export async function createDb({ dataDir }) {
         const res = await withDbRetry(() => pool.query('DELETE FROM waypoints WHERE id = $1 RETURNING *', [id]), 3);
         return res.rows[0] || null;
       },
+      async listMapTiles() {
+        const res = await withDbRetry(() => pool.query(
+          'SELECT tile_key, tx, tz, data, block_count, updated_at FROM map_tiles ORDER BY tile_key ASC'
+        ), 3);
+        return res.rows;
+      },
+      async upsertMapTile(t) {
+        await withDbRetry(() => pool.query(
+          `INSERT INTO map_tiles (tile_key, tx, tz, data, block_count, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (tile_key) DO UPDATE SET
+             data = excluded.data,
+             block_count = excluded.block_count,
+             updated_at = excluded.updated_at`,
+          [t.tile_key, t.tx, t.tz, t.data, t.block_count, t.updated_at]
+        ), 3);
+      },
       async close() {
         await pool.end();
       },
@@ -476,6 +502,15 @@ export async function createDb({ dataDir }) {
       note TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL DEFAULT 'Manager',
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS map_tiles (
+      tile_key INTEGER PRIMARY KEY,
+      tx INTEGER NOT NULL,
+      tz INTEGER NOT NULL,
+      data BLOB NOT NULL,
+      block_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
     );
   `);
 
@@ -621,6 +656,21 @@ export async function createDb({ dataDir }) {
     },
     async deleteWaypoint(id) {
       return sqlite.prepare('DELETE FROM waypoints WHERE id = ? RETURNING *').get(id) || null;
+    },
+    async listMapTiles() {
+      return sqlite.prepare(
+        'SELECT tile_key, tx, tz, data, block_count, updated_at FROM map_tiles ORDER BY tile_key ASC'
+      ).all();
+    },
+    async upsertMapTile(t) {
+      sqlite.prepare(
+        `INSERT INTO map_tiles (tile_key, tx, tz, data, block_count, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tile_key) DO UPDATE SET
+           data = excluded.data,
+           block_count = excluded.block_count,
+           updated_at = excluded.updated_at`
+      ).run(t.tile_key, t.tx, t.tz, t.data, t.block_count, t.updated_at);
     },
     async close() {
       sqlite.close();
