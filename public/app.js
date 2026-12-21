@@ -1135,7 +1135,7 @@ function renderHistoryChart() {
   }
 
   if (samples.length === 0) {
-    ctx.fillStyle = '#98a4bf';
+    ctx.fillStyle = '#a39ead';
     ctx.font = '11px sans-serif';
     ctx.fillText('Đang thu thập dữ liệu tốc độ...', 12, cssH / 2);
   } else {
@@ -1148,8 +1148,8 @@ function renderHistoryChart() {
 
     if (pts.length >= 2) {
       const grad = ctx.createLinearGradient(0, 6, 0, cssH - 18);
-      grad.addColorStop(0, 'rgba(168, 85, 247, 0.4)');
-      grad.addColorStop(1, 'rgba(34, 211, 238, 0.04)');
+      grad.addColorStop(0, 'rgba(184, 92, 255, 0.36)');
+      grad.addColorStop(1, 'rgba(184, 92, 255, 0.02)');
       ctx.beginPath();
       ctx.moveTo(pts[0][0], cssH - 18);
       for (const [x, y] of pts) ctx.lineTo(x, y);
@@ -1163,13 +1163,13 @@ function renderHistoryChart() {
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
-      ctx.strokeStyle = '#c084fc';
+      ctx.strokeStyle = '#b85cff';
       ctx.lineWidth = 2;
       ctx.stroke();
     }
 
     const last = pts[pts.length - 1];
-    ctx.fillStyle = '#22d3ee';
+    ctx.fillStyle = '#34d3bd';
     ctx.beginPath();
     ctx.arc(last[0], last[1], 3, 0, Math.PI * 2);
     ctx.fill();
@@ -1189,7 +1189,7 @@ function renderHistoryChart() {
       ctx.fill();
     }
 
-    ctx.fillStyle = '#98a4bf';
+    ctx.fillStyle = '#a39ead';
     ctx.font = '10px monospace';
     const startTxt = formatClock(samples[0].ts);
     const endTxt = formatClock(samples[samples.length - 1].ts);
@@ -1287,6 +1287,12 @@ function renderAnalytics() {
         btn.innerHTML = `<span>${esc(tile.label)}</span><strong>${esc(String(tile.val))}</strong>`;
         btn.addEventListener('click', () => {
           botStatusFilter = tile.filter;
+          onlineOnlyFilter = botStatusFilter === 'online';
+          const oBtn = el('onlineOnlyBtn');
+          if (oBtn) {
+            oBtn.classList.toggle('active', onlineOnlyFilter);
+            oBtn.setAttribute('aria-pressed', String(onlineOnlyFilter));
+          }
           syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
           activateTab('team');
           renderMembers();
@@ -1489,8 +1495,8 @@ function renderSpeedSparkline() {
 
   if (pts.length >= 2) {
     const grad = ctx.createLinearGradient(0, 0, 0, cssH);
-    grad.addColorStop(0, 'rgba(34, 211, 238, 0.34)');
-    grad.addColorStop(1, 'rgba(34, 211, 238, 0.02)');
+    grad.addColorStop(0, 'rgba(52, 211, 189, 0.34)');
+    grad.addColorStop(1, 'rgba(52, 211, 189, 0.02)');
     ctx.beginPath();
     ctx.moveTo(pts[0][0], cssH - 3);
     for (const [x, y] of pts) ctx.lineTo(x, y);
@@ -1504,7 +1510,7 @@ function renderSpeedSparkline() {
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
-    ctx.strokeStyle = '#22d3ee';
+    ctx.strokeStyle = '#34d3bd';
     ctx.lineWidth = 1.6;
     ctx.stroke();
   }
@@ -1512,7 +1518,7 @@ function renderSpeedSparkline() {
   const last = pts[pts.length - 1];
   ctx.beginPath();
   ctx.arc(last[0], last[1], 2.2, 0, Math.PI * 2);
-  ctx.fillStyle = '#67e8f9';
+  ctx.fillStyle = '#5eead4';
   ctx.fill();
 
   if (hoveredSparkIdx >= 0 && hoveredSparkIdx < pts.length) {
@@ -2329,7 +2335,8 @@ function renderMembers() {
 
       const rankCls = idx === 0 ? ' top1' : (idx === 1 ? ' top2' : (idx === 2 ? ' top3' : ''));
       const pillCls = !online ? 'todo' : (m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'done'));
-      card.className = `bot-card${isFocused ? ' focused' : ''}`;
+      const stateCls = !online ? ' is-offline' : (hasBotWarning(m) ? ' is-warn' : (m.status === 'refilling' ? ' is-refilling' : (m.status === 'building' ? ' is-building' : '')));
+      card.className = `bot-card${stateCls}${isFocused ? ' focused' : ''}`;
       card.innerHTML = `
         <div class="bot-head">
           <div>
@@ -3457,8 +3464,8 @@ function drawBotSpeedChart(samples) {
   ]);
   if (pts.length >= 2) {
     const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-    grad.addColorStop(0, 'rgba(34, 211, 238, 0.32)');
-    grad.addColorStop(1, 'rgba(34, 211, 238, 0.02)');
+    grad.addColorStop(0, 'rgba(52, 211, 189, 0.32)');
+    grad.addColorStop(1, 'rgba(52, 211, 189, 0.02)');
     ctx.beginPath();
     ctx.moveTo(pts[0][0], padT + plotH);
     for (const [x, y] of pts) ctx.lineTo(x, y);
@@ -3468,14 +3475,14 @@ function drawBotSpeedChart(samples) {
     ctx.fill();
     ctx.beginPath();
     pts.forEach(([x, y], i) => { if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-    ctx.strokeStyle = '#22d3ee';
+    ctx.strokeStyle = '#34d3bd';
     ctx.lineWidth = 1.8;
     ctx.stroke();
   }
   const last = pts[pts.length - 1];
   ctx.beginPath();
   ctx.arc(last[0], last[1], 2.8, 0, Math.PI * 2);
-  ctx.fillStyle = '#67e8f9';
+  ctx.fillStyle = '#5eead4';
   ctx.fill();
 
   const startTxt = formatClock(samples[0]?.ts);
@@ -3640,6 +3647,12 @@ document.addEventListener('click', (e) => {
 document.querySelectorAll('#botStatusFilters .btn-mini').forEach((btn) => {
   btn.addEventListener('click', () => {
     botStatusFilter = btn.dataset.bstatus || 'all';
+    onlineOnlyFilter = botStatusFilter === 'online';
+    const oBtn = el('onlineOnlyBtn');
+    if (oBtn) {
+      oBtn.classList.toggle('active', onlineOnlyFilter);
+      oBtn.setAttribute('aria-pressed', String(onlineOnlyFilter));
+    }
     syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
     renderMembers();
   });
@@ -3818,6 +3831,8 @@ el('botSortSelect')?.addEventListener('change', (e) => {
 
 el('onlineOnlyBtn')?.addEventListener('click', () => {
   onlineOnlyFilter = !onlineOnlyFilter;
+  botStatusFilter = onlineOnlyFilter ? 'online' : (botStatusFilter === 'online' ? 'all' : botStatusFilter);
+  syncFilterChipRow('#botStatusFilters', 'bstatus', botStatusFilter);
   const btn = el('onlineOnlyBtn');
   if (btn) {
     btn.classList.toggle('active', onlineOnlyFilter);
@@ -4219,9 +4234,9 @@ function renderReplayHistogram() {
     if (sum === 0) continue;
     const bh = Math.max(2, Math.round((sum / maxCount) * (h - 3)));
     const x = i * bw;
-    if (b.legacy > 0 && b.timed === 0) ctx.fillStyle = 'rgba(245, 158, 11, 0.55)';
-    else if (b.legacy > 0 && b.timed > 0) ctx.fillStyle = 'rgba(192, 132, 252, 0.72)';
-    else ctx.fillStyle = 'rgba(34, 211, 238, 0.75)';
+    if (b.legacy > 0 && b.timed === 0) ctx.fillStyle = 'rgba(232, 168, 56, 0.56)';
+    else if (b.legacy > 0 && b.timed > 0) ctx.fillStyle = 'rgba(184, 92, 255, 0.72)';
+    else ctx.fillStyle = 'rgba(52, 211, 189, 0.76)';
     ctx.fillRect(x, h - bh, Math.max(1, bw - 0.8), bh);
   }
   renderReplayHistPlayhead(Math.floor(replayIndex));
