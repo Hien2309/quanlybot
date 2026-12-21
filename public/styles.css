@@ -814,6 +814,10 @@ input[type="range"] {
   opacity: 0;
 }
 
+.built-canvas.world-map-underlay {
+  opacity: 0.22;
+}
+
 .world-overview-canvas {
   position: absolute;
   inset: 0;

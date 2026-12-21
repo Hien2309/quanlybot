@@ -1154,7 +1154,9 @@ function rebuildWorldOverviewIfNeeded() {
         if (gox >= OVERVIEW_W) break;
         const sx0 = ox * OVERVIEW_SCALE;
         let cryingByte = 0;
+        let cryingCount = 0;
         let obsByte = 0;
+        let obsCount = 0;
         let bestTerrain = 0;
         let bestCount = 0;
         let touchedCount = 0;
@@ -1166,8 +1168,10 @@ function rebuildWorldOverviewIfNeeded() {
             const cid = b >>> 2;
             if (cid === 62) {
               if (!cryingByte) cryingByte = b;
+              cryingCount++;
             } else if (cid === 63) {
               if (!obsByte) obsByte = b;
+              obsCount++;
             } else {
               const prev = overviewFreqScratch[b];
               if (prev === 0) overviewTouchedScratch[touchedCount++] = b;
@@ -1183,7 +1187,15 @@ function rebuildWorldOverviewIfNeeded() {
         for (let ti = 0; ti < touchedCount; ti++) {
           overviewFreqScratch[overviewTouchedScratch[ti]] = 0;
         }
-        overviewBuf[dstRow + ox] = cryingByte || obsByte || bestTerrain;
+        let chosen = bestTerrain;
+        if (cryingCount > 0 && obsCount > 0) {
+          chosen = cryingCount >= obsCount ? cryingByte : obsByte;
+        } else if (cryingCount > 0) {
+          chosen = cryingByte;
+        } else if (obsCount > 0) {
+          chosen = obsByte;
+        }
+        overviewBuf[dstRow + ox] = chosen;
       }
     }
   }

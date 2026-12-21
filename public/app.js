@@ -3113,7 +3113,9 @@ function patchOverviewFromTile(tx, tz, buf) {
     for (let cx = 0; cx < cellW; cx++) {
       const baseX = cx << 2;
       let cryByte = 0;
+      let cryCount = 0;
       let obsByte = 0;
+      let obsCount = 0;
       let touchedLen = 0;
       let bestByte = 0;
       let bestCount = 0;
@@ -3126,8 +3128,10 @@ function patchOverviewFromTile(tx, tz, buf) {
           const cid = b >>> 2;
           if (cid === 62) {
             if (cryByte === 0) cryByte = b;
+            cryCount++;
           } else if (cid === 63) {
             if (obsByte === 0) obsByte = b;
+            obsCount++;
           } else {
             const prev = freq[b];
             if (prev === 0) touched[touchedLen++] = b;
@@ -3143,7 +3147,14 @@ function patchOverviewFromTile(tx, tz, buf) {
       for (let t = 0; t < touchedLen; t++) {
         freq[touched[t]] = 0;
       }
-      const chosen = cryByte || obsByte || bestByte;
+      let chosen = bestByte;
+      if (cryCount > 0 && obsCount > 0) {
+        chosen = cryCount >= obsCount ? cryByte : obsByte;
+      } else if (cryCount > 0) {
+        chosen = cryByte;
+      } else if (obsCount > 0) {
+        chosen = obsByte;
+      }
       const ovIdx = ovRow + cx;
       overviewBuf[ovIdx] = chosen;
       if (dst32) dst32[ovIdx] = MAP_PALETTE_U32[chosen];
@@ -3499,9 +3510,11 @@ function scheduleTileSync() {
 
 function syncVisibleTiles() {
   const overviewCanvas = el('worldOverviewCanvas');
+  const overviewShown = detail1x1Enabled && !replayActive && overviewBuf !== null;
   if (overviewCanvas) {
-    overviewCanvas.classList.toggle('hidden-layer', !(detail1x1Enabled && !replayActive && overviewBuf !== null));
+    overviewCanvas.classList.toggle('hidden-layer', !overviewShown);
   }
+  el('builtCanvas')?.classList.toggle('world-map-underlay', overviewShown);
   const layer = el('tilesLayer');
   const stage = el('mapStage');
   if (!layer || !stage) return;
