@@ -40,7 +40,7 @@ const BOT_STATUS_LABEL = {
   offline: 'Offline',
 };
 
-let state = { regions: [], members: [], supplies: [], logs: [], waypoints: [], summary: {}, speed_history: [] };
+let state = { regions: [], members: [], strangers: [], supplies: [], logs: [], waypoints: [], summary: {}, speed_history: [] };
 let builtCells = [];
 const builtCellKeys = new Set();
 let speedHistory = [];
@@ -221,6 +221,7 @@ let eraActiveBuf = null;
 
 const gridNodeMap = new Map();
 const markerNodeMap = new Map();
+const strangerNodeMap = new Map();
 const memberNodeMap = new Map();
 const memberSigMap = new Map();
 const regionRowMap = new Map();
@@ -617,6 +618,13 @@ function applyLivePatch(msg) {
     appendFlatCells(flat);
     pushHeatCells(flat);
   }
+  if (Array.isArray(msg.strangers)) {
+    state.strangers = msg.strangers;
+  }
+  if (Array.isArray(msg.logs)) {
+    state.logs = msg.logs;
+    if (activeTab === 'logs') renderLogs();
+  }
   if (Array.isArray(msg.blocks_flat) && msg.blocks_flat.length > 0) {
     applyLiveBlocksFlat(msg.blocks_flat, msg.tile_versions || null);
   } else if (msg.tile_versions && typeof msg.tile_versions === 'object') {
@@ -968,6 +976,7 @@ function actionBadgeMeta(action) {
   const a = String(action || '').toUpperCase();
   if (a.startsWith('REGION_')) return { cls: 'act-region', label: 'KHU' };
   if (a.startsWith('WAYPOINT_')) return { cls: 'act-wp', label: 'GHIM' };
+  if (a.startsWith('STRANGER_')) return { cls: 'act-stranger', label: 'LẠ' };
   if (a.startsWith('MEMBER_')) return { cls: 'act-bot', label: 'BOT' };
   if (a.startsWith('SUPPLY_')) return { cls: 'act-supply', label: 'KHO' };
   return { cls: '', label: a.slice(0, 6) || 'LOG' };
@@ -1602,6 +1611,20 @@ function renderAlerts() {
   const strip = el('alertStrip');
   if (!strip) return;
   const alerts = [];
+  const activeStrangers = Array.isArray(state.strangers) ? state.strangers : [];
+  for (const s of activeStrangers) {
+    const sts = s.last_seen ? Date.parse(s.last_seen) : NaN;
+    if (!Number.isNaN(sts) && Date.now() - sts > 50000) continue;
+    alerts.push({
+      bot: s.spotted_by || '',
+      strangerName: s.name,
+      x: s.x,
+      z: s.z,
+      critical: true,
+      sigKey: `stranger:${String(s.name || '').toLowerCase()}`,
+      label: `Player lạ: ${s.name} (${s.region_id || `${s.x},${s.z}`} • gần ${s.spotted_by || '?'})`,
+    });
+  }
   for (const m of state.members) {
     const t = getTele(m);
     const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
@@ -1660,8 +1683,14 @@ function renderAlerts() {
       btn.className = `alert-pill${a.critical ? ' critical' : ''}`;
       btn.dataset.alertKey = a.sigKey;
       btn.textContent = a.label;
-      btn.title = `Nhấn để tìm ${a.bot} trên bản đồ`;
-      btn.addEventListener('click', () => focusBotByName(a.bot, 2.8));
+      btn.title = a.strangerName ? `Nhấn để tới vị trí player lạ ${a.strangerName}` : `Nhấn để tìm ${a.bot} trên bản đồ`;
+      btn.addEventListener('click', () => {
+        if (a.strangerName && a.x != null && a.z != null && focusMapOnPos) {
+          focusMapOnPos(a.x, a.z, Math.max(mapZoom, 2.6));
+        } else {
+          focusBotByName(a.bot, 2.8);
+        }
+      });
       strip.appendChild(btn);
     }
     if (alerts.length > shown.length) {
@@ -2111,6 +2140,59 @@ function renderMarkers() {
     if (!seenNames.has(name)) {
       dot.remove();
       markerNodeMap.delete(name);
+    }
+  }
+
+  const seenStrangers = new Set();
+  const strangers = Array.isArray(state.strangers) ? state.strangers : [];
+  const nowMs = Date.now();
+  for (const s of strangers) {
+    if (!s || !s.name || s.x == null || s.z == null) continue;
+    const sts = s.last_seen ? Date.parse(s.last_seen) : NaN;
+    if (!Number.isNaN(sts) && (nowMs - sts) > 50000) continue;
+    const skey = String(s.name).toLowerCase();
+    seenStrangers.add(skey);
+    const rawLeft = ((s.x - MAP_MIN_X) / MAP_W) * 100;
+    const rawTop = ((s.z - MAP_MIN_Z) / MAP_H) * 100;
+    const leftPct = Math.max(0.5, Math.min(99.5, rawLeft));
+    const topPct = Math.max(0.5, Math.min(99.5, rawTop));
+    const edgeCls = `${leftPct > 72 ? ' label-left' : ''}${topPct > 86 ? ' label-top' : ''}`;
+    const nextClass = `stranger-marker${edgeCls}`;
+    const labelStr = `⚠ ${s.name}`;
+    const titleStr = `⚠ PLAYER LẠ: ${s.name} | X:${s.x} Y:${s.y ?? 319} Z:${s.z} | Khu: ${s.region_id || 'ngoài vùng'} | Phát hiện bởi: ${s.spotted_by || '?'}${s.dist != null ? ` (${s.dist}m)` : ''} | ${formatLastSeen(s.last_seen)}`;
+
+    let dot = strangerNodeMap.get(skey);
+    if (!dot) {
+      dot = document.createElement('div');
+      dot.setAttribute('role', 'button');
+      dot.tabIndex = 0;
+      const lbl = document.createElement('span');
+      dot.appendChild(lbl);
+      dot.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (mapDragMoved) return;
+        if (focusMapOnPos) focusMapOnPos(Number(dot.dataset.sx), Number(dot.dataset.sz), Math.max(mapZoom, 2.4));
+        copyText(`${dot.dataset.sx} ${dot.dataset.sy} ${dot.dataset.sz}`, `Đã copy tọa độ player lạ ${dot.dataset.sname}`);
+      });
+      strangerNodeMap.set(skey, dot);
+      layer.appendChild(dot);
+    }
+    dot.dataset.sname = s.name;
+    dot.dataset.sx = String(s.x);
+    dot.dataset.sy = String(s.y ?? 319);
+    dot.dataset.sz = String(s.z);
+    if (dot.className !== nextClass) dot.className = nextClass;
+    dot.style.left = `${leftPct}%`;
+    dot.style.top = `${topPct}%`;
+    if (dot.title !== titleStr) dot.title = titleStr;
+    if (dot.getAttribute('aria-label') !== titleStr) dot.setAttribute('aria-label', titleStr);
+    const lbl = dot.firstElementChild;
+    if (lbl && lbl.textContent !== labelStr) lbl.textContent = labelStr;
+  }
+  for (const [skey, dot] of strangerNodeMap.entries()) {
+    if (!seenStrangers.has(skey)) {
+      dot.remove();
+      strangerNodeMap.delete(skey);
     }
   }
 }

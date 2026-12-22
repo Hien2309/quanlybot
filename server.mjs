@@ -144,6 +144,42 @@ let lastAutoSnapshotBlocks = 0;
 let lastAutoSnapshotPlaced = 0;
 let autoSnapshotInFlight = false;
 const explicitOfflineAtMap = new Map();
+const STRANGER_TTL_MS = 45_000;
+const STRANGER_LOG_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_NEARBY_PLAYERS_PER_HB = 24;
+const nearbyStrangersMap = new Map(); // lowerName -> { name, x, y, z, dist, region_id, spotted_by, last_seen, last_seen_ms }
+const strangerLogCooldowns = new Map(); // lowerName -> lastLoggedMs
+
+function isKnownTeamMemberName(rawName) {
+  const lower = String(rawName || '').trim().toLowerCase();
+  if (!lower) return false;
+  for (const key of membersMap.keys()) {
+    if (String(key).toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+function getActiveStrangers(nowMs = Date.now()) {
+  const list = [];
+  for (const [k, s] of nearbyStrangersMap.entries()) {
+    if (!s || (nowMs - s.last_seen_ms) > STRANGER_TTL_MS || isKnownTeamMemberName(s.name)) {
+      nearbyStrangersMap.delete(k);
+      continue;
+    }
+    list.push({
+      name: s.name,
+      x: s.x,
+      y: s.y,
+      z: s.z,
+      dist: s.dist,
+      region_id: s.region_id,
+      spotted_by: s.spotted_by,
+      last_seen: s.last_seen,
+    });
+  }
+  list.sort((a, b) => a.name.localeCompare(b.name));
+  return list;
+}
 const builtTimelineFlat = []; // stride 4: [px, pz, tsMs (0 = legacy), builderIdx (0 = legacy/unknown)]
 const builderDict = [''];
 const builderIdxMap = new Map([['', 0]]);
@@ -695,6 +731,12 @@ function pruneStaleBotCaches(nowMs = Date.now()) {
       explicitOfflineAtMap.delete(name);
     }
   }
+  for (const [k, tsMs] of strangerLogCooldowns.entries()) {
+    if ((nowMs - tsMs) > STRANGER_LOG_COOLDOWN_MS * 2) {
+      strangerLogCooldowns.delete(k);
+    }
+  }
+  getActiveStrangers(nowMs);
 }
 
 function sendDiscordWebhook(title, description, color = 0xa855f7) {
@@ -895,6 +937,11 @@ function recordSpeedSample() {
     lastBotCachePruneMs = nowMs;
     pruneStaleBotCaches(nowMs);
   }
+  const strangerCountBefore = nearbyStrangersMap.size;
+  getActiveStrangers(nowMs);
+  if (nearbyStrangersMap.size !== strangerCountBefore) {
+    queueHeartbeatPatch('', '', null, null, null, true, false);
+  }
   if (totalBlocks1x1 > 0
       && !autoSnapshotInFlight
       && typeof db.insertMapSnapshot === 'function'
@@ -929,6 +976,7 @@ function getMemoryState() {
   return {
     regions: regionsList,
     members,
+    strangers: getActiveStrangers(),
     supplies: suppliesCache,
     logs: logsCache,
     waypoints: waypointsCache,
@@ -1722,6 +1770,8 @@ const pendingPatchRegions = new Set();
 let pendingPatchCellsFlat = [];
 let pendingPatchBlocksFlat = [];
 const pendingPatchTileVersions = new Map();
+let pendingPatchStrangers = false;
+let pendingPatchLogs = false;
 
 speedSampleTimer = setInterval(recordSpeedSample, SPEED_SAMPLE_INTERVAL_MS);
 speedSampleTimer.unref();
@@ -1772,9 +1822,11 @@ function pushSseEvent(eventObj) {
   return id;
 }
 
-function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = null, changedTileVersions = null) {
+function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = null, changedTileVersions = null, includeStrangers = false, includeLogs = false) {
   if (memberName) pendingPatchMembers.add(memberName);
   if (regionId) pendingPatchRegions.add(regionId);
+  if (includeStrangers) pendingPatchStrangers = true;
+  if (includeLogs) pendingPatchLogs = true;
   if (newPairs && newPairs.length > 0) {
     for (const [px, pz] of newPairs) {
       pendingPatchCellsFlat.push(px, pz);
@@ -1815,6 +1867,10 @@ function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = nul
         ? Object.fromEntries(pendingPatchTileVersions)
         : null;
       pendingPatchTileVersions.clear();
+      const sendStrangers = pendingPatchStrangers;
+      const sendLogs = pendingPatchLogs;
+      pendingPatchStrangers = false;
+      pendingPatchLogs = false;
 
       pushSseEvent({
         type: 'patch',
@@ -1825,6 +1881,8 @@ function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = nul
         ...(cellsFlat.length > 0 ? { cells_flat: cellsFlat } : {}),
         ...(blocksFlat.length > 0 ? { blocks_flat: blocksFlat } : {}),
         ...(tileVersionsObj ? { tile_versions: tileVersionsObj } : {}),
+        ...(sendStrangers ? { strangers: getActiveStrangers() } : {}),
+        ...(sendLogs ? { logs: logsCache.slice(0, 50) } : {}),
       });
     }, 100);
   }
@@ -3424,10 +3482,68 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      if (memberMutated || regionToUpdate || newPairs.length > 0 || newBlocksFlat.length > 0 || changedTileVersions.size > 0) {
+      let strangersChanged = false;
+      let logsAdded = false;
+      const selfLower = name.toLowerCase();
+      if (nearbyStrangersMap.has(selfLower)) {
+        nearbyStrangersMap.delete(selfLower);
+        strangersChanged = true;
+      }
+      if (!staleSeq && botStatus !== 'offline' && Array.isArray(body.nearby_players)) {
+        const nowMs = Date.now();
+        const seenByBot = new Set();
+        const maxN = Math.min(MAX_NEARBY_PLAYERS_PER_HB, body.nearby_players.length);
+        for (let i = 0; i < maxN; i++) {
+          const p = body.nearby_players[i];
+          if (!p || typeof p !== 'object') continue;
+          const pName = String(p.name || '').trim().slice(0, 64);
+          if (!pName) continue;
+          const key = pName.toLowerCase();
+          if (key === selfLower || isKnownTeamMemberName(pName)) continue;
+          const px = Number.isFinite(Number(p.x)) ? Math.round(Number(p.x)) : null;
+          const py = Number.isFinite(Number(p.y)) ? Math.round(Number(p.y)) : 319;
+          const pz = Number.isFinite(Number(p.z)) ? Math.round(Number(p.z)) : null;
+          if (px === null || pz === null) continue;
+          const dist = p.dist !== undefined && Number.isFinite(Number(p.dist)) ? Math.max(0, Math.round(Number(p.dist))) : null;
+          const pRegion = detectRegionFast(px, pz);
+          seenByBot.add(key);
+          nearbyStrangersMap.set(key, {
+            name: pName,
+            x: px,
+            y: py,
+            z: pz,
+            dist,
+            region_id: pRegion,
+            spotted_by: name,
+            last_seen: ts,
+            last_seen_ms: nowMs,
+          });
+          strangersChanged = true;
+          if (nowMs - (strangerLogCooldowns.get(key) || 0) >= STRANGER_LOG_COOLDOWN_MS) {
+            strangerLogCooldowns.set(key, nowMs);
+            const detailMsg = `Phát hiện player lạ ${pName} tại X:${px} Y:${py} Z:${pz}${dist != null ? ` (cách ${dist}m)` : ''}`;
+            await addLog(name, 'STRANGER_SPOTTED', pRegion, detailMsg);
+            logsAdded = true;
+            maybeSendDiscordAlert(
+              `stranger:${key}`,
+              `🚨 Player lạ: ${pName}`,
+              `Bot **${name}** phát hiện tại **${pRegion || 'ngoài vùng'}** (\`${px}, ${py}, ${pz}\`${dist != null ? `, cách ${dist}m` : ''})`,
+              0xef4444
+            );
+          }
+        }
+        for (const [k, s] of nearbyStrangersMap.entries()) {
+          if (s && s.spotted_by === name && !seenByBot.has(k) && (nowMs - s.last_seen_ms) > 5000) {
+            nearbyStrangersMap.delete(k);
+            strangersChanged = true;
+          }
+        }
+      }
+
+      if (memberMutated || regionToUpdate || newPairs.length > 0 || newBlocksFlat.length > 0 || changedTileVersions.size > 0 || strangersChanged || logsAdded) {
         stateRevision++;
         // Push live patch to browsers immediately (~100ms coalesce) & persist to DB asynchronously
-        queueHeartbeatPatch(memberMutated ? name : '', regionToUpdate, newPairs, newBlocksFlat, changedTileVersions);
+        queueHeartbeatPatch(memberMutated ? name : '', regionToUpdate, newPairs, newBlocksFlat, changedTileVersions, strangersChanged, logsAdded);
         if (botStatus === 'offline') {
           forceNextTileFlush = true;
           if (flushTimer) {
