@@ -54,6 +54,7 @@ const SNAPSHOT_INTERVAL_MS = 60000;
 const SNAPSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const OFFLINE_BOT_PRUNE_MS = 24 * 60 * 60 * 1000;
 const HEALTH_DB_FORCE_THROTTLE_MS = 30_000;
+const SERVER_BOOT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const DISCORD_WEBHOOK_URL = (process.env.DISCORD_WEBHOOK_URL || '').trim();
 const DISCORD_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 const MANAGER_PIN = (process.env.MANAGER_PIN || '').trim();
@@ -1777,7 +1778,7 @@ speedSampleTimer = setInterval(recordSpeedSample, SPEED_SAMPLE_INTERVAL_MS);
 speedSampleTimer.unref();
 ssePingTimer = setInterval(() => {
   if (sseClients.size > 0) {
-    const pingData = JSON.stringify({ ts: Date.now(), event_id: sseEventId, cells_version: cellsVersion });
+    const pingData = JSON.stringify({ ts: Date.now(), boot_id: SERVER_BOOT_ID, event_id: sseEventId, cells_version: cellsVersion });
     writeSse(`event: ping\ndata: ${pingData}\n\n`);
   }
 }, SSE_PING_INTERVAL_MS);
@@ -2022,7 +2023,7 @@ function sendPreencoded(res, status, entry, req = null) {
   res.end(entry.raw);
 }
 
-async function sendRawJsonBuf(res, status, bodyBuf, req = null) {
+async function sendRawJsonBuf(res, status, bodyBuf, req = null, extraHeaders = null) {
   if (res.destroyed || res.writableEnded) return;
   const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
   const cors = getCorsHeaders(req);
@@ -2031,6 +2032,7 @@ async function sendRawJsonBuf(res, status, bodyBuf, req = null) {
     ...cors,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...(extraHeaders || {}),
   };
 
   if (bodyBuf.length > 512) {
@@ -2057,7 +2059,7 @@ async function sendRawJsonBuf(res, status, bodyBuf, req = null) {
   res.end(bodyBuf);
 }
 
-function sendJson(res, status, data, req = null) {
+function sendJson(res, status, data, req = null, extraHeaders = null) {
   if (res.destroyed || res.writableEnded) return;
   const bodyBuf = Buffer.from(JSON.stringify(data), 'utf8');
   if (bodyBuf.length <= 512) {
@@ -2067,12 +2069,13 @@ function sendJson(res, status, data, req = null) {
       ...cors,
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      ...(extraHeaders || {}),
       'Content-Length': bodyBuf.length,
     });
     res.end(bodyBuf);
     return;
   }
-  return sendRawJsonBuf(res, status, bodyBuf, req);
+  return sendRawJsonBuf(res, status, bodyBuf, req, extraHeaders);
 }
 
 function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
@@ -2316,6 +2319,7 @@ const server = http.createServer(async (req, res) => {
     }
     const payload = Buffer.from(JSON.stringify({
       ok: dbOk,
+      boot_id: SERVER_BOOT_ID,
       db: db.mode,
       uptime: Math.floor(process.uptime()),
       sseClients: sseClients.size,
@@ -2370,7 +2374,7 @@ const server = http.createServer(async (req, res) => {
       });
       res.flushHeaders?.();
       res.write('retry: 3000\n');
-      res.write(`data: ${JSON.stringify({ type: 'connected', ts: nowIso(), event_id: sseEventId, cells_version: cellsVersion })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'connected', boot_id: SERVER_BOOT_ID, ts: nowIso(), event_id: sseEventId, cells_version: cellsVersion })}\n\n`);
       const sinceHeader = req.headers['last-event-id'];
       const sinceRaw = sinceHeader !== undefined && String(sinceHeader).trim() !== ''
         ? String(sinceHeader).trim()
@@ -2387,7 +2391,7 @@ const server = http.createServer(async (req, res) => {
               }
             }
           } else {
-            res.write(`data: ${JSON.stringify({ type: 'resync', ts: nowIso(), event_id: sseEventId, cells_version: cellsVersion })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: 'resync', boot_id: SERVER_BOOT_ID, ts: nowIso(), event_id: sseEventId, cells_version: cellsVersion })}\n\n`);
           }
         }
       }
@@ -2411,6 +2415,7 @@ const server = http.createServer(async (req, res) => {
         ) {
           const headObj = {
             ...getMemoryState(),
+            boot_id: SERVER_BOOT_ID,
             event_id: sseEventId,
             cells_mode: 'full',
             cells_version: cellsVersion,
@@ -2426,6 +2431,7 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, {
         ...getMemoryState(),
+        boot_id: SERVER_BOOT_ID,
         event_id: sseEventId,
         ...cellsPayload,
       }, req);
@@ -2434,6 +2440,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/state') {
       return sendJson(res, 200, {
         ...getMemoryState(),
+        boot_id: SERVER_BOOT_ID,
         event_id: sseEventId,
         cells_version: cellsVersion,
       }, req);
@@ -2757,6 +2764,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/tiles/index') {
+      const etag = `"tidx-${SERVER_BOOT_ID}-${overviewVersion}-${totalBlocks1x1}-${mapTiles.size}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, {
+          ...SECURITY_HEADERS,
+          ...getCorsHeaders(req),
+          ETag: etag,
+          'Cache-Control': 'no-cache',
+        });
+        return res.end();
+      }
       const tiles = {};
       for (const tile of mapTiles.values()) {
         if (tile.blockCount > 0) {
@@ -2776,7 +2793,7 @@ const server = http.createServer(async (req, res) => {
         map_min_z: MAP_MIN_Z,
         total_blocks_1x1: totalBlocks1x1,
         tiles,
-      }, req);
+      }, req, { ETag: etag, 'Cache-Control': 'no-cache' });
     }
 
     if (method === 'GET' && pathname === '/api/tiles/overview') {

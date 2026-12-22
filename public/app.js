@@ -94,6 +94,7 @@ let totalBlocks1x1 = 0;
 let overviewBuf = null;
 let overviewVersion = 0;
 let overviewInFlight = false;
+let overviewFetchPromise = null;
 let overviewRefreshTimer = null;
 let overviewStale = false;
 let overviewCtx = null;
@@ -204,6 +205,14 @@ let lastBotHistorySamples = [];
 let detailRequestSeq = 0;
 let lastFocusedBeforeWpModal = null;
 let lastFocusedBeforeBotModal = null;
+let lastFocusedBeforeExportModal = null;
+let lastApiRttMs = 0;
+let serverBootId = '';
+let sseConnectStartedAt = 0;
+let overviewFailCount = 0;
+let tileRetryTimer = null;
+let tileRetryFailCount = 0;
+let pollCycleCount = 0;
 let modalBackdropMouseDownTarget = null;
 let reclampMapPan = null;
 let layoutResizeTimer = null;
@@ -214,6 +223,9 @@ let eraPlayTimer = null;
 let eraItems = [];
 let eraIndex = 0;
 let eraRequestSeq = 0;
+let eraLoadSeq = 0;
+let lastEraChipsSig = '';
+let eraMutationInFlight = false;
 const eraOverviewCache = new Map();
 let eraReplayCache = null;
 let eraReplayPromise = null;
@@ -416,8 +428,8 @@ async function copyText(text, okMsg) {
   }
 }
 
-async function api(path, options = {}) {
-  const { timeoutMs = 10000, signal: externalSignal, ...fetchOptions } = options;
+async function fetchWithTimeout(url, fetchOptions = {}, timeoutMs = 15000) {
+  const { signal: externalSignal, ...rest } = fetchOptions || {};
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let abortedByExternal = false;
@@ -433,36 +445,103 @@ async function api(path, options = {}) {
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
-  let res;
   try {
-    res = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
-      ...fetchOptions,
-      signal: controller.signal,
-    });
+    return await fetch(url, { ...rest, signal: controller.signal });
   } catch (err) {
-    if (err?.name === 'AbortError') {
+    if (err?.name === 'AbortError' && !abortedByExternal) {
+      const timeoutErr = new Error('Quá thời gian chờ mạng, thử lại sau');
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+async function api(path, options = {}) {
+  const { timeoutMs = 10000, signal: externalSignal, retries, ...fetchOptions } = options;
+  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  const maxRetries = retries !== undefined ? retries : ((method === 'GET' || method === 'HEAD') ? 2 : 0);
+  const delays = [600, 1500];
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let abortedByExternal = false;
+    const onExternalAbort = () => {
+      abortedByExternal = true;
+      controller.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        abortedByExternal = true;
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const t0 = performance.now();
+    let res;
+    try {
+      res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        ...fetchOptions,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
       if (abortedByExternal) {
         const abortErr = new Error('Aborted');
         abortErr.name = 'AbortError';
         throw abortErr;
       }
-      throw new Error('Quá thời gian chờ mạng, thử lại sau');
+      const isTimeout = err?.name === 'AbortError';
+      if (attempt < maxRetries && !isOffline) {
+        const base = delays[Math.min(attempt, delays.length - 1)];
+        const waitMs = Math.round(base * (0.8 + Math.random() * 0.4));
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      throw new Error(isTimeout ? 'Quá thời gian chờ mạng, thử lại sau' : 'Không thể kết nối máy chủ');
     }
-    throw new Error('Không thể kết nối máy chủ');
-  } finally {
     clearTimeout(timer);
     if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+
+    if (!res.ok) {
+      const transient = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+      if (transient && attempt < maxRetries && !isOffline) {
+        const base = delays[Math.min(attempt, delays.length - 1)];
+        const waitMs = Math.round(base * (0.8 + Math.random() * 0.4));
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    lastApiRttMs = Math.max(1, Math.round(performance.now() - t0));
+    return res.json();
   }
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `HTTP ${res.status}`);
-  }
-  return res.json();
 }
 
 function trackEventMeta(msg, allowReset = false, applyCellsVersion = false) {
   if (!msg || typeof msg !== 'object') return;
+  if (typeof msg.boot_id === 'string' && msg.boot_id) {
+    if (serverBootId && serverBootId !== msg.boot_id) {
+      serverBootId = msg.boot_id;
+      lastEventId = 0;
+      lastCellsVersion = 0;
+      tileIndex = {};
+      overviewVersion = 0;
+      overviewStale = true;
+      scheduleReload(120, true);
+      setTimeout(() => { fetchTileIndex(); }, 200);
+      return;
+    }
+    if (!serverBootId) serverBootId = msg.boot_id;
+  }
   if (msg.event_id !== undefined && msg.event_id !== null) {
     const evId = Number(msg.event_id);
     if (Number.isInteger(evId) && evId >= 0 && (allowReset || evId > lastEventId)) {
@@ -644,7 +723,7 @@ async function loadState(includeCells = true) {
     if (includeCells) {
       const canDelta = hasBootstrappedCells && lastCellsVersion > 0 && builtCells.length > 0;
       const bootUrl = canDelta ? `/api/bootstrap?cells_since=${lastCellsVersion}` : '/api/bootstrap';
-      const boot = await api(bootUrl, { timeoutMs: 15000 });
+      const boot = await api(bootUrl, { timeoutMs: 22000 });
       const isDelta = boot.cells_mode === 'delta';
       let appliedCells = false;
       if (Array.isArray(boot.cells_flat)) {
@@ -732,7 +811,7 @@ function hydrateFromCache() {
     if (!raw) return;
     const cached = JSON.parse(raw);
     if (cached && Array.isArray(cached.regions) && cached.regions.length > 0) {
-      state = { ...cached, waypoints: Array.isArray(cached.waypoints) ? cached.waypoints : [] };
+      state = { ...cached, strangers: [], waypoints: Array.isArray(cached.waypoints) ? cached.waypoints : [] };
       mergeSpeedHistory(cached.speed_history);
       builtCanvasDirty = true;
       renderAll();
@@ -2174,6 +2253,14 @@ function renderMarkers() {
         if (focusMapOnPos) focusMapOnPos(Number(dot.dataset.sx), Number(dot.dataset.sz), Math.max(mapZoom, 2.4));
         copyText(`${dot.dataset.sx} ${dot.dataset.sy} ${dot.dataset.sz}`, `Đã copy tọa độ player lạ ${dot.dataset.sname}`);
       });
+      dot.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (focusMapOnPos) focusMapOnPos(Number(dot.dataset.sx), Number(dot.dataset.sz), Math.max(mapZoom, 2.4));
+          copyText(`${dot.dataset.sx} ${dot.dataset.sy} ${dot.dataset.sz}`, `Đã copy tọa độ player lạ ${dot.dataset.sname}`);
+        }
+      });
       strangerNodeMap.set(skey, dot);
       layer.appendChild(dot);
     }
@@ -2797,11 +2884,47 @@ function updateLiveBadge() {
   if (lagSec >= 15) {
     badge.classList.add('warn');
     text.textContent = `Live • trễ ${lagSec}s`;
+  } else if (lastApiRttMs >= 600) {
+    badge.classList.add('warn');
+    text.textContent = `Live • ${lastApiRttMs}ms`;
   } else {
     badge.classList.add('ok');
-    text.textContent = 'Live Sync';
+    text.textContent = lastApiRttMs > 0 ? `Live • ${lastApiRttMs}ms` : 'Live Sync';
   }
 }
+
+function forceReconnectSync() {
+  if (isOffline) {
+    showToast('Thiết bị đang ngoại tuyến, hãy kiểm tra mạng.');
+    return;
+  }
+  sseFailCount = 0;
+  bootstrapFailCount = 0;
+  overviewFailCount = 0;
+  tileRetryFailCount = 0;
+  if (tileRetryTimer) {
+    clearTimeout(tileRetryTimer);
+    tileRetryTimer = null;
+  }
+  stopPollingFallback();
+  updateLiveBadge();
+  connectSSE(false);
+  loadState(true).catch(() => {});
+  fetchTileIndex();
+  showToast('Đang đồng bộ lại kết nối...');
+}
+
+(function initLiveBadgeReconnect() {
+  const badge = el('liveBadge');
+  if (!badge) return;
+  badge.addEventListener('click', forceReconnectSync);
+  badge.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      forceReconnectSync();
+    }
+  });
+})();
 
 function clearSseRetry() {
   if (sseRetryTimer) {
@@ -2824,6 +2947,7 @@ function stopPollingFallback() {
 
 async function runPollCycle() {
   if (!usingPolling || isOffline) return;
+  pollCycleCount++;
   try {
     if (state.regions.length === 0 || !hasBootstrappedCells) {
       await loadState(true);
@@ -2849,6 +2973,9 @@ async function runPollCycle() {
         } else {
           trackEventMeta(delta, false, false);
         }
+      }
+      if (detail1x1Enabled && !replayActive && (pollCycleCount % 2 === 1)) {
+        fetchTileIndex();
       }
     }
   } catch {}
@@ -2900,6 +3027,7 @@ function connectSSE(isProbe = false) {
   const qs = lastEventId > 0 ? `?since=${lastEventId}` : '';
   const es = new EventSource(`/api/events${qs}`);
   eventSource = es;
+  sseConnectStartedAt = Date.now();
 
   es.onopen = () => {
     if (eventSource !== es) return;
@@ -2910,10 +3038,11 @@ function connectSSE(isProbe = false) {
     const needCatchup = hadSseDisconnect || wasFallback || state.regions.length === 0;
     hadSseDisconnect = false;
     updateLiveBadge();
-    if (needCatchup && lastEventId === 0) {
-      loadState(true).catch(() => {});
-    } else if (state.regions.length === 0) {
-      loadState(true).catch(() => {});
+    if (needCatchup) {
+      if (lastEventId === 0 || state.regions.length === 0) {
+        loadState(true).catch(() => {});
+      }
+      fetchTileIndex();
     }
   };
 
@@ -3016,7 +3145,11 @@ function connectSSE(isProbe = false) {
 setInterval(() => {
   updateLiveBadge();
   if (isOffline || usingPolling || !eventSource) return;
-  if (lastSseActivityAt > 0 && (Date.now() - lastSseActivityAt) > SSE_WATCHDOG_MS) {
+  const stuckConnecting = eventSource.readyState === EventSource.CONNECTING
+    && sseConnectStartedAt > 0
+    && (Date.now() - sseConnectStartedAt) > 15000;
+  const staleOpen = lastSseActivityAt > 0 && (Date.now() - lastSseActivityAt) > SSE_WATCHDOG_MS;
+  if (stuckConnecting || staleOpen) {
     try { eventSource.close(); } catch {}
     eventSource = null;
     hadSseDisconnect = true;
@@ -3339,45 +3472,54 @@ function renderWorldOverviewCanvas(buf) {
 }
 
 async function fetchWorldOverview(expectedVersion = 0) {
-  if (overviewInFlight) return;
+  if (overviewFetchPromise) return overviewFetchPromise;
   if (expectedVersion > 0 && overviewBuf && overviewVersion >= expectedVersion && !overviewStale) return;
   overviewInFlight = true;
   overviewStale = false;
   let fetchedOk = false;
-  try {
-    const url = expectedVersion > 0 ? `/api/tiles/overview?v=${expectedVersion}` : '/api/tiles/overview';
-    const resp = await fetch(url, { cache: 'no-cache' });
-    if (resp.status === 204 || resp.status === 404) {
-      overviewBuf = null;
-      overviewVersion = 0;
-      overviewStale = false;
+  overviewFetchPromise = (async () => {
+    try {
+      const resp = await fetchWithTimeout('/api/tiles/overview', { cache: 'no-cache' }, 15000);
+      if (resp.status === 204 || resp.status === 404) {
+        overviewBuf = null;
+        overviewVersion = 0;
+        overviewStale = false;
+        overviewFailCount = 0;
+        syncVisibleTiles();
+        return;
+      }
+      if (!resp.ok) {
+        overviewStale = true;
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const arr = await resp.arrayBuffer();
+      if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) {
+        overviewStale = true;
+        throw new Error('Invalid overview size');
+      }
+      overviewBuf = new Uint8Array(arr);
+      overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
+      overviewFailCount = 0;
+      fetchedOk = true;
+      if (!(eraActive && isViewingHistoricalEra())) {
+        renderWorldOverviewCanvas(overviewBuf);
+      }
       syncVisibleTiles();
-      return;
-    }
-    if (!resp.ok) {
+    } catch {
       overviewStale = true;
-      return;
+      if (detail1x1Enabled && !replayActive && !isOffline && mapZoom < DETAIL_ZOOM_THRESHOLD) {
+        const retryMs = Math.min(15000, 3000 * (2 ** Math.min(2, overviewFailCount++)));
+        scheduleOverviewRefresh(Math.round(retryMs * (0.85 + Math.random() * 0.3)));
+      }
+    } finally {
+      overviewInFlight = false;
+      overviewFetchPromise = null;
+      if (fetchedOk && overviewStale && detail1x1Enabled && !replayActive && !(eraActive && isViewingHistoricalEra()) && mapZoom < DETAIL_ZOOM_THRESHOLD && !overviewRefreshTimer) {
+        scheduleOverviewRefresh(OVERVIEW_LIVE_THROTTLE_MS);
+      }
     }
-    const arr = await resp.arrayBuffer();
-    if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) {
-      overviewStale = true;
-      return;
-    }
-    overviewBuf = new Uint8Array(arr);
-    overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
-    fetchedOk = true;
-    if (!(eraActive && isViewingHistoricalEra())) {
-      renderWorldOverviewCanvas(overviewBuf);
-    }
-    syncVisibleTiles();
-  } catch {
-    overviewStale = true;
-  } finally {
-    overviewInFlight = false;
-    if (fetchedOk && overviewStale && detail1x1Enabled && !replayActive && mapZoom < DETAIL_ZOOM_THRESHOLD && !overviewRefreshTimer) {
-      scheduleOverviewRefresh(OVERVIEW_LIVE_THROTTLE_MS);
-    }
-  }
+  })();
+  return overviewFetchPromise;
 }
 
 function scheduleOverviewRefresh(delayMs = OVERVIEW_LIVE_THROTTLE_MS) {
@@ -3404,7 +3546,7 @@ async function fetchTile(tx, tz, expectedVersion = 1) {
   tileInFlight.add(key);
   let receivedVersion = 0;
   try {
-    const resp = await fetch(`/api/tiles/${tx}/${tz}?v=${expectedVersion}`, { cache: 'no-cache' });
+    const resp = await fetchWithTimeout(`/api/tiles/${tx}/${tz}`, { cache: 'no-cache' }, 12000);
     if (resp.status === 204 || resp.status === 404) {
       const curMeta = tileIndex[key];
       if (curMeta && curMeta.v <= expectedVersion && !tileCache.has(key)) {
@@ -3444,7 +3586,7 @@ async function fetchTilesBatch(items) {
   const receivedVersions = new Map();
   let fallback = false;
   try {
-    const resp = await fetch(`/api/tiles/batch?keys=${keysParam}`, { cache: 'no-cache' });
+    const resp = await fetchWithTimeout(`/api/tiles/batch?keys=${keysParam}`, { cache: 'no-cache' }, 18000);
     if (resp.status === 204) {
       for (const it of batch) {
         const curMeta = tileIndex[it.key];
@@ -3487,6 +3629,7 @@ async function fetchTilesBatch(items) {
         renderDecodedTileCanvas(tx, tz, buf, version);
       }
     }
+    tileRetryFailCount = 0;
     for (const it of batch) {
       if (!receivedVersions.has(it.key)) {
         const curMeta = tileIndex[it.key];
@@ -3496,7 +3639,16 @@ async function fetchTilesBatch(items) {
       }
     }
   } catch {
-    // Keep silent on transient network error to avoid 16x retry storm
+    if (!isOffline && !fallback && !tileRetryTimer && tileRetryFailCount < 3) {
+      const base = Math.min(10000, 2500 * (2 ** tileRetryFailCount++));
+      const delay = Math.round(base * (0.85 + Math.random() * 0.3));
+      tileRetryTimer = setTimeout(() => {
+        tileRetryTimer = null;
+        if (!isOffline && detail1x1Enabled && !replayActive && mapZoom >= DETAIL_ZOOM_THRESHOLD) {
+          syncVisibleTiles();
+        }
+      }, delay);
+    }
   } finally {
     for (const it of batch) {
       tileInFlight.delete(it.key);
@@ -3644,13 +3796,14 @@ function syncVisibleTiles() {
   const layer = el('tilesLayer');
   const stage = el('mapStage');
   if (!layer || !stage) return;
+  stage.classList.toggle('era-historical', historicalEra);
   const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive && !historicalEra;
   const transitionedFromDetail = wasDetailZoom && !active;
   wasDetailZoom = active;
   layer.classList.toggle('hidden-layer', !active);
   renderBlockGrid();
   if (!active) {
-    if (detail1x1Enabled && !replayActive && overviewStale) {
+    if (detail1x1Enabled && !replayActive && (!historicalEra || overviewBuf === null) && overviewStale) {
       if (transitionedFromDetail) {
         if (overviewRefreshTimer) {
           clearTimeout(overviewRefreshTimer);
@@ -3801,6 +3954,7 @@ function setupMapInteractions() {
     requestAnimationFrame(() => {
       rafPending = false;
       viewport.style.transform = `translate3d(${mapPanX}px, ${mapPanY}px, 0) scale(${mapZoom})`;
+      viewport.style.setProperty('--inv-zoom', String(Math.max(0.03125, 1 / mapZoom)));
       if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
       renderBlockGrid();
       scheduleTileSync();
@@ -3848,7 +4002,7 @@ function setupMapInteractions() {
   }, { passive: false });
 
   stage.addEventListener('dblclick', (e) => {
-    if (e.target.closest('.bot-marker') || e.target.closest('.wp-marker') || measureMode || pinMode) return;
+    if (e.target.closest('.bot-marker') || e.target.closest('.wp-marker') || e.target.closest('.stranger-marker') || measureMode || pinMode) return;
     const next = mapZoom < 2.5 ? 3.2 : (mapZoom < 9 ? 12 : 1);
     zoomAt(next, e.clientX, e.clientY);
   });
@@ -3864,7 +4018,7 @@ function setupMapInteractions() {
   }
 
   stage.addEventListener('click', (e) => {
-    if (mapDragMoved || e.target.closest('.bot-marker') || e.target.closest('.wp-marker')) return;
+    if (mapDragMoved || e.target.closest('.bot-marker') || e.target.closest('.wp-marker') || e.target.closest('.stranger-marker')) return;
     if (measureMode) {
       const pt = clientToWorld(e.clientX, e.clientY);
       if (measurePoints.length >= 2) measurePoints = [pt];
@@ -4348,6 +4502,9 @@ function openExportPngModal(defaultScope = 'full') {
     export1x1Png({ scope: defaultScope, scale: 2, relief: true, poster: true, regions: false, grid: false });
     return;
   }
+  if (modal.classList.contains('hidden')) {
+    lastFocusedBeforeExportModal = document.activeElement;
+  }
   const scopeSel = el('exportPngScope');
   const scaleSel = el('exportPngScale');
   const histAvailable = Boolean(eraActive && isViewingHistoricalEra() && eraItems[eraIndex]);
@@ -4362,12 +4519,17 @@ function openExportPngModal(defaultScope = 'full') {
   setExportProgress(false);
   updateExportModalInfo();
   modal.classList.remove('hidden');
-  el('exportPngStartBtn')?.focus();
+  el('exportPngCloseBtn')?.focus();
 }
 
-function closeExportPngModal() {
+function closeExportPngModal(restoreFocus = true) {
   if (export1x1InFlight) return;
-  el('exportPngModal')?.classList.add('hidden');
+  const modal = el('exportPngModal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  modal.classList.add('hidden');
+  const toFocus = lastFocusedBeforeExportModal;
+  lastFocusedBeforeExportModal = null;
+  if (restoreFocus) restoreFocusSafe(toFocus);
 }
 
 function blitBlockBufferScaled(srcBuf, srcW, srcH, worldX0, worldZ0, scale, dstU32, reliefEnabled, seamAt4x, dayMaskFn) {
@@ -6612,24 +6774,34 @@ function renderEraControls() {
   if (nextBtn) nextBtn.disabled = eraIndex >= eraItems.length - 1;
   if (delBtn) delBtn.classList.toggle('hidden', !(cur && cur.type === 'snapshot'));
   if (chips) {
-    chips.innerHTML = eraItems.map((it, idx) => {
-      const cls = ['era-chip',
-        it.type === 'day' ? 'is-day' : '',
-        it.type === 'snapshot' && it.kind === 'manual' ? 'is-manual' : '',
-        it.type === 'live' ? 'is-live' : '',
-        idx === eraIndex ? 'active' : '',
-      ].filter(Boolean).join(' ');
-      return `<button type="button" class="${cls}" data-era-idx="${idx}" role="tab" aria-selected="${idx === eraIndex}" title="${esc(it.sublabel || it.label)}">${esc(it.label)}</button>`;
-    }).join('');
-    chips.querySelectorAll('[data-era-idx]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        stopEraPlayback();
-        selectEra(Number(btn.dataset.eraIdx));
+    const chipsSig = eraItems.map((it) => `${it.key}:${it.label}`).join('|');
+    if (chipsSig !== lastEraChipsSig) {
+      lastEraChipsSig = chipsSig;
+      chips.innerHTML = eraItems.map((it, idx) => {
+        const cls = ['era-chip',
+          it.type === 'day' ? 'is-day' : '',
+          it.type === 'snapshot' && it.kind === 'manual' ? 'is-manual' : '',
+          it.type === 'live' ? 'is-live' : '',
+          idx === eraIndex ? 'active' : '',
+        ].filter(Boolean).join(' ');
+        return `<button type="button" class="${cls}" data-era-idx="${idx}" role="tab" aria-selected="${idx === eraIndex}" title="${esc(it.sublabel || it.label)}">${esc(it.label)}</button>`;
+      }).join('');
+      chips.querySelectorAll('[data-era-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          stopEraPlayback();
+          selectEra(Number(btn.dataset.eraIdx));
+        });
       });
-    });
+    } else {
+      chips.querySelectorAll('[data-era-idx]').forEach((btn) => {
+        const isActive = Number(btn.dataset.eraIdx) === eraIndex;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', String(isActive));
+      });
+    }
     const activeChip = chips.querySelector('.era-chip.active');
     if (activeChip && typeof activeChip.scrollIntoView === 'function') {
-      activeChip.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+      activeChip.scrollIntoView({ behavior: eraPlaying ? 'smooth' : 'auto', block: 'nearest', inline: 'center' });
     }
   }
   if (meta) {
@@ -6665,15 +6837,22 @@ async function ensureEraReplayTimeline() {
 
 async function renderDayEraCanvas(item) {
   const reqId = ++eraRequestSeq;
+  const meta = el('eraMeta');
+  if (meta) meta.textContent = `Đang dựng bản đồ "${item.label}"...`;
   if (!overviewBuf) {
     await fetchWorldOverview(0);
   }
-  if (!eraActive || reqId !== eraRequestSeq || !overviewBuf) return;
+  if (!eraActive || reqId !== eraRequestSeq) return;
+  if (!overviewBuf) {
+    eraActiveBuf = null;
+    if (meta) meta.textContent = `Không tải được nền 1×1 cho "${item.label}", nhấn ↻ để thử lại.`;
+    return;
+  }
   const data = await ensureEraReplayTimeline();
-  if (!eraActive || reqId !== eraRequestSeq || !data || !Array.isArray(data.frames)) {
-    eraActiveBuf = overviewBuf;
-    renderWorldOverviewCanvas(overviewBuf);
-    syncVisibleTiles();
+  if (!eraActive || reqId !== eraRequestSeq) return;
+  if (!data || !Array.isArray(data.frames)) {
+    eraActiveBuf = null;
+    if (meta) meta.textContent = `Không tải được lịch sử ô cho "${item.label}", nhấn ↻ để thử lại.`;
     return;
   }
   const trackedBitmap = new Uint8Array(704 * 464);
@@ -6712,6 +6891,7 @@ async function renderDayEraCanvas(item) {
   eraActiveBuf = derived;
   renderWorldOverviewCanvas(derived);
   syncVisibleTiles();
+  renderEraControls();
 }
 
 async function selectEra(idx) {
@@ -6748,7 +6928,7 @@ async function selectEra(idx) {
     const meta = el('eraMeta');
     if (meta) meta.textContent = `Đang tải mốc "${item.label}"...`;
     try {
-      const resp = await fetch(`/api/map-snapshots/${item.id}/overview`, { cache: 'force-cache' });
+      const resp = await fetchWithTimeout(`/api/map-snapshots/${item.id}/overview`, { cache: 'force-cache' }, 15000);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const arr = await resp.arrayBuffer();
       if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) throw new Error('Invalid size');
@@ -6770,17 +6950,21 @@ async function selectEra(idx) {
 }
 
 async function loadEraData(preserveSelection = false) {
+  const loadSeq = ++eraLoadSeq;
   const prevKey = preserveSelection && eraItems[eraIndex] ? eraItems[eraIndex].key : '';
   const meta = el('eraMeta');
   if (meta && !preserveSelection) meta.textContent = 'Đang tải danh sách thời kỳ...';
   try {
     const data = await api('/api/map-snapshots', { timeoutMs: 12000 });
-    const items = [];
+    if (!eraActive || loadSeq !== eraLoadSeq) return;
+    const historicalItems = [];
     const days = Array.isArray(data?.daily_eras) ? data.daily_eras : [];
     for (const d of days) {
-      items.push({
+      const sortTs = d.day === 'legacy' ? 0 : (Number(d.cutoff_ms || 0) || 1);
+      historicalItems.push({
         key: `day:${d.day}`,
         type: 'day',
+        sortTs,
         label: d.day === 'legacy' ? 'Trước ghi giờ' : `Ngày ${d.label}`,
         sublabel: `Lũy kế tới ${d.label} (${fmt(d.cells_count || 0)} ô)`,
         cutoffMs: Number(d.cutoff_ms || 0),
@@ -6792,9 +6976,11 @@ async function loadEraData(preserveSelection = false) {
     for (const sn of snaps) {
       const dt = formatEraDateTime(sn.created_at);
       const label = sn.label || dt || `Mốc #${sn.id}`;
-      items.push({
+      const parsedTs = Date.parse(sn.created_at || '');
+      historicalItems.push({
         key: `snap:${sn.id}`,
         type: 'snapshot',
+        sortTs: Number.isNaN(parsedTs) ? 1 : parsedTs,
         id: Number(sn.id),
         kind: sn.kind || 'auto',
         label,
@@ -6805,17 +6991,26 @@ async function loadEraData(preserveSelection = false) {
         percent: Number(sn.percent || 0),
       });
     }
-    const live = data?.live || {};
-    items.push({
-      key: 'live',
-      type: 'live',
-      label: 'Hiện tại',
-      sublabel: 'Bản đồ 1×1 trực tiếp (Live)',
-      totalBlocks1x1: Number(live.total_blocks_1x1 || 0),
-      placedBlocks: Number(live.placed_blocks || 0),
-      percent: Number(live.percent || 0),
+    historicalItems.sort((a, b) => {
+      if (a.sortTs !== b.sortTs) return a.sortTs - b.sortTs;
+      if (a.type !== b.type) return a.type === 'day' ? -1 : 1;
+      return a.key.localeCompare(b.key);
     });
+    const live = data?.live || {};
+    const items = [
+      ...historicalItems,
+      {
+        key: 'live',
+        type: 'live',
+        label: 'Hiện tại',
+        sublabel: 'Bản đồ 1×1 trực tiếp (Live)',
+        totalBlocks1x1: Number(live.total_blocks_1x1 || 0),
+        placedBlocks: Number(live.placed_blocks || 0),
+        percent: Number(live.percent || 0),
+      },
+    ];
     eraItems = items;
+    lastEraChipsSig = '';
     if (prevKey) {
       const found = eraItems.findIndex((x) => x.key === prevKey);
       eraIndex = found >= 0 ? found : eraItems.length - 1;
@@ -6827,19 +7022,24 @@ async function loadEraData(preserveSelection = false) {
       await selectEra(eraIndex);
     }
   } catch (err) {
+    if (!eraActive || loadSeq !== eraLoadSeq) return;
     if (meta) meta.textContent = `Không tải được danh sách thời kỳ: ${err?.message || err}`;
   }
 }
 
 async function saveManualEraSnapshot() {
+  if (eraMutationInFlight) return;
   const rawLabel = window.prompt('Tên mốc bản đồ 1×1 (để trống sẽ dùng ngày giờ):', '');
   if (rawLabel === null) return;
+  const saveBtn = el('eraSaveBtn');
+  eraMutationInFlight = true;
+  if (saveBtn) saveBtn.disabled = true;
   try {
-    const resp = await fetch('/api/map-snapshots', {
+    const resp = await fetchWithTimeout('/api/map-snapshots', {
       method: 'POST',
       headers: getEraAuthHeaders(),
       body: JSON.stringify({ label: rawLabel.trim() }),
-    });
+    }, 15000);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     showToast('Đã lưu mốc bản đồ 1×1');
@@ -6851,18 +7051,25 @@ async function saveManualEraSnapshot() {
     }
   } catch (err) {
     showToast(`Không lưu được mốc: ${err?.message || err}`);
+  } finally {
+    eraMutationInFlight = false;
+    if (saveBtn) saveBtn.disabled = false;
   }
 }
 
 async function deleteSelectedEraSnapshot() {
+  if (eraMutationInFlight) return;
   const cur = eraItems[eraIndex];
   if (!cur || cur.type !== 'snapshot') return;
   if (!window.confirm(`Xóa mốc "${cur.label}"?`)) return;
+  const delBtn = el('eraDeleteBtn');
+  eraMutationInFlight = true;
+  if (delBtn) delBtn.disabled = true;
   try {
-    const resp = await fetch(`/api/map-snapshots/${cur.id}`, {
+    const resp = await fetchWithTimeout(`/api/map-snapshots/${cur.id}`, {
       method: 'DELETE',
       headers: getEraAuthHeaders(),
-    });
+    }, 15000);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     eraOverviewCache.delete(cur.id);
@@ -6870,6 +7077,9 @@ async function deleteSelectedEraSnapshot() {
     await loadEraData(false);
   } catch (err) {
     showToast(`Không xóa được mốc: ${err?.message || err}`);
+  } finally {
+    eraMutationInFlight = false;
+    if (delBtn) delBtn.disabled = false;
   }
 }
 
@@ -6887,8 +7097,16 @@ function openEra() {
     btn.classList.add('active');
     btn.setAttribute('aria-pressed', 'true');
   }
+  el('mapPanel')?.classList.add('has-era');
   el('eraBar')?.classList.remove('hidden');
   loadEraData(false);
+  requestAnimationFrame(() => {
+    reclampMapPan?.();
+    const bar = el('eraBar');
+    if (bar && bar.getBoundingClientRect().bottom > window.innerHeight) {
+      bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
 }
 
 function closeEra() {
@@ -6897,17 +7115,23 @@ function closeEra() {
   eraActive = false;
   eraActiveBuf = null;
   eraRequestSeq++;
+  eraLoadSeq++;
   const btn = el('eraToggleBtn');
   if (btn) {
     btn.classList.remove('active');
     btn.setAttribute('aria-pressed', 'false');
   }
+  el('mapPanel')?.classList.remove('has-era');
+  el('mapStage')?.classList.remove('era-historical');
   el('eraBar')?.classList.add('hidden');
   if (overviewBuf) {
     renderWorldOverviewCanvas(overviewBuf);
     if (overviewStale) fetchWorldOverview(0);
   }
   syncVisibleTiles();
+  requestAnimationFrame(() => {
+    reclampMapPan?.();
+  });
 }
 
 (function initEraControls() {
@@ -7221,7 +7445,7 @@ document.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if (typing || wpModalOpen || botModalOpen || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (typing || wpModalOpen || botModalOpen || exportModalOpen || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === 'g') el('gridToggleBtn')?.click();
   else if (k === 'l') el('labelsToggleBtn')?.click();
@@ -7280,9 +7504,11 @@ fetchTileIndex();
 connectSSE();
 
 setInterval(() => {
+  if (document.hidden) return;
   renderSummary();
   renderAlerts();
   renderGrid();
   renderMarkers();
+  renderInspector();
   if (activeTab === 'team') renderMembers();
 }, 5000);

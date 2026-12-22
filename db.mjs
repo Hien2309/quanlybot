@@ -12,10 +12,18 @@ function toPgSql(sql) {
 function isTransientPoolErr(err) {
   const msg = String(err?.message || err || '');
   return err?.code === '53300'
+    || err?.code === '57P01'
+    || err?.code === 'ECONNRESET'
+    || err?.code === 'ETIMEDOUT'
+    || err?.code === 'EPIPE'
     || msg.includes('EMAXCONNSESSION')
     || msg.includes('max clients reached')
     || msg.includes('remaining connection slots')
-    || msg.includes('timeout exceeded when trying to connect');
+    || msg.includes('timeout exceeded when trying to connect')
+    || msg.includes('Connection terminated unexpectedly')
+    || msg.includes('Client has encountered a connection error')
+    || msg.includes('ECONNRESET')
+    || msg.includes('ETIMEDOUT');
 }
 
 async function withDbRetry(fn, attempts = 5) {
