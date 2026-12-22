@@ -216,6 +216,8 @@ let eraIndex = 0;
 let eraRequestSeq = 0;
 const eraOverviewCache = new Map();
 let eraReplayCache = null;
+let eraReplayPromise = null;
+let eraActiveBuf = null;
 
 const gridNodeMap = new Map();
 const markerNodeMap = new Map();
@@ -3048,6 +3050,14 @@ function getLoadedBlockCodeAtWorld(wx, wz) {
   const rx = Math.floor(wx) - MAP_MIN_X;
   const rz = Math.floor(wz) - MAP_MIN_Z;
   if (rx < 0 || rx >= MAP_W || rz < 0 || rz >= MAP_H) return -1;
+  if (eraActive && isViewingHistoricalEra() && eraActiveBuf) {
+    const ox = rx >> 2;
+    const oz = rz >> 2;
+    if (ox >= 0 && ox < OVERVIEW_W && oz >= 0 && oz < OVERVIEW_H) {
+      return eraActiveBuf[oz * OVERVIEW_W + ox];
+    }
+    return -1;
+  }
   const tx = rx >> 8;
   const tz = rz >> 8;
   const entry = tileCache.get(`${tx},${tz}`);
@@ -3529,7 +3539,11 @@ function syncVisibleTiles() {
   if (overviewCanvas) {
     overviewCanvas.classList.toggle('hidden-layer', !overviewShown);
   }
-  el('builtCanvas')?.classList.toggle('world-map-underlay', overviewShown);
+  const builtEl = el('builtCanvas');
+  if (builtEl) {
+    builtEl.classList.toggle('world-map-underlay', overviewShown);
+    builtEl.classList.toggle('era-historical-hide', historicalEra);
+  }
   const layer = el('tilesLayer');
   const stage = el('mapStage');
   if (!layer || !stage) return;
@@ -4512,6 +4526,7 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
 
   el('detailToggleBtn')?.addEventListener('click', () => {
     detail1x1Enabled = !detail1x1Enabled;
+    if (!detail1x1Enabled && eraActive) closeEra();
     savePrefs();
     syncToggleUi();
   });
@@ -5847,25 +5862,31 @@ function renderEraControls() {
     if (!cur) {
       meta.textContent = 'Chưa có mốc 1×1 nào. Nhấn "+ Lưu mốc" để chụp hiện trạng.';
     } else if (cur.type === 'live') {
-      meta.textContent = `Hiện tại (Live) • ${fmt(cur.totalBlocks1x1 || 0)} pixel 1×1 • ${Number(cur.percent || 0).toFixed(2)}% logo`;
+      const livePx = Math.max(Number(cur.totalBlocks1x1 || 0), Number(totalBlocks1x1 || 0));
+      const livePct = Number(state.summary?.percent ?? cur.percent ?? 0);
+      meta.textContent = `Hiện tại (Live) • ${fmt(livePx)} pixel 1×1 • ${livePct.toFixed(2)}% logo`;
     } else if (cur.type === 'snapshot') {
       const tag = cur.kind === 'manual' ? 'Mốc lưu tay' : 'Mốc tự động';
       meta.textContent = `${tag}: ${cur.label} • ${fmt(cur.totalBlocks1x1 || 0)} pixel 1×1 • ${Number(cur.percent || 0).toFixed(2)}% logo (${formatEraDateTime(cur.createdAt)})`;
     } else if (cur.type === 'day') {
-      meta.textContent = `Theo ngày ${cur.label} • Lũy kế ${fmt(cur.cellsCount || 0)} ô xây (${Number(cur.percent || 0).toFixed(2)}% ước tính trên nền 1×1)`;
+      meta.textContent = `${cur.label} • Lũy kế ${fmt(cur.cellsCount || 0)} ô xây (~${Number(cur.percent || 0).toFixed(2)}% logo trên nền 1×1)`;
     }
   }
 }
 
 async function ensureEraReplayTimeline() {
   if (eraReplayCache) return eraReplayCache;
-  try {
-    const data = await api('/api/replay?timed=0', { timeoutMs: 20000 });
-    eraReplayCache = data;
-    return data;
-  } catch {
-    return null;
-  }
+  if (eraReplayPromise) return eraReplayPromise;
+  eraReplayPromise = api('/api/replay?timed=0', { timeoutMs: 20000 })
+    .then((data) => {
+      eraReplayCache = data;
+      return data;
+    })
+    .catch(() => null)
+    .finally(() => {
+      eraReplayPromise = null;
+    });
+  return eraReplayPromise;
 }
 
 async function renderDayEraCanvas(item) {
@@ -5876,19 +5897,24 @@ async function renderDayEraCanvas(item) {
   if (!eraActive || reqId !== eraRequestSeq || !overviewBuf) return;
   const data = await ensureEraReplayTimeline();
   if (!eraActive || reqId !== eraRequestSeq || !data || !Array.isArray(data.frames)) {
+    eraActiveBuf = overviewBuf;
     renderWorldOverviewCanvas(overviewBuf);
+    syncVisibleTiles();
     return;
   }
-  const builtBitmap = new Uint8Array(704 * 464);
+  const trackedBitmap = new Uint8Array(704 * 464);
+  const builtUpToBitmap = new Uint8Array(704 * 464);
   const frames = data.frames;
   const cutoff = Number(item.cutoffMs || 0);
   for (let i = 0; i + 3 < frames.length; i += 4) {
-    const ts = Number(frames[i + 2] || 0);
-    if (cutoff === 0 ? ts !== 0 : (ts > 0 && ts > cutoff)) continue;
     const px = frames[i];
     const pz = frames[i + 1];
-    if (px >= 0 && px < 704 && pz >= 0 && pz < 464) {
-      builtBitmap[pz * 704 + px] = 1;
+    if (px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
+    const bi = pz * 704 + px;
+    trackedBitmap[bi] = 1;
+    const ts = Number(frames[i + 2] || 0);
+    if (cutoff === 0 ? ts === 0 : (ts === 0 || ts <= cutoff)) {
+      builtUpToBitmap[bi] = 1;
     }
   }
   const derived = new Uint8Array(OVERVIEW_W * OVERVIEW_H);
@@ -5900,12 +5926,16 @@ async function renderDayEraCanvas(item) {
       if (code === 0) continue;
       const cid = code >>> 2;
       if (cid === 62 || cid === 63) {
-        if (builtBitmap[bRow + (ox >> 1)] === 1) derived[rowOff + ox] = code;
+        const bi = bRow + (ox >> 1);
+        if (trackedBitmap[bi] === 0 || builtUpToBitmap[bi] === 1) {
+          derived[rowOff + ox] = code;
+        }
       } else {
         derived[rowOff + ox] = code;
       }
     }
   }
+  eraActiveBuf = derived;
   renderWorldOverviewCanvas(derived);
   syncVisibleTiles();
 }
@@ -5918,8 +5948,13 @@ async function selectEra(idx) {
   if (!item) return;
   if (item.type === 'live') {
     eraRequestSeq++;
-    if (overviewBuf) renderWorldOverviewCanvas(overviewBuf);
-    else fetchWorldOverview(0);
+    eraActiveBuf = null;
+    if (overviewBuf) {
+      renderWorldOverviewCanvas(overviewBuf);
+      if (overviewStale) fetchWorldOverview(0);
+    } else {
+      fetchWorldOverview(0);
+    }
     syncVisibleTiles();
     return;
   }
@@ -5931,6 +5966,7 @@ async function selectEra(idx) {
     const reqId = ++eraRequestSeq;
     const cached = eraOverviewCache.get(item.id);
     if (cached) {
+      eraActiveBuf = cached;
       renderWorldOverviewCanvas(cached);
       syncVisibleTiles();
       return;
@@ -5949,6 +5985,7 @@ async function selectEra(idx) {
         eraOverviewCache.delete(k);
       }
       if (!eraActive || reqId !== eraRequestSeq) return;
+      eraActiveBuf = buf;
       renderWorldOverviewCanvas(buf);
       syncVisibleTiles();
       renderEraControls();
@@ -6008,9 +6045,6 @@ async function loadEraData(preserveSelection = false) {
     if (prevKey) {
       const found = eraItems.findIndex((x) => x.key === prevKey);
       eraIndex = found >= 0 ? found : eraItems.length - 1;
-    } else if (snaps.length > 0) {
-      eraIndex = eraItems.findIndex((x) => x.key === `snap:${snaps[snaps.length - 1].id}`);
-      if (eraIndex < 0) eraIndex = eraItems.length - 1;
     } else {
       eraIndex = eraItems.length - 1;
     }
@@ -6087,6 +6121,7 @@ function closeEra() {
   if (!eraActive) return;
   stopEraPlayback();
   eraActive = false;
+  eraActiveBuf = null;
   eraRequestSeq++;
   const btn = el('eraToggleBtn');
   if (btn) {
@@ -6094,7 +6129,10 @@ function closeEra() {
     btn.setAttribute('aria-pressed', 'false');
   }
   el('eraBar')?.classList.add('hidden');
-  if (overviewBuf) renderWorldOverviewCanvas(overviewBuf);
+  if (overviewBuf) {
+    renderWorldOverviewCanvas(overviewBuf);
+    if (overviewStale) fetchWorldOverview(0);
+  }
   syncVisibleTiles();
 }
 
@@ -6112,6 +6150,7 @@ function closeEra() {
   el('eraCloseBtn')?.addEventListener('click', closeEra);
   el('eraRefreshBtn')?.addEventListener('click', () => {
     eraReplayCache = null;
+    eraReplayPromise = null;
     loadEraData(true);
   });
   el('eraPrevBtn')?.addEventListener('click', () => {

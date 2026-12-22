@@ -376,25 +376,29 @@ async function captureMapSnapshot({ kind = 'auto', label = '' } = {}) {
   if (typeof db.insertMapSnapshot !== 'function' || totalBlocks1x1 <= 0) {
     return null;
   }
+  const s = computeSummary();
+  const placed = Number(s.placedBlocks || 0);
+  const normKind = kind === 'manual' ? 'manual' : 'auto';
+  if (normKind === 'auto') {
+    lastAutoSnapshotMs = Date.now();
+    lastAutoSnapshotBlocks = totalBlocks1x1;
+    lastAutoSnapshotPlaced = placed;
+  }
   const buf = rebuildWorldOverviewIfNeeded();
   if (!overviewGzipCache) overviewGzipCache = gzipSync(buf, { level: TILE_GZIP_LEVEL });
   const gzBuf = Buffer.from(overviewGzipCache);
-  const s = computeSummary();
   const created = await db.insertMapSnapshot({
     label: String(label || '').trim().slice(0, 80),
-    kind: kind === 'manual' ? 'manual' : 'auto',
+    kind: normKind,
     created_at: nowIso(),
     total_blocks_1x1: totalBlocks1x1,
-    placed_blocks: s.placed,
+    placed_blocks: placed,
     percent: s.percent,
     overview_data: gzBuf,
   });
   mapSnapshotsMeta.push(created);
   cacheSnapshotBlob(created.id, gzBuf);
   if (created.kind === 'auto') {
-    lastAutoSnapshotMs = Date.now();
-    lastAutoSnapshotBlocks = totalBlocks1x1;
-    lastAutoSnapshotPlaced = s.placed;
     if (typeof db.pruneAutoMapSnapshots === 'function') {
       await db.pruneAutoMapSnapshots(MAX_AUTO_MAP_SNAPSHOTS);
       if (typeof db.listMapSnapshotsMeta === 'function') {
@@ -407,7 +411,19 @@ async function captureMapSnapshot({ kind = 'auto', label = '' } = {}) {
 
 function buildDailyBuiltEras() {
   if (timelineTimedCount <= 0) return [];
-  const totalRegionsBlocks = computeSummary().total || 1;
+  const s = computeSummary();
+  const totalBlocks = Number(s.totalBlocks || 0);
+  const totalCells = timelineLegacyCount + timelineTimedCount;
+  const livePct = Number(s.percent || 0);
+  const calcPct = (cumCells) => {
+    if (totalCells > 0 && livePct > 0) {
+      return Number(Math.min(100, (cumCells / totalCells) * livePct).toFixed(2));
+    }
+    if (totalBlocks > 0) {
+      return Number(Math.min(100, ((cumCells * 64) / totalBlocks) * 100).toFixed(2));
+    }
+    return 0;
+  };
   const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
   const dayCounts = new Map(); // 'YYYY-MM-DD' -> { count, maxTs }
   for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
@@ -433,7 +449,7 @@ function buildDailyBuiltEras() {
       label: 'Trước ghi giờ',
       cutoff_ms: 0,
       cells_count: cumulative,
-      percent: Number(Math.min(100, (cumulative * 64 / totalRegionsBlocks) * 100).toFixed(2)),
+      percent: calcPct(cumulative),
     });
   }
   const slice = days.length > 60 ? days.slice(days.length - 60) : days;
@@ -448,16 +464,50 @@ function buildDailyBuiltEras() {
       label: `${dd}/${mm}`,
       cutoff_ms: info.maxTs,
       cells_count: cumulative,
-      percent: Number(Math.min(100, (cumulative * 64 / totalRegionsBlocks) * 100).toFixed(2)),
+      percent: calcPct(cumulative),
     });
   }
   return eras;
 }
 
+async function cleanupDuplicateAutoSnapshots() {
+  if (mapSnapshotsMeta.length <= 1 || typeof db.deleteMapSnapshot !== 'function') return;
+  const toDelete = [];
+  let prevAuto = null;
+  for (const sn of mapSnapshotsMeta) {
+    if (sn.kind !== 'auto') continue;
+    const curTs = Date.parse(sn.created_at || '');
+    if (prevAuto && !sn.label && Number(sn.total_blocks_1x1 || 0) === Number(prevAuto.total_blocks_1x1 || 0)) {
+      const prevTs = Date.parse(prevAuto.created_at || '');
+      if (!Number.isNaN(curTs) && !Number.isNaN(prevTs) && Math.abs(curTs - prevTs) < 60_000) {
+        toDelete.push(Number(sn.id));
+        continue;
+      }
+    }
+    prevAuto = sn;
+  }
+  if (toDelete.length === 0) return;
+  const delSet = new Set(toDelete);
+  for (const id of toDelete) {
+    try {
+      await db.deleteMapSnapshot(id);
+      mapSnapshotBlobCache.delete(id);
+    } catch {}
+  }
+  mapSnapshotsMeta = mapSnapshotsMeta.filter((sn) => !delSet.has(Number(sn.id)));
+}
+
+await cleanupDuplicateAutoSnapshots();
+
 if (totalBlocks1x1 > 0 && mapSnapshotsMeta.length === 0 && typeof db.insertMapSnapshot === 'function') {
-  captureMapSnapshot({ kind: 'auto', label: 'Mốc khởi tạo' }).catch((err) => {
-    console.warn('Baseline map snapshot failed:', err?.message || err);
-  });
+  autoSnapshotInFlight = true;
+  captureMapSnapshot({ kind: 'auto', label: 'Mốc khởi tạo' })
+    .catch((err) => {
+      console.warn('Baseline map snapshot failed:', err?.message || err);
+    })
+    .finally(() => {
+      autoSnapshotInFlight = false;
+    });
 }
 
 function isBotOnlineServer(m, nowMs = Date.now()) {
@@ -850,7 +900,7 @@ function recordSpeedSample() {
       && typeof db.insertMapSnapshot === 'function'
       && (nowMs - lastAutoSnapshotMs) >= AUTO_SNAPSHOT_INTERVAL_MS
       && (Math.abs(totalBlocks1x1 - lastAutoSnapshotBlocks) >= AUTO_SNAPSHOT_MIN_DELTA_BLOCKS
-          || Math.abs(s.placed - lastAutoSnapshotPlaced) >= 500)) {
+          || Math.abs((s.placedBlocks || 0) - lastAutoSnapshotPlaced) >= 500)) {
     autoSnapshotInFlight = true;
     captureMapSnapshot({ kind: 'auto', label: '' })
       .then((snap) => {
@@ -2556,7 +2606,7 @@ const server = http.createServer(async (req, res) => {
         daily_eras: buildDailyBuiltEras(),
         live: {
           total_blocks_1x1: totalBlocks1x1,
-          placed_blocks: s.placed,
+          placed_blocks: Number(s.placedBlocks || 0),
           percent: s.percent,
           overview_version: overviewVersion,
         },

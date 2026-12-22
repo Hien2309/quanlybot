@@ -818,6 +818,10 @@ input[type="range"] {
   opacity: 0.22;
 }
 
+.built-canvas.era-historical-hide {
+  opacity: 0;
+}
+
 .world-overview-canvas {
   position: absolute;
   inset: 0;
