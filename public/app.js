@@ -3020,6 +3020,8 @@ for (let cid = 1; cid < 64; cid++) {
   }
 }
 const MAP_PALETTE_U32 = new Uint32Array(MAP_PALETTE_RGBA.buffer);
+const EXPORT_BG_U32 = new Uint32Array(new Uint8ClampedArray([13, 13, 20, 255]).buffer)[0];
+let export1x1InFlight = false;
 const MAP_COLOR_LABELS = [
   'Trống', 'Cỏ', 'Cát', 'Len/Trắng', 'Dung nham', 'Băng', 'Kim loại', 'Lá cây',
   'Tuyết', 'Đất sét', 'Đất', 'Đá', 'Nước', 'Gỗ sồi', 'Thạch anh', 'Cam',
@@ -4026,12 +4028,260 @@ el('mapBgImg')?.addEventListener('load', () => {
   }
 });
 
+function formatExportStamp() {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${yyyy}${mm}${dd}-${hh}${mi}`;
+}
+
+async function downloadCanvasPng(canvas, filename) {
+  try {
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Không tạo được file PNG'))), 'image/png');
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+async function fetchTilesForExport(items, onProgress) {
+  const result = new Map();
+  const missing = [];
+  for (const it of items) {
+    const cached = tileCache.get(it.key);
+    if (cached && cached.buf && cached.version >= it.v) {
+      result.set(it.key, cached.buf);
+    } else {
+      missing.push(it);
+    }
+  }
+  const total = items.length;
+  if (typeof onProgress === 'function') onProgress(result.size, total);
+  if (missing.length === 0) return result;
+
+  const batches = [];
+  for (let i = 0; i < missing.length; i += TILE_BATCH_MAX) {
+    batches.push(missing.slice(i, i + TILE_BATCH_MAX));
+  }
+  let nextIdx = 0;
+  const concurrency = Math.min(4, batches.length);
+
+  async function runWorker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= batches.length) break;
+      const batch = batches[idx];
+      let gotBatch = false;
+      try {
+        const keysParam = batch.map((it) => `${it.tx},${it.tz}`).join(';');
+        const resp = await fetch(`/api/tiles/batch?keys=${keysParam}`, { cache: 'no-cache' });
+        if (resp.status === 200) {
+          const arr = await resp.arrayBuffer();
+          const view = new DataView(arr);
+          const bytes = new Uint8Array(arr);
+          const count = view.getUint16(0, false);
+          const stride = 6 + TILE_BYTES;
+          if (arr.byteLength >= 2 + count * stride) {
+            let off = 2;
+            for (let i = 0; i < count; i++) {
+              const tx = view.getUint8(off);
+              const tz = view.getUint8(off + 1);
+              off += 6;
+              const buf = new Uint8Array(TILE_BYTES);
+              buf.set(bytes.subarray(off, off + TILE_BYTES));
+              off += TILE_BYTES;
+              if (tx < TILES_X && tz < TILES_Z) {
+                result.set(`${tx},${tz}`, buf);
+              }
+            }
+            gotBatch = true;
+          }
+        } else if (resp.status === 204) {
+          gotBatch = true;
+        }
+      } catch {}
+      if (!gotBatch) {
+        for (const it of batch) {
+          try {
+            const resp = await fetch(`/api/tiles/${it.tx}/${it.tz}?v=${it.v}`, { cache: 'no-cache' });
+            if (resp.status === 200) {
+              const arr = await resp.arrayBuffer();
+              if (arr.byteLength === TILE_BYTES) {
+                result.set(it.key, new Uint8Array(arr));
+              }
+            }
+          } catch {}
+        }
+      }
+      if (typeof onProgress === 'function') onProgress(result.size, total);
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+  return result;
+}
+
+function setExportButtonsBusy(busy) {
+  ['exportPng1x1Btn', 'exportPngViewBtn', 'eraExportPngBtn'].forEach((id) => {
+    const b = el(id);
+    if (b) b.disabled = busy;
+  });
+}
+
+async function export1x1Png(scope = 'full') {
+  if (export1x1InFlight) {
+    showToast('Đang xuất ảnh 1×1, vui lòng đợi...');
+    return;
+  }
+  export1x1InFlight = true;
+  setExportButtonsBusy(true);
+  try {
+    const data = await api('/api/tiles/index', { timeoutMs: 12000 });
+    const tilesMeta = (data && data.tiles && typeof data.tiles === 'object') ? data.tiles : {};
+    let rx0 = 0;
+    let rz0 = 0;
+    let rx1 = MAP_W - 1;
+    let rz1 = MAP_H - 1;
+    if (scope === 'view') {
+      const stage = el('mapStage');
+      const sw = stage?.clientWidth || 1;
+      const sh = stage?.clientHeight || 1;
+      const u0 = Math.max(0, -mapPanX / (sw * mapZoom));
+      const v0 = Math.max(0, -mapPanY / (sh * mapZoom));
+      const u1 = Math.min(1, (sw - mapPanX) / (sw * mapZoom));
+      const v1 = Math.min(1, (sh - mapPanY) / (sh * mapZoom));
+      rx0 = Math.max(0, Math.min(MAP_W - 1, Math.floor(u0 * MAP_W)));
+      rz0 = Math.max(0, Math.min(MAP_H - 1, Math.floor(v0 * MAP_H)));
+      rx1 = Math.max(rx0, Math.min(MAP_W - 1, Math.ceil(u1 * MAP_W) - 1));
+      rz1 = Math.max(rz0, Math.min(MAP_H - 1, Math.ceil(v1 * MAP_H) - 1));
+    }
+    const tx0 = Math.max(0, rx0 >> 8);
+    const tx1 = Math.min(TILES_X - 1, rx1 >> 8);
+    const tz0 = Math.max(0, rz0 >> 8);
+    const tz1 = Math.min(TILES_Z - 1, rz1 >> 8);
+    const items = [];
+    for (let tx = tx0; tx <= tx1; tx++) {
+      for (let tz = tz0; tz <= tz1; tz++) {
+        const key = `${tx},${tz}`;
+        const meta = tilesMeta[key];
+        if (meta && Number(meta.n) > 0) {
+          items.push({ tx, tz, key, v: Number(meta.v) || 1 });
+        }
+      }
+    }
+    if (items.length === 0) {
+      showToast('Chưa có dữ liệu 1×1 để xuất ảnh.');
+      return;
+    }
+    showToast(`Đang tải ${items.length} tile 1×1...`);
+    let lastShownBucket = -1;
+    const tileMap = await fetchTilesForExport(items, (done, total) => {
+      const bucket = total > 0 ? Math.floor((done / total) * 4) : 0;
+      if (bucket > lastShownBucket && done < total) {
+        lastShownBucket = bucket;
+        showToast(`Đang tải tile 1×1: ${done}/${total}...`);
+      }
+    });
+    const outW = rx1 - rx0 + 1;
+    const outH = rz1 - rz0 + 1;
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#0d0d14';
+    ctx.fillRect(0, 0, outW, outH);
+    const tileImg = ctx.createImageData(TILE_SIZE, TILE_SIZE);
+    const tileU32 = new Uint32Array(tileImg.data.buffer);
+    for (const it of items) {
+      const buf = tileMap.get(it.key);
+      if (!buf || buf.length !== TILE_BYTES) continue;
+      for (let i = 0; i < TILE_BYTES; i++) {
+        const code = buf[i];
+        tileU32[i] = code === 0 ? EXPORT_BG_U32 : MAP_PALETTE_U32[code];
+      }
+      ctx.putImageData(tileImg, it.tx * TILE_SIZE - rx0, it.tz * TILE_SIZE - rz0);
+    }
+    const stamp = formatExportStamp();
+    const filename = scope === 'full'
+      ? `eye-logo-1x1-${outW}x${outH}-${stamp}.png`
+      : `eye-logo-1x1-view-${outW}x${outH}-${stamp}.png`;
+    await downloadCanvasPng(canvas, filename);
+    showToast(`Đã xuất ảnh PNG ${outW}×${outH} (${tileMap.size}/${items.length} tile)`);
+  } catch (err) {
+    showToast(`Lỗi xuất ảnh 1×1: ${err?.message || err}`);
+  } finally {
+    export1x1InFlight = false;
+    setExportButtonsBusy(false);
+  }
+}
+
+async function exportCurrentEraPng() {
+  if (!eraActive || !isViewingHistoricalEra() || !eraActiveBuf) {
+    return export1x1Png('full');
+  }
+  if (export1x1InFlight) {
+    showToast('Đang xuất ảnh PNG, vui lòng đợi...');
+    return;
+  }
+  export1x1InFlight = true;
+  setExportButtonsBusy(true);
+  try {
+    const cur = eraItems[eraIndex];
+    const canvas = document.createElement('canvas');
+    canvas.width = OVERVIEW_W;
+    canvas.height = OVERVIEW_H;
+    const ctx = canvas.getContext('2d');
+    const img = ctx.createImageData(OVERVIEW_W, OVERVIEW_H);
+    const dst32 = new Uint32Array(img.data.buffer);
+    const total = OVERVIEW_W * OVERVIEW_H;
+    for (let i = 0; i < total; i++) {
+      const code = eraActiveBuf[i];
+      dst32[i] = code === 0 ? EXPORT_BG_U32 : MAP_PALETTE_U32[code];
+    }
+    ctx.putImageData(img, 0, 0);
+    const slug = String(cur?.key || 'era').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase();
+    const filename = `eye-logo-era-${slug}-${formatExportStamp()}.png`;
+    await downloadCanvasPng(canvas, filename);
+    showToast(`Đã xuất ảnh PNG thời kỳ "${cur?.label || ''}" (${OVERVIEW_W}×${OVERVIEW_H})`);
+  } catch (err) {
+    showToast(`Lỗi xuất ảnh thời kỳ: ${err?.message || err}`);
+  } finally {
+    export1x1InFlight = false;
+    setExportButtonsBusy(false);
+  }
+}
+
 el('exportToggleBtn')?.addEventListener('click', (e) => {
   e.stopPropagation();
   const menu = el('exportMenu');
   if (!menu) return;
   const isHidden = menu.classList.toggle('hidden');
   el('exportToggleBtn')?.setAttribute('aria-expanded', String(!isHidden));
+});
+
+el('exportPng1x1Btn')?.addEventListener('click', () => {
+  el('exportMenu')?.classList.add('hidden');
+  el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
+  export1x1Png('full');
+});
+
+el('exportPngViewBtn')?.addEventListener('click', () => {
+  el('exportMenu')?.classList.add('hidden');
+  el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
+  export1x1Png('view');
 });
 
 el('exportMenuWrap')?.addEventListener('focusout', (e) => {
@@ -6171,6 +6421,7 @@ function closeEra() {
     else startEraPlayback();
   });
   el('eraSaveBtn')?.addEventListener('click', saveManualEraSnapshot);
+  el('eraExportPngBtn')?.addEventListener('click', exportCurrentEraPng);
   el('eraDeleteBtn')?.addEventListener('click', deleteSelectedEraSnapshot);
   el('eraScrubber')?.addEventListener('input', (e) => {
     stopEraPlayback();

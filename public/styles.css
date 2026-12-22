@@ -219,7 +219,7 @@ textarea:focus-visible,
   position: absolute;
   right: 0;
   top: calc(100% + 5px);
-  min-width: 176px;
+  min-width: 224px;
   background: var(--surface-popover);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-ctrl);
@@ -232,6 +232,13 @@ textarea:focus-visible,
 }
 
 .export-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  font-family: inherit;
+  cursor: pointer;
   color: var(--ink-chalk);
   text-decoration: none;
   font-size: 12px;
@@ -246,6 +253,17 @@ textarea:focus-visible,
   background: var(--surface-hover);
   color: #fff;
   outline: none;
+}
+
+.export-item:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.export-sep {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 3px 4px;
 }
 
 .live-badge {

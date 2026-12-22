@@ -30,6 +30,9 @@
         <div class="export-menu hidden" id="exportMenu" role="menu">
           <a href="/api/export?format=csv" download class="export-item" role="menuitem">Bảng CSV (Excel)</a>
           <a href="/api/export?format=json" download class="export-item" role="menuitem">Bản sao lưu JSON</a>
+          <div class="export-sep" role="separator"></div>
+          <button type="button" class="export-item" id="exportPng1x1Btn" role="menuitem">Ảnh 1×1 toàn bản đồ (5632×3712)</button>
+          <button type="button" class="export-item" id="exportPngViewBtn" role="menuitem">Ảnh 1×1 khung đang xem</button>
         </div>
       </div>
       <button type="button" class="btn-chip" id="soundToggleBtn" aria-pressed="false" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
@@ -212,6 +215,7 @@
           </div>
           <div class="era-group era-group-utils" role="group" aria-label="Quản lý mốc 1×1">
             <button type="button" class="btn-mini" id="eraSaveBtn" title="Chụp và lưu lại mốc bản đồ 1×1 hiện tại">+ Lưu mốc</button>
+            <button type="button" class="btn-mini" id="eraExportPngBtn" title="Xuất ảnh PNG mốc thời kỳ đang xem (Live = 5632×3712 từng khối)">Xuất PNG</button>
             <button type="button" class="btn-mini era-del-btn hidden" id="eraDeleteBtn" title="Xóa mốc lịch sử đang chọn">Xóa mốc</button>
             <button type="button" class="btn-mini" id="eraRefreshBtn" aria-label="Tải lại danh sách thời kỳ" title="Tải lại danh sách thời kỳ">↻</button>
             <button type="button" class="btn-mini" id="eraCloseBtn" aria-label="Đóng bảng thời kỳ" title="Đóng Thời kỳ (Esc)">Đóng</button>
