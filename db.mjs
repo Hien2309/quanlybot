@@ -161,6 +161,18 @@ export async function createDb({ dataDir }) {
         block_count INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS map_snapshots (
+        id SERIAL PRIMARY KEY,
+        label TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'auto',
+        created_at TEXT NOT NULL,
+        total_blocks_1x1 INTEGER NOT NULL DEFAULT 0,
+        placed_blocks INTEGER NOT NULL DEFAULT 0,
+        percent REAL NOT NULL DEFAULT 0,
+        overview_data BYTEA NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_map_snapshots_created ON map_snapshots (created_at, id);
     `));
 
     // Non-destructive batched backfill for legacy built_cells using physical insertion order (ctid)
@@ -400,6 +412,83 @@ export async function createDb({ dataDir }) {
           [t.tile_key, t.tx, t.tz, t.data, t.block_count, t.updated_at]
         ), 3);
       },
+      async listMapSnapshotsMeta(limit = 80) {
+        const res = await withDbRetry(() => pool.query(
+          `SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
+           FROM (
+             SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
+             FROM map_snapshots
+             ORDER BY created_at DESC, id DESC
+             LIMIT $1
+           ) sub
+           ORDER BY created_at ASC, id ASC`,
+          [limit]
+        ), 3);
+        return res.rows.map((r) => ({
+          id: Number(r.id),
+          label: r.label || '',
+          kind: r.kind || 'auto',
+          created_at: r.created_at,
+          total_blocks_1x1: Number(r.total_blocks_1x1 || 0),
+          placed_blocks: Number(r.placed_blocks || 0),
+          percent: Number(r.percent || 0),
+        }));
+      },
+      async getMapSnapshotById(id) {
+        const res = await withDbRetry(() => pool.query(
+          'SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data FROM map_snapshots WHERE id = $1',
+          [id]
+        ), 3);
+        return res.rows[0] || null;
+      },
+      async insertMapSnapshot(snap) {
+        const res = await withDbRetry(() => pool.query(
+          `INSERT INTO map_snapshots (label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent`,
+          [snap.label || '', snap.kind || 'auto', snap.created_at, snap.total_blocks_1x1 || 0, snap.placed_blocks || 0, snap.percent || 0, snap.overview_data]
+        ), 3);
+        const r = res.rows[0];
+        return {
+          id: Number(r.id),
+          label: r.label || '',
+          kind: r.kind || 'auto',
+          created_at: r.created_at,
+          total_blocks_1x1: Number(r.total_blocks_1x1 || 0),
+          placed_blocks: Number(r.placed_blocks || 0),
+          percent: Number(r.percent || 0),
+        };
+      },
+      async deleteMapSnapshot(id) {
+        const res = await withDbRetry(() => pool.query(
+          'DELETE FROM map_snapshots WHERE id = $1 RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent',
+          [id]
+        ), 3);
+        const r = res.rows[0];
+        if (!r) return null;
+        return {
+          id: Number(r.id),
+          label: r.label || '',
+          kind: r.kind || 'auto',
+          created_at: r.created_at,
+          total_blocks_1x1: Number(r.total_blocks_1x1 || 0),
+          placed_blocks: Number(r.placed_blocks || 0),
+          percent: Number(r.percent || 0),
+        };
+      },
+      async pruneAutoMapSnapshots(maxKeep = 48) {
+        await withDbRetry(() => pool.query(
+          `DELETE FROM map_snapshots
+           WHERE kind = 'auto'
+             AND id NOT IN (
+               SELECT id FROM map_snapshots
+               WHERE kind = 'auto'
+               ORDER BY created_at DESC, id DESC
+               LIMIT $1
+             )`,
+          [maxKeep]
+        ), 3);
+      },
       async close() {
         await pool.end();
       },
@@ -512,6 +601,18 @@ export async function createDb({ dataDir }) {
       block_count INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS map_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      label TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'auto',
+      created_at TEXT NOT NULL,
+      total_blocks_1x1 INTEGER NOT NULL DEFAULT 0,
+      placed_blocks INTEGER NOT NULL DEFAULT 0,
+      percent REAL NOT NULL DEFAULT 0,
+      overview_data BLOB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_map_snapshots_created ON map_snapshots (created_at, id);
   `);
 
   try { sqlite.exec("ALTER TABLE members ADD COLUMN telemetry TEXT NOT NULL DEFAULT '{}'"); } catch {}
@@ -671,6 +772,74 @@ export async function createDb({ dataDir }) {
            block_count = excluded.block_count,
            updated_at = excluded.updated_at`
       ).run(t.tile_key, t.tx, t.tz, t.data, t.block_count, t.updated_at);
+    },
+    async listMapSnapshotsMeta(limit = 80) {
+      return sqlite.prepare(
+        `SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
+         FROM (
+           SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
+           FROM map_snapshots
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?
+         ) sub
+         ORDER BY created_at ASC, id ASC`
+      ).all(limit).map((r) => ({
+        id: Number(r.id),
+        label: r.label || '',
+        kind: r.kind || 'auto',
+        created_at: r.created_at,
+        total_blocks_1x1: Number(r.total_blocks_1x1 || 0),
+        placed_blocks: Number(r.placed_blocks || 0),
+        percent: Number(r.percent || 0),
+      }));
+    },
+    async getMapSnapshotById(id) {
+      return sqlite.prepare(
+        'SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data FROM map_snapshots WHERE id = ?'
+      ).get(id) || null;
+    },
+    async insertMapSnapshot(snap) {
+      const r = sqlite.prepare(
+        `INSERT INTO map_snapshots (label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent`
+      ).get(snap.label || '', snap.kind || 'auto', snap.created_at, snap.total_blocks_1x1 || 0, snap.placed_blocks || 0, snap.percent || 0, snap.overview_data);
+      return {
+        id: Number(r.id),
+        label: r.label || '',
+        kind: r.kind || 'auto',
+        created_at: r.created_at,
+        total_blocks_1x1: Number(r.total_blocks_1x1 || 0),
+        placed_blocks: Number(r.placed_blocks || 0),
+        percent: Number(r.percent || 0),
+      };
+    },
+    async deleteMapSnapshot(id) {
+      const r = sqlite.prepare(
+        'DELETE FROM map_snapshots WHERE id = ? RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent'
+      ).get(id);
+      if (!r) return null;
+      return {
+        id: Number(r.id),
+        label: r.label || '',
+        kind: r.kind || 'auto',
+        created_at: r.created_at,
+        total_blocks_1x1: Number(r.total_blocks_1x1 || 0),
+        placed_blocks: Number(r.placed_blocks || 0),
+        percent: Number(r.percent || 0),
+      };
+    },
+    async pruneAutoMapSnapshots(maxKeep = 48) {
+      sqlite.prepare(
+        `DELETE FROM map_snapshots
+         WHERE kind = 'auto'
+           AND id NOT IN (
+             SELECT id FROM map_snapshots
+             WHERE kind = 'auto'
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?
+           )`
+      ).run(maxKeep);
     },
     async close() {
       sqlite.close();

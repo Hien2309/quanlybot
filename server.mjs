@@ -132,6 +132,18 @@ const overviewFreqScratch = new Uint8Array(256);
 const overviewTouchedScratch = new Uint8Array(OVERVIEW_SCALE * OVERVIEW_SCALE);
 let overviewGzipCache = null;
 let overviewVersion = 0;
+const AUTO_SNAPSHOT_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const AUTO_SNAPSHOT_MIN_DELTA_BLOCKS = 2048;
+const MAX_AUTO_MAP_SNAPSHOTS = 48;
+const MAX_MANUAL_MAP_SNAPSHOTS = 30;
+const MAP_SNAPSHOT_BLOB_CACHE_MAX = 4;
+let mapSnapshotsMeta = [];
+const mapSnapshotBlobCache = new Map();
+let lastAutoSnapshotMs = 0;
+let lastAutoSnapshotBlocks = 0;
+let lastAutoSnapshotPlaced = 0;
+let autoSnapshotInFlight = false;
+const explicitOfflineAtMap = new Map();
 const builtTimelineFlat = []; // stride 4: [px, pz, tsMs (0 = legacy), builderIdx (0 = legacy/unknown)]
 const builderDict = [''];
 const builderIdxMap = new Map([['', 0]]);
@@ -171,6 +183,7 @@ async function hydrateMemoryFromDb() {
   const wpRows = typeof db.listWaypoints === 'function' ? await db.listWaypoints() : [];
   const snapRows = typeof db.getSnapshotsSince === 'function' ? await db.getSnapshotsSince(since24h, 1500) : [];
   const tileRows = typeof db.listMapTiles === 'function' ? await db.listMapTiles() : [];
+  const mapSnapRows = typeof db.listMapSnapshotsMeta === 'function' ? await db.listMapSnapshotsMeta(80) : [];
 
   regionsList.length = 0;
   regionsMap.clear();
@@ -330,9 +343,122 @@ async function hydrateMemoryFromDb() {
     refilling: Number(s.refilling || 0),
     placed: Number(s.placed || 0),
   }));
+
+  mapSnapshotsMeta = Array.isArray(mapSnapRows) ? mapSnapRows : [];
+  lastAutoSnapshotMs = 0;
+  lastAutoSnapshotBlocks = 0;
+  lastAutoSnapshotPlaced = 0;
+  for (let i = mapSnapshotsMeta.length - 1; i >= 0; i--) {
+    const sn = mapSnapshotsMeta[i];
+    if (sn.kind === 'auto') {
+      const tsParsed = Date.parse(sn.created_at || '');
+      lastAutoSnapshotMs = Number.isNaN(tsParsed) ? 0 : tsParsed;
+      lastAutoSnapshotBlocks = Number(sn.total_blocks_1x1 || 0);
+      lastAutoSnapshotPlaced = Number(sn.placed_blocks || 0);
+      break;
+    }
+  }
 }
 
 await hydrateMemoryFromDb();
+
+function cacheSnapshotBlob(id, gzBuf) {
+  const key = Number(id);
+  if (mapSnapshotBlobCache.has(key)) mapSnapshotBlobCache.delete(key);
+  mapSnapshotBlobCache.set(key, gzBuf);
+  while (mapSnapshotBlobCache.size > MAP_SNAPSHOT_BLOB_CACHE_MAX) {
+    const firstKey = mapSnapshotBlobCache.keys().next().value;
+    mapSnapshotBlobCache.delete(firstKey);
+  }
+}
+
+async function captureMapSnapshot({ kind = 'auto', label = '' } = {}) {
+  if (typeof db.insertMapSnapshot !== 'function' || totalBlocks1x1 <= 0) {
+    return null;
+  }
+  const buf = rebuildWorldOverviewIfNeeded();
+  if (!overviewGzipCache) overviewGzipCache = gzipSync(buf, { level: TILE_GZIP_LEVEL });
+  const gzBuf = Buffer.from(overviewGzipCache);
+  const s = computeSummary();
+  const created = await db.insertMapSnapshot({
+    label: String(label || '').trim().slice(0, 80),
+    kind: kind === 'manual' ? 'manual' : 'auto',
+    created_at: nowIso(),
+    total_blocks_1x1: totalBlocks1x1,
+    placed_blocks: s.placed,
+    percent: s.percent,
+    overview_data: gzBuf,
+  });
+  mapSnapshotsMeta.push(created);
+  cacheSnapshotBlob(created.id, gzBuf);
+  if (created.kind === 'auto') {
+    lastAutoSnapshotMs = Date.now();
+    lastAutoSnapshotBlocks = totalBlocks1x1;
+    lastAutoSnapshotPlaced = s.placed;
+    if (typeof db.pruneAutoMapSnapshots === 'function') {
+      await db.pruneAutoMapSnapshots(MAX_AUTO_MAP_SNAPSHOTS);
+      if (typeof db.listMapSnapshotsMeta === 'function') {
+        mapSnapshotsMeta = await db.listMapSnapshotsMeta(80);
+      }
+    }
+  }
+  return created;
+}
+
+function buildDailyBuiltEras() {
+  if (timelineTimedCount <= 0) return [];
+  const totalRegionsBlocks = computeSummary().total || 1;
+  const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+  const dayCounts = new Map(); // 'YYYY-MM-DD' -> { count, maxTs }
+  for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
+    const tsMs = builtTimelineFlat[i + 2];
+    if (tsMs <= 0) continue;
+    const d = new Date(tsMs + VN_OFFSET_MS);
+    const key = d.toISOString().slice(0, 10);
+    const cur = dayCounts.get(key);
+    if (!cur) {
+      dayCounts.set(key, { count: 1, maxTs: tsMs });
+    } else {
+      cur.count++;
+      if (tsMs > cur.maxTs) cur.maxTs = tsMs;
+    }
+  }
+  const days = Array.from(dayCounts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  const eras = [];
+  let cumulative = 0;
+  if (timelineLegacyCount > 0) {
+    cumulative += timelineLegacyCount;
+    eras.push({
+      day: 'legacy',
+      label: 'Trước ghi giờ',
+      cutoff_ms: 0,
+      cells_count: cumulative,
+      percent: Number(Math.min(100, (cumulative * 64 / totalRegionsBlocks) * 100).toFixed(2)),
+    });
+  }
+  const slice = days.length > 60 ? days.slice(days.length - 60) : days;
+  if (days.length > 60) {
+    for (let i = 0; i < days.length - 60; i++) cumulative += days[i][1].count;
+  }
+  for (const [day, info] of slice) {
+    cumulative += info.count;
+    const [, mm, dd] = day.split('-');
+    eras.push({
+      day,
+      label: `${dd}/${mm}`,
+      cutoff_ms: info.maxTs,
+      cells_count: cumulative,
+      percent: Number(Math.min(100, (cumulative * 64 / totalRegionsBlocks) * 100).toFixed(2)),
+    });
+  }
+  return eras;
+}
+
+if (totalBlocks1x1 > 0 && mapSnapshotsMeta.length === 0 && typeof db.insertMapSnapshot === 'function') {
+  captureMapSnapshot({ kind: 'auto', label: 'Mốc khởi tạo' }).catch((err) => {
+    console.warn('Baseline map snapshot failed:', err?.message || err);
+  });
+}
 
 function isBotOnlineServer(m, nowMs = Date.now()) {
   if (!m || m.status === 'offline' || !m.last_seen) return false;
@@ -512,6 +638,11 @@ function pruneStaleBotCaches(nowMs = Date.now()) {
     const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
     if (!isBotOnlineServer(m, nowMs) && (Number.isNaN(ts) || (nowMs - ts) > OFFLINE_BOT_PRUNE_MS)) {
       seenOnlineBotsForAlert.delete(name);
+    }
+  }
+  for (const [name, rec] of explicitOfflineAtMap.entries()) {
+    if (!rec || (nowMs - rec.tsMs) > 60_000) {
+      explicitOfflineAtMap.delete(name);
     }
   }
 }
@@ -713,6 +844,20 @@ function recordSpeedSample() {
   if (nowMs - lastBotCachePruneMs >= 15 * 60 * 1000) {
     lastBotCachePruneMs = nowMs;
     pruneStaleBotCaches(nowMs);
+  }
+  if (totalBlocks1x1 > 0
+      && !autoSnapshotInFlight
+      && typeof db.insertMapSnapshot === 'function'
+      && (nowMs - lastAutoSnapshotMs) >= AUTO_SNAPSHOT_INTERVAL_MS
+      && (Math.abs(totalBlocks1x1 - lastAutoSnapshotBlocks) >= AUTO_SNAPSHOT_MIN_DELTA_BLOCKS
+          || Math.abs(s.placed - lastAutoSnapshotPlaced) >= 500)) {
+    autoSnapshotInFlight = true;
+    captureMapSnapshot({ kind: 'auto', label: '' })
+      .then((snap) => {
+        if (snap) pushSseEvent({ type: 'sync', reason: 'snapshots' });
+      })
+      .catch((err) => console.warn('Auto map snapshot error:', err?.message || err))
+      .finally(() => { autoSnapshotInFlight = false; });
   }
   stateRevision++;
   checkDiscordFleetAlerts();
@@ -2404,6 +2549,105 @@ const server = http.createServer(async (req, res) => {
       return res.end(payload);
     }
 
+    if (method === 'GET' && pathname === '/api/map-snapshots') {
+      const s = computeSummary();
+      return sendJson(res, 200, {
+        snapshots: mapSnapshotsMeta,
+        daily_eras: buildDailyBuiltEras(),
+        live: {
+          total_blocks_1x1: totalBlocks1x1,
+          placed_blocks: s.placed,
+          percent: s.percent,
+          overview_version: overviewVersion,
+        },
+      }, req);
+    }
+
+    const snapOverviewMatch = method === 'GET' ? pathname.match(/^\/api\/map-snapshots\/(\d+)\/overview$/) : null;
+    if (snapOverviewMatch) {
+      const snapId = Number(snapOverviewMatch[1]);
+      if (!Number.isInteger(snapId) || snapId <= 0) {
+        return sendJson(res, 400, { error: 'Invalid snapshot id' }, req);
+      }
+      const etag = `"snap-${snapId}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, 'Cache-Control': 'public, max-age=86400' });
+        return res.end();
+      }
+      let gzBuf = mapSnapshotBlobCache.get(snapId);
+      if (!gzBuf) {
+        if (typeof db.getMapSnapshotById !== 'function') {
+          return sendJson(res, 404, { error: 'Snapshot not found' }, req);
+        }
+        const row = await db.getMapSnapshotById(snapId);
+        if (!row || !row.overview_data) {
+          return sendJson(res, 404, { error: 'Snapshot not found' }, req);
+        }
+        gzBuf = Buffer.from(row.overview_data);
+        cacheSnapshotBlob(snapId, gzBuf);
+      } else {
+        cacheSnapshotBlob(snapId, gzBuf);
+      }
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      const headers = withVaryHeader({
+        ...SECURITY_HEADERS,
+        ...getCorsHeaders(req),
+        'Content-Type': 'application/octet-stream',
+        ETag: etag,
+        'X-Overview-Width': String(OVERVIEW_W),
+        'X-Overview-Height': String(OVERVIEW_H),
+        'X-Snapshot-Id': String(snapId),
+        'Cache-Control': 'public, max-age=86400',
+      }, 'Accept-Encoding');
+      if (acceptEnc.includes('gzip')) {
+        headers['Content-Encoding'] = 'gzip';
+        headers['Content-Length'] = gzBuf.length;
+        res.writeHead(200, headers);
+        return res.end(gzBuf);
+      }
+      const rawBuf = gunzipSync(gzBuf);
+      headers['Content-Length'] = rawBuf.length;
+      res.writeHead(200, headers);
+      return res.end(rawBuf);
+    }
+
+    if (method === 'POST' && pathname === '/api/map-snapshots') {
+      if (!requireManagerAuth(req, res)) return;
+      if (totalBlocks1x1 <= 0) {
+        return sendJson(res, 400, { error: 'Chưa có dữ liệu bản đồ 1×1 để lưu mốc' }, req);
+      }
+      const manualCount = mapSnapshotsMeta.filter((sn) => sn.kind === 'manual').length;
+      if (manualCount >= MAX_MANUAL_MAP_SNAPSHOTS) {
+        return sendJson(res, 400, { error: `Đã đạt giới hạn ${MAX_MANUAL_MAP_SNAPSHOTS} mốc thủ công, hãy xóa bớt mốc cũ` }, req);
+      }
+      const body = await readJsonBody(req);
+      const label = String(body?.label || '').trim().slice(0, 80);
+      const snapshot = await captureMapSnapshot({ kind: 'manual', label });
+      if (!snapshot) {
+        return sendJson(res, 500, { error: 'Không thể lưu mốc bản đồ' }, req);
+      }
+      await addLog('Manager', 'MAP_SNAPSHOT_SAVE', '', snapshot.label || `Mốc #${snapshot.id} (${snapshot.total_blocks_1x1.toLocaleString('vi-VN')} block 1×1)`);
+      pushSseEvent({ type: 'sync', reason: 'snapshots' });
+      return sendJson(res, 201, { ok: true, snapshot }, req);
+    }
+
+    const snapDelMatch = method === 'DELETE' ? pathname.match(/^\/api\/map-snapshots\/(\d+)$/) : null;
+    if (snapDelMatch) {
+      if (!requireManagerAuth(req, res)) return;
+      const snapId = Number(snapDelMatch[1]);
+      if (!Number.isInteger(snapId) || snapId <= 0) {
+        return sendJson(res, 400, { error: 'Invalid snapshot id' }, req);
+      }
+      const deleted = typeof db.deleteMapSnapshot === 'function' ? await db.deleteMapSnapshot(snapId) : null;
+      if (!deleted) {
+        return sendJson(res, 404, { error: 'Snapshot not found' }, req);
+      }
+      mapSnapshotsMeta = mapSnapshotsMeta.filter((sn) => Number(sn.id) !== snapId);
+      mapSnapshotBlobCache.delete(snapId);
+      pushSseEvent({ type: 'sync', reason: 'snapshots' });
+      return sendJson(res, 200, { ok: true, deleted }, req);
+    }
+
     if (method === 'GET' && pathname === '/api/tiles/index') {
       const tiles = {};
       for (const tile of mapTiles.values()) {
@@ -3030,6 +3274,23 @@ const server = http.createServer(async (req, res) => {
         ? ''
         : (delta > 0 ? placedRegionId : (botStatus === 'building' ? posRegionId : ''));
 
+      if (botStatus === 'offline' && !staleSeq) {
+        seenOnlineBotsForAlert.delete(name);
+        explicitOfflineAtMap.set(name, { tsMs: Date.now(), sessionId });
+      }
+      const offRec = explicitOfflineAtMap.get(name);
+      const isTrailingCrossSession = Boolean(
+        botStatus !== 'offline'
+        && !staleSeq
+        && offRec
+        && (Date.now() - offRec.tsMs) < 3000
+        && sessionId
+        && offRec.sessionId
+        && sessionId !== offRec.sessionId
+        && seq > 1
+        && delta === 0
+      );
+
       let member = membersMap.get(name);
       let memberMutated = false;
       if (!member) {
@@ -3037,7 +3298,7 @@ const server = http.createServer(async (req, res) => {
           id: nextTempMemberId--,
           name,
           role: 'Builder',
-          status: botStatus,
+          status: isTrailingCrossSession ? 'offline' : botStatus,
           current_region: memberRegionToSave,
           pos_x: x,
           pos_y: y,
@@ -3051,15 +3312,18 @@ const server = http.createServer(async (req, res) => {
         memberMutated = true;
       } else {
         if (!staleSeq) {
-          member.status = botStatus;
-          if (memberRegionToSave) member.current_region = memberRegionToSave;
-          if (x !== null) member.pos_x = x;
-          if (y !== null) member.pos_y = y;
-          if (z !== null) member.pos_z = z;
-          if (detail) member.detail = detail;
-          if (telemetryObj && Object.keys(telemetryObj).length > 0) member.telemetry = telemetryObj;
-          member.last_seen = ts;
-          memberMutated = true;
+          if (!isTrailingCrossSession) {
+            if (botStatus !== 'offline') explicitOfflineAtMap.delete(name);
+            member.status = botStatus;
+            if (memberRegionToSave) member.current_region = memberRegionToSave;
+            if (x !== null) member.pos_x = x;
+            if (y !== null) member.pos_y = y;
+            if (z !== null) member.pos_z = z;
+            if (detail) member.detail = detail;
+            if (telemetryObj && Object.keys(telemetryObj).length > 0) member.telemetry = telemetryObj;
+            member.last_seen = ts;
+            memberMutated = true;
+          }
         }
         if (delta > 0) {
           member.total_built += delta;

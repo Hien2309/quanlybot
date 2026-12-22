@@ -109,6 +109,7 @@
           </div>
           <div class="toolbar-group" role="group" aria-label="Công cụ bản đồ">
             <button type="button" class="btn-chip" id="replayToggleBtn" aria-pressed="false" title="Xem lại từng ô bot đã build từ đầu đến hiện tại">Replay</button>
+            <button type="button" class="btn-chip" id="eraToggleBtn" aria-pressed="false" title="Xem bản đồ 1×1 theo các thời kỳ / mốc lịch sử (phím E)">Thời kỳ</button>
             <button type="button" class="btn-chip" id="measureToggleBtn" aria-pressed="false" title="Đo khoảng cách 2 điểm trên bản đồ (phím M)">Đo</button>
             <button type="button" class="btn-chip" id="pinToggleBtn" aria-pressed="false" title="Ghim tọa độ Stash/EChest/Landing cho cả đội (phím P)">Ghim</button>
             <button type="button" class="btn-chip" id="followBotBtn" aria-pressed="false" title="Tự bám theo bot đang chọn khi di chuyển">Theo dõi</button>
@@ -199,6 +200,26 @@
         </div>
         <div class="replay-meta-grid mono" id="replayMeta">Đang chờ tải dữ liệu replay...</div>
         <div class="replay-legend hidden" id="replayLegend" aria-label="Chú thích màu bot"></div>
+      </div>
+
+      <div class="era-bar hidden" id="eraBar" role="region" aria-label="Bản đồ 1×1 theo thời kỳ">
+        <div class="era-row era-row-top">
+          <div class="era-group" role="group" aria-label="Điều khiển thời kỳ">
+            <button type="button" class="btn-mini" id="eraPrevBtn" aria-label="Thời kỳ trước" title="Thời kỳ trước">◀</button>
+            <button type="button" class="btn-mini era-play-btn" id="eraPlayBtn" title="Phát lần lượt qua các thời kỳ">Phát</button>
+            <button type="button" class="btn-mini" id="eraNextBtn" aria-label="Thời kỳ sau" title="Thời kỳ sau">▶</button>
+            <button type="button" class="btn-mini" id="eraLiveBtn" title="Quay về bản đồ 1×1 hiện tại (Live)">Live</button>
+          </div>
+          <div class="era-group era-group-utils" role="group" aria-label="Quản lý mốc 1×1">
+            <button type="button" class="btn-mini" id="eraSaveBtn" title="Chụp và lưu lại mốc bản đồ 1×1 hiện tại">+ Lưu mốc</button>
+            <button type="button" class="btn-mini era-del-btn hidden" id="eraDeleteBtn" title="Xóa mốc lịch sử đang chọn">Xóa mốc</button>
+            <button type="button" class="btn-mini" id="eraRefreshBtn" aria-label="Tải lại danh sách thời kỳ" title="Tải lại danh sách thời kỳ">↻</button>
+            <button type="button" class="btn-mini" id="eraCloseBtn" aria-label="Đóng bảng thời kỳ" title="Đóng Thời kỳ (Esc)">Đóng</button>
+          </div>
+        </div>
+        <div class="era-chips" id="eraChips" role="tablist" aria-label="Danh sách các thời kỳ 1×1"></div>
+        <input type="range" id="eraScrubber" class="era-scrubber" min="0" max="0" value="0" aria-label="Thanh chọn thời kỳ 1×1" />
+        <div class="era-meta mono" id="eraMeta">Đang tải danh sách thời kỳ...</div>
       </div>
     </section>
 

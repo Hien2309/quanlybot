@@ -208,6 +208,14 @@ let modalBackdropMouseDownTarget = null;
 let reclampMapPan = null;
 let layoutResizeTimer = null;
 let replayAutoFallbackDone = false;
+let eraActive = false;
+let eraPlaying = false;
+let eraPlayTimer = null;
+let eraItems = [];
+let eraIndex = 0;
+let eraRequestSeq = 0;
+const eraOverviewCache = new Map();
+let eraReplayCache = null;
 
 const gridNodeMap = new Map();
 const markerNodeMap = new Map();
@@ -2876,6 +2884,10 @@ function connectSSE(isProbe = false) {
       return;
     }
     if (msg.type === 'sync') {
+      if (msg.reason === 'snapshots') {
+        if (eraActive) loadEraData(true).catch(() => {});
+        return;
+      }
       if (msg.reason === 'waypoint' && Array.isArray(msg.waypoints)) {
         state.waypoints = msg.waypoints;
         renderWaypoints();
@@ -3102,7 +3114,7 @@ function patchOverviewFromTile(tx, tz, buf) {
   const cellH = Math.min(64, OVERVIEW_H - ozBase);
   if (cellW <= 0 || cellH <= 0) return;
 
-  const surf = ensureOverviewSurface();
+  const surf = (eraActive && isViewingHistoricalEra()) ? null : ensureOverviewSurface();
   const dst32 = surf ? surf.u32 : null;
   const freq = overviewFreqScratch;
   const touched = overviewTouchedScratch;
@@ -3247,7 +3259,9 @@ async function fetchWorldOverview(expectedVersion = 0) {
     overviewBuf = new Uint8Array(arr);
     overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
     fetchedOk = true;
-    renderWorldOverviewCanvas(overviewBuf);
+    if (!(eraActive && isViewingHistoricalEra())) {
+      renderWorldOverviewCanvas(overviewBuf);
+    }
     syncVisibleTiles();
   } catch {
     overviewStale = true;
@@ -3509,8 +3523,9 @@ function scheduleTileSync() {
 }
 
 function syncVisibleTiles() {
+  const historicalEra = eraActive && isViewingHistoricalEra();
   const overviewCanvas = el('worldOverviewCanvas');
-  const overviewShown = detail1x1Enabled && !replayActive && overviewBuf !== null;
+  const overviewShown = detail1x1Enabled && !replayActive && (overviewBuf !== null || historicalEra);
   if (overviewCanvas) {
     overviewCanvas.classList.toggle('hidden-layer', !overviewShown);
   }
@@ -3518,7 +3533,7 @@ function syncVisibleTiles() {
   const layer = el('tilesLayer');
   const stage = el('mapStage');
   if (!layer || !stage) return;
-  const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive;
+  const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive && !historicalEra;
   const transitionedFromDetail = wasDetailZoom && !active;
   wasDetailZoom = active;
   layer.classList.toggle('hidden-layer', !active);
@@ -3709,7 +3724,8 @@ function setupMapInteractions() {
       const bCode = detail1x1Enabled ? getLoadedBlockCodeAtWorld(wx, wz) : -1;
       const bLabel = getBlockLabelFromCode(bCode);
       const extra = reg ? ` (${regPct}% • ${STATUS_LABEL[reg.status] || reg.status})` : '';
-      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
+      const eraPrefix = (eraActive && isViewingHistoricalEra() && eraItems[eraIndex]) ? `[Thời kỳ: ${eraItems[eraIndex].label}] ` : '';
+      hud.textContent = `${eraPrefix}X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
     }
   }
 
@@ -5676,6 +5692,7 @@ async function loadReplayData(autoPlay = false) {
 
 function openReplay() {
   if (replayActive) return;
+  if (eraActive) closeEra();
   measureMode = false;
   pinMode = false;
   followBotEnabled = false;
@@ -5736,6 +5753,391 @@ function closeReplay() {
     reclampMapPan?.();
   });
 }
+
+function isViewingHistoricalEra() {
+  const it = eraItems[eraIndex];
+  return Boolean(it && it.type !== 'live');
+}
+
+function getEraAuthHeaders() {
+  const headers = { 'Content-Type': 'application/json' };
+  const pin = sessionStorage.getItem('tbm_pin') || localStorage.getItem('tbm_manager_pin') || '';
+  if (pin) headers['X-Manager-Pin'] = pin;
+  return headers;
+}
+
+function stopEraPlayback() {
+  eraPlaying = false;
+  if (eraPlayTimer) {
+    clearInterval(eraPlayTimer);
+    eraPlayTimer = null;
+  }
+  const btn = el('eraPlayBtn');
+  if (btn) btn.textContent = 'Phát';
+}
+
+function startEraPlayback() {
+  if (!eraActive || eraItems.length <= 1) return;
+  if (eraIndex >= eraItems.length - 1) eraIndex = 0;
+  eraPlaying = true;
+  const btn = el('eraPlayBtn');
+  if (btn) btn.textContent = 'Tạm dừng';
+  selectEra(eraIndex);
+  eraPlayTimer = setInterval(() => {
+    if (!eraActive || eraItems.length <= 1) {
+      stopEraPlayback();
+      return;
+    }
+    if (eraIndex >= eraItems.length - 1) {
+      stopEraPlayback();
+      return;
+    }
+    selectEra(eraIndex + 1);
+  }, 1500);
+}
+
+function formatEraDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}/${mm} ${hh}:${mi}`;
+}
+
+function renderEraControls() {
+  const chips = el('eraChips');
+  const scrub = el('eraScrubber');
+  const delBtn = el('eraDeleteBtn');
+  const meta = el('eraMeta');
+  const prevBtn = el('eraPrevBtn');
+  const nextBtn = el('eraNextBtn');
+  if (scrub) {
+    scrub.max = String(Math.max(0, eraItems.length - 1));
+    scrub.value = String(Math.min(Math.max(0, eraIndex), Math.max(0, eraItems.length - 1)));
+  }
+  const cur = eraItems[eraIndex];
+  if (prevBtn) prevBtn.disabled = eraIndex <= 0;
+  if (nextBtn) nextBtn.disabled = eraIndex >= eraItems.length - 1;
+  if (delBtn) delBtn.classList.toggle('hidden', !(cur && cur.type === 'snapshot'));
+  if (chips) {
+    chips.innerHTML = eraItems.map((it, idx) => {
+      const cls = ['era-chip',
+        it.type === 'day' ? 'is-day' : '',
+        it.type === 'snapshot' && it.kind === 'manual' ? 'is-manual' : '',
+        it.type === 'live' ? 'is-live' : '',
+        idx === eraIndex ? 'active' : '',
+      ].filter(Boolean).join(' ');
+      return `<button type="button" class="${cls}" data-era-idx="${idx}" role="tab" aria-selected="${idx === eraIndex}" title="${esc(it.sublabel || it.label)}">${esc(it.label)}</button>`;
+    }).join('');
+    chips.querySelectorAll('[data-era-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        stopEraPlayback();
+        selectEra(Number(btn.dataset.eraIdx));
+      });
+    });
+    const activeChip = chips.querySelector('.era-chip.active');
+    if (activeChip && typeof activeChip.scrollIntoView === 'function') {
+      activeChip.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    }
+  }
+  if (meta) {
+    if (!cur) {
+      meta.textContent = 'Chưa có mốc 1×1 nào. Nhấn "+ Lưu mốc" để chụp hiện trạng.';
+    } else if (cur.type === 'live') {
+      meta.textContent = `Hiện tại (Live) • ${fmt(cur.totalBlocks1x1 || 0)} pixel 1×1 • ${Number(cur.percent || 0).toFixed(2)}% logo`;
+    } else if (cur.type === 'snapshot') {
+      const tag = cur.kind === 'manual' ? 'Mốc lưu tay' : 'Mốc tự động';
+      meta.textContent = `${tag}: ${cur.label} • ${fmt(cur.totalBlocks1x1 || 0)} pixel 1×1 • ${Number(cur.percent || 0).toFixed(2)}% logo (${formatEraDateTime(cur.createdAt)})`;
+    } else if (cur.type === 'day') {
+      meta.textContent = `Theo ngày ${cur.label} • Lũy kế ${fmt(cur.cellsCount || 0)} ô xây (${Number(cur.percent || 0).toFixed(2)}% ước tính trên nền 1×1)`;
+    }
+  }
+}
+
+async function ensureEraReplayTimeline() {
+  if (eraReplayCache) return eraReplayCache;
+  try {
+    const data = await api('/api/replay?timed=0', { timeoutMs: 20000 });
+    eraReplayCache = data;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function renderDayEraCanvas(item) {
+  const reqId = ++eraRequestSeq;
+  if (!overviewBuf) {
+    await fetchWorldOverview(0);
+  }
+  if (!eraActive || reqId !== eraRequestSeq || !overviewBuf) return;
+  const data = await ensureEraReplayTimeline();
+  if (!eraActive || reqId !== eraRequestSeq || !data || !Array.isArray(data.frames)) {
+    renderWorldOverviewCanvas(overviewBuf);
+    return;
+  }
+  const builtBitmap = new Uint8Array(704 * 464);
+  const frames = data.frames;
+  const cutoff = Number(item.cutoffMs || 0);
+  for (let i = 0; i + 3 < frames.length; i += 4) {
+    const ts = Number(frames[i + 2] || 0);
+    if (cutoff === 0 ? ts !== 0 : (ts > 0 && ts > cutoff)) continue;
+    const px = frames[i];
+    const pz = frames[i + 1];
+    if (px >= 0 && px < 704 && pz >= 0 && pz < 464) {
+      builtBitmap[pz * 704 + px] = 1;
+    }
+  }
+  const derived = new Uint8Array(OVERVIEW_W * OVERVIEW_H);
+  for (let oz = 0; oz < OVERVIEW_H; oz++) {
+    const rowOff = oz * OVERVIEW_W;
+    const bRow = (oz >> 1) * 704;
+    for (let ox = 0; ox < OVERVIEW_W; ox++) {
+      const code = overviewBuf[rowOff + ox];
+      if (code === 0) continue;
+      const cid = code >>> 2;
+      if (cid === 62 || cid === 63) {
+        if (builtBitmap[bRow + (ox >> 1)] === 1) derived[rowOff + ox] = code;
+      } else {
+        derived[rowOff + ox] = code;
+      }
+    }
+  }
+  renderWorldOverviewCanvas(derived);
+  syncVisibleTiles();
+}
+
+async function selectEra(idx) {
+  if (!eraItems.length) return;
+  eraIndex = Math.max(0, Math.min(eraItems.length - 1, idx));
+  renderEraControls();
+  const item = eraItems[eraIndex];
+  if (!item) return;
+  if (item.type === 'live') {
+    eraRequestSeq++;
+    if (overviewBuf) renderWorldOverviewCanvas(overviewBuf);
+    else fetchWorldOverview(0);
+    syncVisibleTiles();
+    return;
+  }
+  if (item.type === 'day') {
+    await renderDayEraCanvas(item);
+    return;
+  }
+  if (item.type === 'snapshot') {
+    const reqId = ++eraRequestSeq;
+    const cached = eraOverviewCache.get(item.id);
+    if (cached) {
+      renderWorldOverviewCanvas(cached);
+      syncVisibleTiles();
+      return;
+    }
+    const meta = el('eraMeta');
+    if (meta) meta.textContent = `Đang tải mốc "${item.label}"...`;
+    try {
+      const resp = await fetch(`/api/map-snapshots/${item.id}/overview`, { cache: 'force-cache' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const arr = await resp.arrayBuffer();
+      if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) throw new Error('Invalid size');
+      const buf = new Uint8Array(arr);
+      eraOverviewCache.set(item.id, buf);
+      while (eraOverviewCache.size > 10) {
+        const k = eraOverviewCache.keys().next().value;
+        eraOverviewCache.delete(k);
+      }
+      if (!eraActive || reqId !== eraRequestSeq) return;
+      renderWorldOverviewCanvas(buf);
+      syncVisibleTiles();
+      renderEraControls();
+    } catch (err) {
+      if (meta) meta.textContent = `Lỗi tải mốc "${item.label}": ${err?.message || err}`;
+    }
+  }
+}
+
+async function loadEraData(preserveSelection = false) {
+  const prevKey = preserveSelection && eraItems[eraIndex] ? eraItems[eraIndex].key : '';
+  const meta = el('eraMeta');
+  if (meta && !preserveSelection) meta.textContent = 'Đang tải danh sách thời kỳ...';
+  try {
+    const data = await api('/api/map-snapshots', { timeoutMs: 12000 });
+    const items = [];
+    const days = Array.isArray(data?.daily_eras) ? data.daily_eras : [];
+    for (const d of days) {
+      items.push({
+        key: `day:${d.day}`,
+        type: 'day',
+        label: d.day === 'legacy' ? 'Trước ghi giờ' : `Ngày ${d.label}`,
+        sublabel: `Lũy kế tới ${d.label} (${fmt(d.cells_count || 0)} ô)`,
+        cutoffMs: Number(d.cutoff_ms || 0),
+        cellsCount: Number(d.cells_count || 0),
+        percent: Number(d.percent || 0),
+      });
+    }
+    const snaps = Array.isArray(data?.snapshots) ? data.snapshots : [];
+    for (const sn of snaps) {
+      const dt = formatEraDateTime(sn.created_at);
+      const label = sn.label || dt || `Mốc #${sn.id}`;
+      items.push({
+        key: `snap:${sn.id}`,
+        type: 'snapshot',
+        id: Number(sn.id),
+        kind: sn.kind || 'auto',
+        label,
+        sublabel: `${label} • ${fmt(sn.total_blocks_1x1 || 0)}px`,
+        createdAt: sn.created_at,
+        totalBlocks1x1: Number(sn.total_blocks_1x1 || 0),
+        placedBlocks: Number(sn.placed_blocks || 0),
+        percent: Number(sn.percent || 0),
+      });
+    }
+    const live = data?.live || {};
+    items.push({
+      key: 'live',
+      type: 'live',
+      label: 'Hiện tại',
+      sublabel: 'Bản đồ 1×1 trực tiếp (Live)',
+      totalBlocks1x1: Number(live.total_blocks_1x1 || 0),
+      placedBlocks: Number(live.placed_blocks || 0),
+      percent: Number(live.percent || 0),
+    });
+    eraItems = items;
+    if (prevKey) {
+      const found = eraItems.findIndex((x) => x.key === prevKey);
+      eraIndex = found >= 0 ? found : eraItems.length - 1;
+    } else if (snaps.length > 0) {
+      eraIndex = eraItems.findIndex((x) => x.key === `snap:${snaps[snaps.length - 1].id}`);
+      if (eraIndex < 0) eraIndex = eraItems.length - 1;
+    } else {
+      eraIndex = eraItems.length - 1;
+    }
+    renderEraControls();
+    if (!preserveSelection) {
+      await selectEra(eraIndex);
+    }
+  } catch (err) {
+    if (meta) meta.textContent = `Không tải được danh sách thời kỳ: ${err?.message || err}`;
+  }
+}
+
+async function saveManualEraSnapshot() {
+  const rawLabel = window.prompt('Tên mốc bản đồ 1×1 (để trống sẽ dùng ngày giờ):', '');
+  if (rawLabel === null) return;
+  try {
+    const resp = await fetch('/api/map-snapshots', {
+      method: 'POST',
+      headers: getEraAuthHeaders(),
+      body: JSON.stringify({ label: rawLabel.trim() }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    showToast('Đã lưu mốc bản đồ 1×1');
+    await loadEraData(false);
+    const savedId = data?.snapshot?.id;
+    if (savedId) {
+      const idx = eraItems.findIndex((x) => x.key === `snap:${savedId}`);
+      if (idx >= 0) await selectEra(idx);
+    }
+  } catch (err) {
+    showToast(`Không lưu được mốc: ${err?.message || err}`);
+  }
+}
+
+async function deleteSelectedEraSnapshot() {
+  const cur = eraItems[eraIndex];
+  if (!cur || cur.type !== 'snapshot') return;
+  if (!window.confirm(`Xóa mốc "${cur.label}"?`)) return;
+  try {
+    const resp = await fetch(`/api/map-snapshots/${cur.id}`, {
+      method: 'DELETE',
+      headers: getEraAuthHeaders(),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    eraOverviewCache.delete(cur.id);
+    showToast('Đã xóa mốc bản đồ');
+    await loadEraData(false);
+  } catch (err) {
+    showToast(`Không xóa được mốc: ${err?.message || err}`);
+  }
+}
+
+function openEra() {
+  if (eraActive) return;
+  if (replayActive) closeReplay();
+  eraActive = true;
+  if (!detail1x1Enabled) {
+    detail1x1Enabled = true;
+    savePrefs();
+    syncToggleUi();
+  }
+  const btn = el('eraToggleBtn');
+  if (btn) {
+    btn.classList.add('active');
+    btn.setAttribute('aria-pressed', 'true');
+  }
+  el('eraBar')?.classList.remove('hidden');
+  loadEraData(false);
+}
+
+function closeEra() {
+  if (!eraActive) return;
+  stopEraPlayback();
+  eraActive = false;
+  eraRequestSeq++;
+  const btn = el('eraToggleBtn');
+  if (btn) {
+    btn.classList.remove('active');
+    btn.setAttribute('aria-pressed', 'false');
+  }
+  el('eraBar')?.classList.add('hidden');
+  if (overviewBuf) renderWorldOverviewCanvas(overviewBuf);
+  syncVisibleTiles();
+}
+
+(function initEraControls() {
+  const bar = el('eraBar');
+  if (bar) {
+    ['pointerdown', 'mousedown', 'wheel', 'click', 'dblclick'].forEach((evt) => {
+      bar.addEventListener(evt, (e) => e.stopPropagation());
+    });
+  }
+  el('eraToggleBtn')?.addEventListener('click', () => {
+    if (eraActive) closeEra();
+    else openEra();
+  });
+  el('eraCloseBtn')?.addEventListener('click', closeEra);
+  el('eraRefreshBtn')?.addEventListener('click', () => {
+    eraReplayCache = null;
+    loadEraData(true);
+  });
+  el('eraPrevBtn')?.addEventListener('click', () => {
+    stopEraPlayback();
+    if (eraIndex > 0) selectEra(eraIndex - 1);
+  });
+  el('eraNextBtn')?.addEventListener('click', () => {
+    stopEraPlayback();
+    if (eraIndex < eraItems.length - 1) selectEra(eraIndex + 1);
+  });
+  el('eraLiveBtn')?.addEventListener('click', () => {
+    stopEraPlayback();
+    const liveIdx = eraItems.findIndex((x) => x.type === 'live');
+    if (liveIdx >= 0) selectEra(liveIdx);
+  });
+  el('eraPlayBtn')?.addEventListener('click', () => {
+    if (eraPlaying) stopEraPlayback();
+    else startEraPlayback();
+  });
+  el('eraSaveBtn')?.addEventListener('click', saveManualEraSnapshot);
+  el('eraDeleteBtn')?.addEventListener('click', deleteSelectedEraSnapshot);
+  el('eraScrubber')?.addEventListener('input', (e) => {
+    stopEraPlayback();
+    selectEra(Number(e.target.value));
+  });
+})();
 
 (function initReplayControls() {
   const bar = el('replayBar');
@@ -5955,6 +6357,10 @@ document.addEventListener('keydown', (e) => {
       closeReplay();
       return;
     }
+    if (eraActive) {
+      closeEra();
+      return;
+    }
     if (wpPendingDeleteId !== null) {
       wpPendingDeleteId = null;
       clearTimeout(wpPendingDeleteTimer);
@@ -5998,6 +6404,7 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'l') el('labelsToggleBtn')?.click();
   else if (k === 't') el('trailToggleBtn')?.click();
   else if (k === 'b') el('detailToggleBtn')?.click();
+  else if (k === 'e') el('eraToggleBtn')?.click();
   else if (k === 'm') el('measureToggleBtn')?.click();
   else if (k === 'p') el('pinToggleBtn')?.click();
   else if (k === 'f') el('fullscreenBtn')?.click();
