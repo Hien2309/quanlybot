@@ -31,8 +31,8 @@
           <a href="/api/export?format=csv" download class="export-item" role="menuitem">Bảng CSV (Excel)</a>
           <a href="/api/export?format=json" download class="export-item" role="menuitem">Bản sao lưu JSON</a>
           <div class="export-sep" role="separator"></div>
-          <button type="button" class="export-item" id="exportPng1x1Btn" role="menuitem">Ảnh 1×1 toàn bản đồ (5632×3712)</button>
-          <button type="button" class="export-item" id="exportPngViewBtn" role="menuitem">Ảnh 1×1 khung đang xem</button>
+          <button type="button" class="export-item" id="exportPng1x1Btn" role="menuitem">Xuất ảnh 1×1 toàn bản đồ (HD)...</button>
+          <button type="button" class="export-item" id="exportPngViewBtn" role="menuitem">Xuất ảnh 1×1 khung đang xem (HD)...</button>
         </div>
       </div>
       <button type="button" class="btn-chip" id="soundToggleBtn" aria-pressed="false" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
@@ -442,6 +442,47 @@
         <button type="button" class="btn-chip" id="botModalCopyOwBtn">Copy Overworld</button>
         <button type="button" class="btn-chip" id="botModalCopyNetherBtn">Copy Nether</button>
         <button type="button" class="btn-primary" id="botModalFollowBtn">Theo dõi trên bản đồ</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="exportPngModal" role="dialog" aria-modal="true" aria-labelledby="exportPngTitle">
+    <div class="wp-modal export-png-modal">
+      <div class="panel-header">
+        <h2 id="exportPngTitle">Xuất ảnh 1×1 chất lượng cao</h2>
+        <button type="button" class="btn-mini" id="exportPngCloseBtn">Đóng</button>
+      </div>
+      <div class="export-field-row">
+        <label class="coord-field">
+          <span>Phạm vi xuất</span>
+          <select id="exportPngScope" aria-label="Phạm vi xuất ảnh">
+            <option value="full">Toàn bản đồ (5632×3712 gốc)</option>
+            <option value="view">Khung đang xem (vùng zoom)</option>
+            <option value="era" id="exportScopeEraOpt" disabled>Mốc thời kỳ đang xem</option>
+          </select>
+        </label>
+        <label class="coord-field">
+          <span>Độ nét (phóng đại)</span>
+          <select id="exportPngScale" aria-label="Độ nét ảnh xuất">
+            <option value="1">1× Gốc (1px / khối — nhẹ nhất)</option>
+            <option value="2" selected>2× HD (2px / khối — sắc nét)</option>
+            <option value="4">4× Ultra (4px / khối — cận cảnh)</option>
+          </select>
+        </label>
+      </div>
+      <div class="export-opts-grid">
+        <label class="export-check"><input type="checkbox" id="exportOptRelief" checked /><span>Tăng chiều sâu địa hình (Relief + vân khối)</span></label>
+        <label class="export-check"><input type="checkbox" id="exportOptPoster" checked /><span>Khung thông số &amp; tọa độ (Poster footer)</span></label>
+        <label class="export-check"><input type="checkbox" id="exportOptRegions" /><span>Lưới khu vực R1C1–R4C4</span></label>
+        <label class="export-check"><input type="checkbox" id="exportOptGrid" /><span>Lưới chunk 16×16 (kèm viền khối ở 4×)</span></label>
+      </div>
+      <div class="info-tile mono" id="exportPngInfo">11.264 × 7.424 px • PNG lossless</div>
+      <div class="export-progress-wrap hidden" id="exportPngProgressWrap">
+        <div class="export-progress-track"><div class="export-progress-fill" id="exportPngProgressBar" style="width:0%"></div></div>
+        <div class="item-sub mono" id="exportPngProgressText">Đang chuẩn bị...</div>
+      </div>
+      <div class="wp-modal-actions">
+        <button type="button" class="btn-primary" id="exportPngStartBtn">Xuất ảnh PNG</button>
       </div>
     </div>
   </div>

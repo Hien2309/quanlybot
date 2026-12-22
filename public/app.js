@@ -3020,8 +3020,21 @@ for (let cid = 1; cid < 64; cid++) {
   }
 }
 const MAP_PALETTE_U32 = new Uint32Array(MAP_PALETTE_RGBA.buffer);
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 const EXPORT_BG_U32 = new Uint32Array(new Uint8ClampedArray([13, 13, 20, 255]).buffer)[0];
+const EXPORT_MAX_CANVAS_DIM = 16384;
+const EXPORT_MAX_PIXELS = 115_000_000;
 let export1x1InFlight = false;
+let lastExportTileMetaCount = 0;
+
+function packRgbaU32(r, g, b) {
+  const cr = r < 0 ? 0 : (r > 255 ? 255 : r);
+  const cg = g < 0 ? 0 : (g > 255 ? 255 : g);
+  const cb = b < 0 ? 0 : (b > 255 ? 255 : b);
+  return IS_LITTLE_ENDIAN
+    ? ((255 << 24) | (cb << 16) | (cg << 8) | cr) >>> 0
+    : ((cr << 24) | (cg << 16) | (cb << 8) | 255) >>> 0;
+}
 const MAP_COLOR_LABELS = [
   'Trống', 'Cỏ', 'Cát', 'Len/Trắng', 'Dung nham', 'Băng', 'Kim loại', 'Lá cây',
   'Tuyết', 'Đất sét', 'Đất', 'Đá', 'Nước', 'Gỗ sồi', 'Thạch anh', 'Cam',
@@ -4135,93 +4148,527 @@ async function fetchTilesForExport(items, onProgress) {
 }
 
 function setExportButtonsBusy(busy) {
-  ['exportPng1x1Btn', 'exportPngViewBtn', 'eraExportPngBtn'].forEach((id) => {
+  ['exportPng1x1Btn', 'exportPngViewBtn', 'eraExportPngBtn', 'exportPngStartBtn', 'exportPngCloseBtn'].forEach((id) => {
     const b = el(id);
     if (b) b.disabled = busy;
   });
 }
 
-async function export1x1Png(scope = 'full') {
+function setExportProgress(visible, pct = 0, text = '') {
+  const wrap = el('exportPngProgressWrap');
+  const bar = el('exportPngProgressBar');
+  const label = el('exportPngProgressText');
+  if (wrap) wrap.classList.toggle('hidden', !visible);
+  if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
+  if (label && text) label.textContent = text;
+}
+
+function resolveSafeExportScale(baseW, baseH, requestedScale) {
+  let s = requestedScale === 4 ? 4 : (requestedScale === 2 ? 2 : 1);
+  while (s > 1) {
+    if (baseW * s <= EXPORT_MAX_CANVAS_DIM
+      && baseH * s <= EXPORT_MAX_CANVAS_DIM
+      && baseW * baseH * s * s <= EXPORT_MAX_PIXELS) {
+      break;
+    }
+    s = s === 4 ? 2 : 1;
+  }
+  return s;
+}
+
+function computeExportCrop(scope) {
+  const curEra = (eraActive && isViewingHistoricalEra()) ? eraItems[eraIndex] : null;
+  if (scope === 'era' && curEra && curEra.type === 'snapshot') {
+    return {
+      scope: 'era',
+      source: 'overview',
+      eraItem: curEra,
+      rx0: 0,
+      rz0: 0,
+      rx1: OVERVIEW_W - 1,
+      rz1: OVERVIEW_H - 1,
+      w: OVERVIEW_W,
+      h: OVERVIEW_H,
+    };
+  }
+  if (scope === 'view') {
+    const stage = el('mapStage');
+    const sw = stage?.clientWidth || 1;
+    const sh = stage?.clientHeight || 1;
+    const u0 = Math.max(0, -mapPanX / (sw * mapZoom));
+    const v0 = Math.max(0, -mapPanY / (sh * mapZoom));
+    const u1 = Math.min(1, (sw - mapPanX) / (sw * mapZoom));
+    const v1 = Math.min(1, (sh - mapPanY) / (sh * mapZoom));
+    const rx0 = Math.max(0, Math.min(MAP_W - 1, Math.floor(u0 * MAP_W)));
+    const rz0 = Math.max(0, Math.min(MAP_H - 1, Math.floor(v0 * MAP_H)));
+    const rx1 = Math.max(rx0, Math.min(MAP_W - 1, Math.ceil(u1 * MAP_W) - 1));
+    const rz1 = Math.max(rz0, Math.min(MAP_H - 1, Math.ceil(v1 * MAP_H) - 1));
+    return {
+      scope: 'view',
+      source: 'tiles',
+      eraItem: null,
+      rx0,
+      rz0,
+      rx1,
+      rz1,
+      w: rx1 - rx0 + 1,
+      h: rz1 - rz0 + 1,
+    };
+  }
+  return {
+    scope: scope === 'era' && curEra && curEra.type === 'day' ? 'era' : 'full',
+    source: 'tiles',
+    eraItem: scope === 'era' && curEra && curEra.type === 'day' ? curEra : null,
+    rx0: 0,
+    rz0: 0,
+    rx1: MAP_W - 1,
+    rz1: MAP_H - 1,
+    w: MAP_W,
+    h: MAP_H,
+  };
+}
+
+function updateExportModalInfo() {
+  const info = el('exportPngInfo');
+  const scopeSel = el('exportPngScope');
+  const scaleSel = el('exportPngScale');
+  const eraOpt = el('exportScopeEraOpt');
+  const histAvailable = Boolean(eraActive && isViewingHistoricalEra() && eraItems[eraIndex]);
+  if (eraOpt) {
+    eraOpt.disabled = !histAvailable;
+    eraOpt.textContent = histAvailable ? `Thời kỳ: ${eraItems[eraIndex].label}` : 'Mốc thời kỳ (chưa mở)';
+  }
+  if (scopeSel && scopeSel.value === 'era' && !histAvailable) {
+    scopeSel.value = 'full';
+  }
+  const scope = scopeSel?.value || 'full';
+  const reqScale = Number(scaleSel?.value) || 2;
+  const poster = Boolean(el('exportOptPoster')?.checked);
+  const crop = computeExportCrop(scope);
+  const effScale = resolveSafeExportScale(crop.w, crop.h, reqScale);
+  const outW = crop.w * effScale;
+  const footerH = poster ? Math.max(48, Math.round(outW * 0.014)) : 0;
+  const outH = crop.h * effScale + footerH;
+  if (!info) return;
+  const clampedNote = effScale < reqScale ? ` • tự hạ ${reqScale}× → ${effScale}× (giới hạn RAM)` : '';
+  const srcNote = crop.source === 'overview'
+    ? 'Snapshot 1408×928'
+    : (crop.eraItem?.type === 'day' ? 'Ghép full 1×1 theo ngày' : 'Tile 1×1 từng khối');
+  const tileHint = lastExportTileMetaCount > 0 && crop.source === 'tiles' && crop.scope === 'full'
+    ? ` • ${lastExportTileMetaCount} tile`
+    : '';
+  info.textContent = `${fmt(outW)} × ${fmt(outH)} px • PNG lossless • ${srcNote}${tileHint}${clampedNote}`;
+}
+
+function openExportPngModal(defaultScope = 'full') {
+  const modal = el('exportPngModal');
+  if (!modal) {
+    export1x1Png({ scope: defaultScope, scale: 2, relief: true, poster: true, regions: false, grid: false });
+    return;
+  }
+  const scopeSel = el('exportPngScope');
+  const scaleSel = el('exportPngScale');
+  const histAvailable = Boolean(eraActive && isViewingHistoricalEra() && eraItems[eraIndex]);
+  if (scopeSel) {
+    if (defaultScope === 'era' && histAvailable) scopeSel.value = 'era';
+    else if (defaultScope === 'view') scopeSel.value = 'view';
+    else scopeSel.value = 'full';
+  }
+  if (scaleSel) {
+    scaleSel.value = (defaultScope === 'view' && mapZoom >= 3) ? '4' : '2';
+  }
+  setExportProgress(false);
+  updateExportModalInfo();
+  modal.classList.remove('hidden');
+  el('exportPngStartBtn')?.focus();
+}
+
+function closeExportPngModal() {
+  if (export1x1InFlight) return;
+  el('exportPngModal')?.classList.add('hidden');
+}
+
+function blitBlockBufferScaled(srcBuf, srcW, srcH, worldX0, worldZ0, scale, dstU32, reliefEnabled, seamAt4x, dayMaskFn) {
+  const dstW = srcW * scale;
+  const bevel = reliefEnabled ? 6 : 0;
+  for (let lz = 0; lz < srcH; lz++) {
+    const srcRow = lz * srcW;
+    const wz = worldZ0 + lz;
+    const dstRowBase = lz * scale * dstW;
+    for (let lx = 0; lx < srcW; lx++) {
+      let code = srcBuf[srcRow + lx];
+      const wx = worldX0 + lx;
+      if (code !== 0 && dayMaskFn) {
+        const cidMask = code >>> 2;
+        if ((cidMask === 62 || cidMask === 63) && !dayMaskFn(wx, wz)) {
+          code = 0;
+        }
+      }
+      if (code === 0) {
+        if (scale === 1) {
+          dstU32[dstRowBase + lx] = EXPORT_BG_U32;
+        } else {
+          const xBase = lx * scale;
+          for (let sy = 0; sy < scale; sy++) {
+            dstU32.fill(EXPORT_BG_U32, dstRowBase + sy * dstW + xBase, dstRowBase + sy * dstW + xBase + scale);
+          }
+        }
+        continue;
+      }
+
+      if (!reliefEnabled && scale === 1) {
+        dstU32[dstRowBase + lx] = MAP_PALETTE_U32[code];
+        continue;
+      }
+
+      const p = code * 4;
+      let r = MAP_PALETTE_RGBA[p];
+      let g = MAP_PALETTE_RGBA[p + 1];
+      let b = MAP_PALETTE_RGBA[p + 2];
+
+      if (reliefEnabled) {
+        const cid = code >>> 2;
+        const sh = code & 3;
+        if (cid === 62) {
+          const nDiff = lz > 0 && (srcBuf[srcRow - srcW + lx] >>> 2) !== 62;
+          const wDiff = lx > 0 && (srcBuf[srcRow + lx - 1] >>> 2) !== 62;
+          if (nDiff || wDiff) {
+            r += 14; g += 8; b += 18;
+          }
+        } else if (cid === 63) {
+          const nCid = lz > 0 ? (srcBuf[srcRow - srcW + lx] >>> 2) : 63;
+          const wCid = lx > 0 ? (srcBuf[srcRow + lx - 1] >>> 2) : 63;
+          if ((nCid > 0 && nCid <= 61) || (wCid > 0 && wCid <= 61)) {
+            r -= 6; g -= 6; b -= 4;
+          }
+        } else {
+          const h = (Math.imul(wx, 374761393) + Math.imul(wz, 668265263)) ^ (wx >> 2);
+          const grain = ((h & 15) - 7) >> 1;
+          const slopeBias = sh === 2 ? 4 : (sh === 0 ? -4 : 0);
+          const d = grain + slopeBias;
+          r += d; g += d; b += d;
+        }
+      }
+
+      if (scale === 1) {
+        dstU32[dstRowBase + lx] = packRgbaU32(r, g, b);
+        continue;
+      }
+
+      const colBase = packRgbaU32(r, g, b);
+      const colHi = bevel > 0 ? packRgbaU32(r + bevel, g + bevel, b + bevel) : colBase;
+      const colLo = bevel > 0 ? packRgbaU32(r - bevel, g - bevel, b - bevel) : colBase;
+      const colSeam = (scale === 4 && seamAt4x) ? packRgbaU32(r - 12, g - 12, b - 12) : colLo;
+      const xBase = lx * scale;
+      for (let sy = 0; sy < scale; sy++) {
+        const dRow = dstRowBase + sy * dstW + xBase;
+        for (let sx = 0; sx < scale; sx++) {
+          let pxCol = colBase;
+          if (sy === scale - 1 || sx === scale - 1) pxCol = colSeam;
+          else if (sy === 0 || sx === 0) pxCol = colHi;
+          dstU32[dRow + sx] = pxCol;
+        }
+      }
+    }
+  }
+}
+
+function drawExportChunkGrid(ctx, rx0, rz0, mapW, mapH, scale, blockPerUnit) {
+  const step = Math.max(1, Math.round(16 / blockPerUnit));
+  const pxStep = step * scale;
+  if (pxStep < 12) return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+  ctx.lineWidth = Math.max(1, Math.floor(scale / 2));
+  ctx.beginPath();
+  const startX = Math.ceil(rx0 / step) * step;
+  for (let rx = startX; rx < rx0 + Math.ceil(mapW / scale); rx += step) {
+    const x = (rx - rx0) * scale + 0.5;
+    if (x > 0 && x < mapW) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, mapH);
+    }
+  }
+  const startZ = Math.ceil(rz0 / step) * step;
+  for (let rz = startZ; rz < rz0 + Math.ceil(mapH / scale); rz += step) {
+    const y = (rz - rz0) * scale + 0.5;
+    if (y > 0 && y < mapH) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(mapW, y);
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawExportRegionGrid(ctx, rx0, rz0, mapW, mapH, scale, blockPerUnit) {
+  if (!Array.isArray(state.regions) || state.regions.length === 0) return;
+  ctx.save();
+  const lineW = Math.max(1, Math.round(scale * (blockPerUnit > 1 ? 1.2 : 1.5)));
+  const fontSize = Math.max(12, Math.min(54, Math.round(mapW * 0.012)));
+  ctx.font = `700 ${fontSize}px "Space Grotesk", "Be Vietnam Pro", system-ui, sans-serif`;
+  ctx.textBaseline = 'top';
+  for (const r of state.regions) {
+    const x0 = (((r.min_x - MAP_MIN_X) / blockPerUnit) - rx0) * scale;
+    const z0 = (((r.min_z - MAP_MIN_Z) / blockPerUnit) - rz0) * scale;
+    const rw = ((r.width) / blockPerUnit) * scale;
+    const rh = ((r.height) / blockPerUnit) * scale;
+    if (x0 + rw < 0 || z0 + rh < 0 || x0 > mapW || z0 > mapH) continue;
+    ctx.strokeStyle = r.status === 'done' ? 'rgba(52, 211, 189, 0.52)' : 'rgba(212, 153, 255, 0.42)';
+    ctx.lineWidth = lineW;
+    ctx.strokeRect(x0 + 0.5, z0 + 0.5, rw, rh);
+    const pct = r.total_blocks > 0 ? Math.round((r.placed_blocks / r.total_blocks) * 100) : 0;
+    const lbl = `${r.id} · ${pct}%`;
+    const pad = Math.max(4, Math.round(fontSize * 0.35));
+    const lx = Math.max(6, x0 + pad * 1.4);
+    const lz = Math.max(6, z0 + pad * 1.2);
+    if (lx < mapW - 40 && lz < mapH - fontSize) {
+      const tw = ctx.measureText(lbl).width;
+      ctx.fillStyle = 'rgba(9, 9, 13, 0.68)';
+      ctx.fillRect(lx - pad * 0.6, lz - pad * 0.35, tw + pad * 1.2, fontSize + pad * 0.7);
+      ctx.fillStyle = r.status === 'done' ? '#67e8f9' : '#f3e8ff';
+      ctx.fillText(lbl, lx, lz);
+    }
+  }
+  ctx.restore();
+}
+
+function drawExportPosterFooter(ctx, canvasW, mapH, footerH, leftTitle, leftSub, rightInfo) {
+  ctx.save();
+  ctx.fillStyle = '#09090d';
+  ctx.fillRect(0, mapH, canvasW, footerH);
+  ctx.fillStyle = 'rgba(212, 153, 255, 0.48)';
+  ctx.fillRect(0, mapH, canvasW, Math.max(2, Math.round(footerH * 0.04)));
+
+  const padX = Math.max(18, Math.round(canvasW * 0.015));
+  const titlePx = Math.max(14, Math.round(footerH * 0.34));
+  const subPx = Math.max(11, Math.round(footerH * 0.22));
+  const midY = mapH + footerH * 0.5;
+
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#f8f0ff';
+  ctx.font = `700 ${titlePx}px "Space Grotesk", "Be Vietnam Pro", system-ui, sans-serif`;
+  ctx.fillText(leftTitle, padX, midY - footerH * 0.14);
+
+  ctx.fillStyle = '#a1a1aa';
+  ctx.font = `500 ${subPx}px "JetBrains Mono", ui-monospace, monospace`;
+  ctx.fillText(leftSub, padX, midY + footerH * 0.22);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#67e8f9';
+  ctx.font = `600 ${subPx}px "JetBrains Mono", ui-monospace, monospace`;
+  ctx.fillText(rightInfo, canvasW - padX, midY);
+  ctx.restore();
+}
+
+async function buildDayEraMaskFn(eraItem) {
+  const data = await ensureEraReplayTimeline();
+  if (!data || !Array.isArray(data.frames)) return null;
+  const trackedBitmap = new Uint8Array(704 * 464);
+  const builtUpToBitmap = new Uint8Array(704 * 464);
+  const frames = data.frames;
+  const cutoff = Number(eraItem.cutoffMs || 0);
+  for (let i = 0; i + 3 < frames.length; i += 4) {
+    const px = frames[i];
+    const pz = frames[i + 1];
+    if (px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
+    const bi = pz * 704 + px;
+    trackedBitmap[bi] = 1;
+    const ts = Number(frames[i + 2] || 0);
+    if (cutoff === 0 ? ts === 0 : (ts === 0 || ts <= cutoff)) {
+      builtUpToBitmap[bi] = 1;
+    }
+  }
+  return (wx, wz) => {
+    const cx = (wx - MAP_MIN_X) >> 3;
+    const cz = (wz - MAP_MIN_Z) >> 3;
+    if (cx < 0 || cx >= 704 || cz < 0 || cz >= 464) return true;
+    const bi = cz * 704 + cx;
+    return trackedBitmap[bi] === 0 || builtUpToBitmap[bi] === 1;
+  };
+}
+
+async function export1x1Png(options = {}) {
+  if (typeof options === 'string') options = { scope: options };
+  const scope = options.scope || 'full';
+  const reqScale = Number(options.scale) || 2;
+  const relief = options.relief !== false;
+  const poster = options.poster !== false;
+  const showRegions = Boolean(options.regions);
+  const showGrid = Boolean(options.grid);
+
   if (export1x1InFlight) {
-    showToast('Đang xuất ảnh 1×1, vui lòng đợi...');
+    showToast('Đang xuất ảnh PNG, vui lòng đợi...');
     return;
   }
   export1x1InFlight = true;
   setExportButtonsBusy(true);
+  setExportProgress(true, 4, 'Đang chuẩn bị dữ liệu xuất ảnh...');
+
   try {
-    const data = await api('/api/tiles/index', { timeoutMs: 12000 });
-    const tilesMeta = (data && data.tiles && typeof data.tiles === 'object') ? data.tiles : {};
-    let rx0 = 0;
-    let rz0 = 0;
-    let rx1 = MAP_W - 1;
-    let rz1 = MAP_H - 1;
-    if (scope === 'view') {
-      const stage = el('mapStage');
-      const sw = stage?.clientWidth || 1;
-      const sh = stage?.clientHeight || 1;
-      const u0 = Math.max(0, -mapPanX / (sw * mapZoom));
-      const v0 = Math.max(0, -mapPanY / (sh * mapZoom));
-      const u1 = Math.min(1, (sw - mapPanX) / (sw * mapZoom));
-      const v1 = Math.min(1, (sh - mapPanY) / (sh * mapZoom));
-      rx0 = Math.max(0, Math.min(MAP_W - 1, Math.floor(u0 * MAP_W)));
-      rz0 = Math.max(0, Math.min(MAP_H - 1, Math.floor(v0 * MAP_H)));
-      rx1 = Math.max(rx0, Math.min(MAP_W - 1, Math.ceil(u1 * MAP_W) - 1));
-      rz1 = Math.max(rz0, Math.min(MAP_H - 1, Math.ceil(v1 * MAP_H) - 1));
+    const crop = computeExportCrop(scope);
+    const scale = resolveSafeExportScale(crop.w, crop.h, reqScale);
+    const mapOutW = crop.w * scale;
+    const footerH = poster ? Math.max(48, Math.round(mapOutW * 0.014)) : 0;
+    const mapOutH = crop.h * scale;
+    const canvasW = mapOutW;
+    const canvasH = mapOutH + footerH;
+    const stamp = formatExportStamp();
+
+    let dayMaskFn = null;
+    if (crop.eraItem && crop.eraItem.type === 'day') {
+      setExportProgress(true, 10, `Đang nạp lịch sử ${crop.eraItem.label}...`);
+      dayMaskFn = await buildDayEraMaskFn(crop.eraItem);
     }
-    const tx0 = Math.max(0, rx0 >> 8);
-    const tx1 = Math.min(TILES_X - 1, rx1 >> 8);
-    const tz0 = Math.max(0, rz0 >> 8);
-    const tz1 = Math.min(TILES_Z - 1, rz1 >> 8);
-    const items = [];
-    for (let tx = tx0; tx <= tx1; tx++) {
-      for (let tz = tz0; tz <= tz1; tz++) {
-        const key = `${tx},${tz}`;
-        const meta = tilesMeta[key];
-        if (meta && Number(meta.n) > 0) {
-          items.push({ tx, tz, key, v: Number(meta.v) || 1 });
+
+    const renderToCanvas = async (useScale) => {
+      const mW = crop.w * useScale;
+      const fH = poster ? Math.max(48, Math.round(mW * 0.014)) : 0;
+      const mH = crop.h * useScale;
+      const canvas = document.createElement('canvas');
+      canvas.width = mW;
+      canvas.height = mH + fH;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#0d0d14';
+      ctx.fillRect(0, 0, mW, mH);
+
+      if (crop.source === 'overview') {
+        if (!eraActiveBuf) throw new Error('Chưa có dữ liệu snapshot');
+        setExportProgress(true, 45, `Đang vẽ snapshot ${fmt(mW)}×${fmt(mH)}...`);
+        await new Promise((r) => setTimeout(r, 0));
+        const img = ctx.createImageData(mW, mH);
+        const dst32 = new Uint32Array(img.data.buffer);
+        blitBlockBufferScaled(eraActiveBuf, OVERVIEW_W, OVERVIEW_H, MAP_MIN_X, MAP_MIN_Z, useScale, dst32, relief, showGrid, null);
+        ctx.putImageData(img, 0, 0);
+        if (showGrid) drawExportChunkGrid(ctx, 0, 0, mW, mH, useScale, 4);
+        if (showRegions) drawExportRegionGrid(ctx, 0, 0, mW, mH, useScale, 4);
+        if (poster) {
+          const cur = crop.eraItem;
+          drawExportPosterFooter(
+            ctx, mW, mH, fH,
+            `EYE LOGO COMMAND • ${cur?.label || 'Mốc lịch sử'}`,
+            `2y2c.org • X:${MAP_MIN_X}..${MAP_MIN_X + MAP_W - 1} Z:${MAP_MIN_Z}..${MAP_MIN_Z + MAP_H - 1} • ${fmt(cur?.totalBlocks1x1 || 0)} px 1×1`,
+            `${Number(cur?.percent || 0).toFixed(2)}% logo • ${fmt(mW)}×${fmt(mH + fH)} (${useScale}×)`
+          );
+        }
+        return { canvas, outW: mW, outH: mH + fH };
+      }
+
+      const data = await api('/api/tiles/index', { timeoutMs: 12000 });
+      const tilesMeta = (data && data.tiles && typeof data.tiles === 'object') ? data.tiles : {};
+      const tx0 = Math.max(0, crop.rx0 >> 8);
+      const tx1 = Math.min(TILES_X - 1, crop.rx1 >> 8);
+      const tz0 = Math.max(0, crop.rz0 >> 8);
+      const tz1 = Math.min(TILES_Z - 1, crop.rz1 >> 8);
+      const items = [];
+      for (let tx = tx0; tx <= tx1; tx++) {
+        for (let tz = tz0; tz <= tz1; tz++) {
+          const key = `${tx},${tz}`;
+          const meta = tilesMeta[key];
+          if (meta && Number(meta.n) > 0) {
+            items.push({ tx, tz, key, v: Number(meta.v) || 1 });
+          }
         }
       }
-    }
-    if (items.length === 0) {
-      showToast('Chưa có dữ liệu 1×1 để xuất ảnh.');
-      return;
-    }
-    showToast(`Đang tải ${items.length} tile 1×1...`);
-    let lastShownBucket = -1;
-    const tileMap = await fetchTilesForExport(items, (done, total) => {
-      const bucket = total > 0 ? Math.floor((done / total) * 4) : 0;
-      if (bucket > lastShownBucket && done < total) {
-        lastShownBucket = bucket;
-        showToast(`Đang tải tile 1×1: ${done}/${total}...`);
+      if (items.length === 0) {
+        canvas.width = 0;
+        canvas.height = 0;
+        throw new Error('Chưa có dữ liệu 1×1 để xuất ảnh.');
       }
-    });
-    const outW = rx1 - rx0 + 1;
-    const outH = rz1 - rz0 + 1;
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#0d0d14';
-    ctx.fillRect(0, 0, outW, outH);
-    const tileImg = ctx.createImageData(TILE_SIZE, TILE_SIZE);
-    const tileU32 = new Uint32Array(tileImg.data.buffer);
-    for (const it of items) {
-      const buf = tileMap.get(it.key);
-      if (!buf || buf.length !== TILE_BYTES) continue;
-      for (let i = 0; i < TILE_BYTES; i++) {
-        const code = buf[i];
-        tileU32[i] = code === 0 ? EXPORT_BG_U32 : MAP_PALETTE_U32[code];
+      lastExportTileMetaCount = items.length;
+      const tileMap = await fetchTilesForExport(items, (done, total) => {
+        const pct = total > 0 ? 12 + (done / total) * 58 : 70;
+        setExportProgress(true, pct, `Đang tải tile 1×1: ${done}/${total}...`);
+      });
+
+      const tileOutSize = TILE_SIZE * useScale;
+      const tileImg = ctx.createImageData(tileOutSize, tileOutSize);
+      const tileU32 = new Uint32Array(tileImg.data.buffer);
+      let rendered = 0;
+      for (const it of items) {
+        const buf = tileMap.get(it.key);
+        if (!buf || buf.length !== TILE_BYTES) continue;
+        blitBlockBufferScaled(
+          buf, TILE_SIZE, TILE_SIZE,
+          MAP_MIN_X + it.tx * TILE_SIZE,
+          MAP_MIN_Z + it.tz * TILE_SIZE,
+          useScale, tileU32, relief, showGrid, dayMaskFn
+        );
+        const dx = (it.tx * TILE_SIZE - crop.rx0) * useScale;
+        const dy = (it.tz * TILE_SIZE - crop.rz0) * useScale;
+        const clipX0 = Math.max(0, -dx);
+        const clipY0 = Math.max(0, -dy);
+        const clipW = Math.min(tileOutSize, mW - dx) - clipX0;
+        const clipH = Math.min(tileOutSize, mH - dy) - clipY0;
+        if (clipW > 0 && clipH > 0) {
+          if (clipX0 === 0 && clipY0 === 0 && clipW === tileOutSize && clipH === tileOutSize) {
+            ctx.putImageData(tileImg, dx, dy);
+          } else {
+            ctx.putImageData(tileImg, dx, dy, clipX0, clipY0, clipW, clipH);
+          }
+        }
+        rendered++;
+        if (rendered % 16 === 0 || rendered === items.length) {
+          const pct = 70 + (rendered / items.length) * 20;
+          setExportProgress(true, pct, `Đang dựng ảnh HD: ${rendered}/${items.length} tile...`);
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
-      ctx.putImageData(tileImg, it.tx * TILE_SIZE - rx0, it.tz * TILE_SIZE - rz0);
+      if (showGrid) drawExportChunkGrid(ctx, crop.rx0, crop.rz0, mW, mH, useScale, 1);
+      if (showRegions) drawExportRegionGrid(ctx, crop.rx0, crop.rz0, mW, mH, useScale, 1);
+      if (poster) {
+        const wx0 = MAP_MIN_X + crop.rx0;
+        const wx1 = MAP_MIN_X + crop.rx1;
+        const wz0 = MAP_MIN_Z + crop.rz0;
+        const wz1 = MAP_MIN_Z + crop.rz1;
+        const livePct = crop.eraItem?.type === 'day'
+          ? Number(crop.eraItem.percent || 0)
+          : Number(state.summary?.percent || 0);
+        const title = crop.eraItem?.type === 'day'
+          ? `EYE LOGO COMMAND • ${crop.eraItem.label}`
+          : (crop.scope === 'view' ? 'EYE LOGO COMMAND • CẬN CẢNH 1×1' : 'EYE LOGO COMMAND • BẢN ĐỒ 1×1 TOÀN CẢNH');
+        drawExportPosterFooter(
+          ctx, mW, mH, fH,
+          title,
+          `2y2c.org • X:${wx0}..${wx1} Z:${wz0}..${wz1} • Y=319 • ${fmt(totalBlocks1x1 || Number(data.total_blocks_1x1 || 0))} block 1×1`,
+          `${livePct.toFixed(2)}% logo • ${fmt(mW)}×${fmt(mH + fH)} (${useScale}×${relief ? ' HD' : ''}) • ${formatEraDateTime(new Date().toISOString())}`
+        );
+      }
+      return { canvas, outW: mW, outH: mH + fH };
+    };
+
+    let usedScale = scale;
+    let built;
+    try {
+      built = await renderToCanvas(usedScale);
+      setExportProgress(true, 94, `Đang nén PNG ${fmt(built.outW)}×${fmt(built.outH)}...`);
+      await new Promise((r) => setTimeout(r, 0));
+      const slug = crop.eraItem
+        ? `era-${String(crop.eraItem.key || 'era').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase()}`
+        : (crop.scope === 'view' ? 'view' : '1x1');
+      const filename = `eye-logo-${slug}-${built.outW}x${built.outH}-${usedScale}x-${stamp}.png`;
+      await downloadCanvasPng(built.canvas, filename);
+      setExportProgress(true, 100, `Hoàn tất! ${fmt(built.outW)}×${fmt(built.outH)} px`);
+      showToast(`Đã xuất ảnh PNG ${fmt(built.outW)}×${fmt(built.outH)} (${usedScale}×${relief ? ' HD' : ''})`);
+      el('exportPngModal')?.classList.add('hidden');
+    } catch (blobErr) {
+      if (usedScale > 1) {
+        showToast(`Thiết bị thiếu RAM ở ${usedScale}×, tự chuyển sang 1×...`);
+        usedScale = 1;
+        built = await renderToCanvas(1);
+        setExportProgress(true, 94, `Đang nén PNG 1× ${fmt(built.outW)}×${fmt(built.outH)}...`);
+        const slug = crop.eraItem ? 'era' : (crop.scope === 'view' ? 'view' : '1x1');
+        const filename = `eye-logo-${slug}-${built.outW}x${built.outH}-1x-${stamp}.png`;
+        await downloadCanvasPng(built.canvas, filename);
+        showToast(`Đã xuất ảnh PNG ${fmt(built.outW)}×${fmt(built.outH)} (1× fallback)`);
+        el('exportPngModal')?.classList.add('hidden');
+      } else {
+        throw blobErr;
+      }
     }
-    const stamp = formatExportStamp();
-    const filename = scope === 'full'
-      ? `eye-logo-1x1-${outW}x${outH}-${stamp}.png`
-      : `eye-logo-1x1-view-${outW}x${outH}-${stamp}.png`;
-    await downloadCanvasPng(canvas, filename);
-    showToast(`Đã xuất ảnh PNG ${outW}×${outH} (${tileMap.size}/${items.length} tile)`);
   } catch (err) {
-    showToast(`Lỗi xuất ảnh 1×1: ${err?.message || err}`);
+    showToast(`Lỗi xuất ảnh PNG: ${err?.message || err}`);
+    setExportProgress(true, 0, `Lỗi: ${err?.message || err}`);
   } finally {
     export1x1InFlight = false;
     setExportButtonsBusy(false);
@@ -4229,39 +4676,7 @@ async function export1x1Png(scope = 'full') {
 }
 
 async function exportCurrentEraPng() {
-  if (!eraActive || !isViewingHistoricalEra() || !eraActiveBuf) {
-    return export1x1Png('full');
-  }
-  if (export1x1InFlight) {
-    showToast('Đang xuất ảnh PNG, vui lòng đợi...');
-    return;
-  }
-  export1x1InFlight = true;
-  setExportButtonsBusy(true);
-  try {
-    const cur = eraItems[eraIndex];
-    const canvas = document.createElement('canvas');
-    canvas.width = OVERVIEW_W;
-    canvas.height = OVERVIEW_H;
-    const ctx = canvas.getContext('2d');
-    const img = ctx.createImageData(OVERVIEW_W, OVERVIEW_H);
-    const dst32 = new Uint32Array(img.data.buffer);
-    const total = OVERVIEW_W * OVERVIEW_H;
-    for (let i = 0; i < total; i++) {
-      const code = eraActiveBuf[i];
-      dst32[i] = code === 0 ? EXPORT_BG_U32 : MAP_PALETTE_U32[code];
-    }
-    ctx.putImageData(img, 0, 0);
-    const slug = String(cur?.key || 'era').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase();
-    const filename = `eye-logo-era-${slug}-${formatExportStamp()}.png`;
-    await downloadCanvasPng(canvas, filename);
-    showToast(`Đã xuất ảnh PNG thời kỳ "${cur?.label || ''}" (${OVERVIEW_W}×${OVERVIEW_H})`);
-  } catch (err) {
-    showToast(`Lỗi xuất ảnh thời kỳ: ${err?.message || err}`);
-  } finally {
-    export1x1InFlight = false;
-    setExportButtonsBusy(false);
-  }
+  openExportPngModal(isViewingHistoricalEra() ? 'era' : 'full');
 }
 
 el('exportToggleBtn')?.addEventListener('click', (e) => {
@@ -4275,14 +4690,41 @@ el('exportToggleBtn')?.addEventListener('click', (e) => {
 el('exportPng1x1Btn')?.addEventListener('click', () => {
   el('exportMenu')?.classList.add('hidden');
   el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
-  export1x1Png('full');
+  openExportPngModal('full');
 });
 
 el('exportPngViewBtn')?.addEventListener('click', () => {
   el('exportMenu')?.classList.add('hidden');
   el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
-  export1x1Png('view');
+  openExportPngModal('view');
 });
+
+(function initExportPngModal() {
+  const modal = el('exportPngModal');
+  if (!modal) return;
+  el('exportPngCloseBtn')?.addEventListener('click', closeExportPngModal);
+  modal.addEventListener('mousedown', (e) => {
+    modalBackdropMouseDownTarget = e.target;
+  });
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal && modalBackdropMouseDownTarget === modal) {
+      closeExportPngModal();
+    }
+  });
+  ['exportPngScope', 'exportPngScale', 'exportOptRelief', 'exportOptPoster', 'exportOptRegions', 'exportOptGrid'].forEach((id) => {
+    el(id)?.addEventListener('change', updateExportModalInfo);
+  });
+  el('exportPngStartBtn')?.addEventListener('click', () => {
+    export1x1Png({
+      scope: el('exportPngScope')?.value || 'full',
+      scale: Number(el('exportPngScale')?.value) || 2,
+      relief: Boolean(el('exportOptRelief')?.checked),
+      poster: Boolean(el('exportOptPoster')?.checked),
+      regions: Boolean(el('exportOptRegions')?.checked),
+      grid: Boolean(el('exportOptGrid')?.checked),
+    });
+  });
+})();
 
 el('exportMenuWrap')?.addEventListener('focusout', (e) => {
   const wrap = el('exportMenuWrap');
@@ -6611,6 +7053,7 @@ document.addEventListener('keydown', (e) => {
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   const wpModalOpen = Boolean(el('waypointModal') && !el('waypointModal').classList.contains('hidden'));
   const botModalOpen = Boolean(el('botDetailModal') && !el('botDetailModal').classList.contains('hidden'));
+  const exportModalOpen = Boolean(el('exportPngModal') && !el('exportPngModal').classList.contains('hidden'));
   const exportMenuOpen = Boolean(el('exportMenu') && !el('exportMenu').classList.contains('hidden'));
 
   if (e.key === 'Tab') {
@@ -6620,6 +7063,10 @@ document.addEventListener('keydown', (e) => {
     }
     if (botModalOpen) {
       trapModalFocus(e, el('botDetailModal'));
+      return;
+    }
+    if (exportModalOpen) {
+      trapModalFocus(e, el('exportPngModal'));
       return;
     }
   }
@@ -6633,6 +7080,10 @@ document.addEventListener('keydown', (e) => {
       el('exportMenu')?.classList.add('hidden');
       el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
       el('exportToggleBtn')?.focus();
+      return;
+    }
+    if (exportModalOpen) {
+      closeExportPngModal();
       return;
     }
     if (wpModalOpen) {

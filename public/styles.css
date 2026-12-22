@@ -266,6 +266,74 @@ textarea:focus-visible,
   margin: 3px 4px;
 }
 
+.export-png-modal {
+  max-width: 460px;
+}
+
+.export-field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.export-opts-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--surface-recess);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-ctrl);
+}
+
+.export-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-chalk);
+  cursor: pointer;
+}
+
+.export-check input[type="checkbox"] {
+  accent-color: var(--amethyst);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.export-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.export-progress-wrap.hidden {
+  display: none;
+}
+
+.export-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-recess);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.export-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--signal-teal), var(--amethyst));
+  transition: width 0.14s ease;
+}
+
+@media (max-width: 520px) {
+  .export-field-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .live-badge {
   display: inline-flex;
   align-items: center;
