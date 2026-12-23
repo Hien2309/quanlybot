@@ -990,7 +990,11 @@ input[type="range"] {
 
 .grid-overlay {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   grid-template-rows: repeat(4, minmax(0, 1fr));
@@ -1050,8 +1054,6 @@ input[type="range"] {
   background: rgba(9, 9, 13, 0.62);
   padding: 1px 5px;
   border-radius: 4px;
-  transform-origin: top left;
-  transform: scale(var(--inv-zoom, 1));
 }
 
 .cell-pct {
@@ -1062,8 +1064,6 @@ input[type="range"] {
   border: 1px solid rgba(255, 255, 255, 0.12);
   padding: 1px 5px;
   border-radius: 999px;
-  transform-origin: top right;
-  transform: scale(var(--inv-zoom, 1));
 }
 
 .cell-bottom {
@@ -1071,9 +1071,6 @@ input[type="range"] {
   overflow: hidden;
   font-size: 10.5px;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.96);
-  transform-origin: bottom left;
-  transform: scale(var(--inv-zoom, 1));
-  width: calc(100% * var(--zoom, 1));
 }
 
 .cell-assignee {
@@ -1086,7 +1083,11 @@ input[type="range"] {
 
 .markers-layer {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
   pointer-events: none;
   z-index: 7;
 }
@@ -1097,7 +1098,7 @@ input[type="range"] {
 
 .bot-marker {
   position: absolute;
-  transform: translate(-50%, -50%) scale(var(--inv-zoom, 1));
+  transform: translate(-50%, -50%);
   width: 11px;
   height: 11px;
   border-radius: 50%;
@@ -1133,7 +1134,7 @@ input[type="range"] {
 }
 
 .bot-marker.pulse-focus {
-  transform: translate(-50%, -50%) scale(calc(var(--inv-zoom, 1) * 1.38));
+  transform: translate(-50%, -50%) scale(1.38);
   box-shadow: 0 0 16px #f472b6, 0 0 0 4px rgba(244, 114, 182, 0.34);
   z-index: 8;
 }
@@ -1177,7 +1178,7 @@ input[type="range"] {
 
 .stranger-marker {
   position: absolute;
-  transform: translate(-50%, -50%) scale(var(--inv-zoom, 1));
+  transform: translate(-50%, -50%);
   width: 12px;
   height: 12px;
   border-radius: 50%;
@@ -2195,14 +2196,18 @@ body.tv-mode .map-panel.has-era .map-stage {
 
 .waypoints-layer {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
   pointer-events: none;
   z-index: 6;
 }
 
 .wp-marker {
   position: absolute;
-  transform: translate(-50%, -100%) scale(var(--inv-zoom, 1));
+  transform: translate(-50%, -100%);
   pointer-events: auto;
   cursor: pointer;
   display: inline-flex;

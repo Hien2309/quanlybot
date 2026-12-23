@@ -3979,6 +3979,7 @@ function setupMapInteractions() {
 
   const zoomInBtn = el('zoomInBtn');
   const zoomOutBtn = el('zoomOutBtn');
+  const crispLayers = [el('gridOverlay'), el('waypointsLayer'), el('markersLayer')];
   let rafPending = false;
   function applyTransform() {
     clampPan();
@@ -3986,9 +3987,22 @@ function setupMapInteractions() {
     rafPending = true;
     requestAnimationFrame(() => {
       rafPending = false;
+      const sr = stage.getBoundingClientRect();
+      const cs = getComputedStyle(stage);
+      const sw = sr.width - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
+      const sh = sr.height - (parseFloat(cs.borderTopWidth) || 0) - (parseFloat(cs.borderBottomWidth) || 0);
       viewport.style.transform = `translate3d(${mapPanX}px, ${mapPanY}px, 0) scale(${mapZoom})`;
       viewport.style.setProperty('--zoom', String(mapZoom));
       viewport.style.setProperty('--inv-zoom', String(Math.max(0.03125, 1 / mapZoom)));
+      const layerW = `${sw * mapZoom}px`;
+      const layerH = `${sh * mapZoom}px`;
+      const layerTf = `translate3d(${mapPanX}px, ${mapPanY}px, 0)`;
+      for (const layer of crispLayers) {
+        if (!layer) continue;
+        layer.style.width = layerW;
+        layer.style.height = layerH;
+        layer.style.transform = layerTf;
+      }
       if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
       if (zoomInBtn) zoomInBtn.disabled = mapZoom >= MAX_MAP_ZOOM - 0.001;
       if (zoomOutBtn) zoomOutBtn.disabled = mapZoom <= 1.001;
