@@ -2160,6 +2160,36 @@ function renderGrid() {
   }
 }
 
+function layoutBotLabels() {
+  const items = [];
+  for (const m of state.members) {
+    const dot = markerNodeMap.get(m.name);
+    if (!dot) continue;
+    const x = parseFloat(dot.style.left);
+    const y = parseFloat(dot.style.top);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    items.push({ name: m.name, dot, x, y, online: isBotOnline(m) });
+  }
+  items.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
+  const threshX = 6.5 / Math.max(1, mapZoom);
+  const threshY = 4.2 / Math.max(1, mapZoom);
+  const placed = [];
+  const candidates = [0, -20, 20, -40, 40, -60, 60, -80, 80, -100, 100];
+  for (const it of items) {
+    let chosenDy = 0;
+    const near = placed.filter((p) => Math.abs(p.x - it.x) < threshX && Math.abs(p.y - it.y) < threshY);
+    if (near.length > 0) {
+      const usedDy = new Set(near.map((p) => p.dy));
+      for (const c of candidates) {
+        if (!usedDy.has(c)) { chosenDy = c; break; }
+      }
+      if (usedDy.has(chosenDy)) chosenDy = (near.length % 2 === 0 ? 1 : -1) * Math.ceil(near.length / 2) * 20;
+    }
+    it.dot.style.setProperty('--label-dy', `${chosenDy}px`);
+    placed.push({ x: it.x, y: it.y, dy: chosenDy });
+  }
+}
+
 function renderMarkers() {
   const layer = el('markersLayer');
   if (!layer) return;
@@ -2178,7 +2208,7 @@ function renderMarkers() {
     const nextClass = `bot-marker${stateCls}${edgeCls}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
     const posStr = `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}`;
     const titleStr = `${m.name} | ${posStr} | Khu: ${m.current_region || '-'} | Tổng build: ${fmt(m.total_built)} block | Lần cuối: ${formatLastSeen(m.last_seen)}`;
-    const labelStr = `${m.name} (${fmt(m.total_built)}b)`;
+    const labelStr = `${m.name}`;
 
     let dot = markerNodeMap.get(m.name);
     if (!dot) {
@@ -2221,6 +2251,7 @@ function renderMarkers() {
       markerNodeMap.delete(name);
     }
   }
+  layoutBotLabels();
 
   const seenStrangers = new Set();
   const strangers = Array.isArray(state.strangers) ? state.strangers : [];
@@ -3961,6 +3992,7 @@ function setupMapInteractions() {
       if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
       if (zoomInBtn) zoomInBtn.disabled = mapZoom >= MAX_MAP_ZOOM - 0.001;
       if (zoomOutBtn) zoomOutBtn.disabled = mapZoom <= 1.001;
+      layoutBotLabels();
       renderBlockGrid();
       scheduleTileSync();
     });
@@ -6752,8 +6784,7 @@ function closeReplay() {
 }
 
 function isViewingHistoricalEra() {
-  const it = eraItems[eraIndex];
-  return Boolean(it && it.type !== 'live');
+  return false;
 }
 
 function getEraAuthHeaders() {
@@ -7130,29 +7161,10 @@ async function deleteSelectedEraSnapshot() {
 }
 
 function openEra() {
-  if (eraActive) return;
-  if (replayActive) closeReplay();
-  eraActive = true;
-  if (!detail1x1Enabled) {
-    detail1x1Enabled = true;
-    savePrefs();
-    syncToggleUi();
-  }
-  const btn = el('eraToggleBtn');
-  if (btn) {
-    btn.classList.add('active');
-    btn.setAttribute('aria-pressed', 'true');
-  }
-  el('mapPanel')?.classList.add('has-era');
-  el('eraBar')?.classList.remove('hidden');
-  loadEraData(false);
-  requestAnimationFrame(() => {
-    reclampMapPan?.();
-    const bar = el('eraBar');
-    if (bar && bar.getBoundingClientRect().bottom > window.innerHeight) {
-      bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  });
+  eraActive = false;
+  el('mapPanel')?.classList.remove('has-era');
+  el('mapStage')?.classList.remove('era-historical');
+  el('eraBar')?.classList.add('hidden');
 }
 
 function closeEra() {
@@ -7497,7 +7509,6 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'l') el('labelsToggleBtn')?.click();
   else if (k === 't') el('trailToggleBtn')?.click();
   else if (k === 'b') el('detailToggleBtn')?.click();
-  else if (k === 'e') el('eraToggleBtn')?.click();
   else if (k === 'm') el('measureToggleBtn')?.click();
   else if (k === 'p') el('pinToggleBtn')?.click();
   else if (k === 'f') el('fullscreenBtn')?.click();
