@@ -3946,6 +3946,8 @@ function setupMapInteractions() {
     mapPanY = Math.min(0, Math.max(minY, mapPanY));
   }
 
+  const zoomInBtn = el('zoomInBtn');
+  const zoomOutBtn = el('zoomOutBtn');
   let rafPending = false;
   function applyTransform() {
     clampPan();
@@ -3954,8 +3956,11 @@ function setupMapInteractions() {
     requestAnimationFrame(() => {
       rafPending = false;
       viewport.style.transform = `translate3d(${mapPanX}px, ${mapPanY}px, 0) scale(${mapZoom})`;
+      viewport.style.setProperty('--zoom', String(mapZoom));
       viewport.style.setProperty('--inv-zoom', String(Math.max(0.03125, 1 / mapZoom)));
       if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
+      if (zoomInBtn) zoomInBtn.disabled = mapZoom >= MAX_MAP_ZOOM - 0.001;
+      if (zoomOutBtn) zoomOutBtn.disabled = mapZoom <= 1.001;
       renderBlockGrid();
       scheduleTileSync();
     });
@@ -3966,6 +3971,7 @@ function setupMapInteractions() {
     const ox = clientX - rect.left;
     const oy = clientY - rect.top;
     const clamped = Math.max(1, Math.min(MAX_MAP_ZOOM, nextZoom));
+    if (Math.abs(clamped - mapZoom) < 1e-6) return;
     const ratio = clamped / mapZoom;
     mapPanX = ox - (ox - mapPanX) * ratio;
     mapPanY = oy - (oy - mapPanY) * ratio;
@@ -3996,7 +4002,10 @@ function setupMapInteractions() {
 
   stage.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
+    if (!e.deltaY) return;
+    const modeScale = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? 240 : 1);
+    const normDelta = Math.max(-180, Math.min(180, e.deltaY * modeScale));
+    const factor = Math.exp(-normDelta * 0.0022);
     zoomAt(mapZoom * factor, e.clientX, e.clientY);
     updateHudAt(e.clientX, e.clientY);
   }, { passive: false });
@@ -4040,6 +4049,8 @@ function setupMapInteractions() {
   let panStartY = 0;
   let pinchStartDist = 0;
   let pinchStartZoom = 1;
+  let lastPinchMidX = 0;
+  let lastPinchMidY = 0;
 
   stage.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -4049,7 +4060,10 @@ function setupMapInteractions() {
       const [p1, p2] = Array.from(activePointers.values());
       pinchStartDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
       pinchStartZoom = mapZoom;
+      lastPinchMidX = (p1.x + p2.x) / 2;
+      lastPinchMidY = (p1.y + p2.y) / 2;
       dragging = false;
+      stage.classList.remove('dragging');
       return;
     }
     if (mapZoom <= 1) return;
@@ -4070,6 +4084,10 @@ function setupMapInteractions() {
       const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
       const midX = (p1.x + p2.x) / 2;
       const midY = (p1.y + p2.y) / 2;
+      mapPanX += midX - lastPinchMidX;
+      mapPanY += midY - lastPinchMidY;
+      lastPinchMidX = midX;
+      lastPinchMidY = midY;
       zoomAt(pinchStartZoom * (dist / pinchStartDist), midX, midY);
       mapDragMoved = true;
       return;
@@ -4087,7 +4105,15 @@ function setupMapInteractions() {
   function endPointer(e) {
     activePointers.delete(e.pointerId);
     if (activePointers.size < 2) pinchStartDist = 0;
-    if (dragging && activePointers.size === 0) {
+    if (activePointers.size === 1 && mapZoom > 1) {
+      const [rem] = Array.from(activePointers.values());
+      dragging = true;
+      dragStartX = rem.x;
+      dragStartY = rem.y;
+      panStartX = mapPanX;
+      panStartY = mapPanY;
+      stage.classList.add('dragging');
+    } else if (dragging && activePointers.size === 0) {
       dragging = false;
       stage.classList.remove('dragging');
     }
@@ -4097,6 +4123,13 @@ function setupMapInteractions() {
   }
   window.addEventListener('pointerup', endPointer);
   window.addEventListener('pointercancel', endPointer);
+  window.addEventListener('blur', () => {
+    activePointers.clear();
+    pinchStartDist = 0;
+    dragging = false;
+    mapDragMoved = false;
+    stage.classList.remove('dragging');
+  });
 
   stage.addEventListener('mousemove', (e) => updateHudAt(e.clientX, e.clientY));
   stage.addEventListener('mouseleave', () => {
@@ -4108,18 +4141,31 @@ function setupMapInteractions() {
     applyTransform();
   };
 
+  let lastStageW = stage.clientWidth;
+  let lastStageH = stage.clientHeight;
   if (typeof ResizeObserver !== 'undefined') {
     const mapRo = new ResizeObserver(() => {
+      const nextW = stage.clientWidth;
+      const nextH = stage.clientHeight;
+      if (nextW > 0 && nextH > 0 && lastStageW > 0 && lastStageH > 0
+          && (nextW !== lastStageW || nextH !== lastStageH)) {
+        mapPanX *= nextW / lastStageW;
+        mapPanY *= nextH / lastStageH;
+      }
+      if (nextW > 0 && nextH > 0) {
+        lastStageW = nextW;
+        lastStageH = nextH;
+      }
       applyTransform();
     });
     mapRo.observe(stage);
   }
 
-  el('zoomInBtn')?.addEventListener('click', () => {
+  zoomInBtn?.addEventListener('click', () => {
     const r = stage.getBoundingClientRect();
     zoomAt(mapZoom * 1.4, r.left + r.width / 2, r.top + r.height / 2);
   });
-  el('zoomOutBtn')?.addEventListener('click', () => {
+  zoomOutBtn?.addEventListener('click', () => {
     const r = stage.getBoundingClientRect();
     zoomAt(mapZoom / 1.4, r.left + r.width / 2, r.top + r.height / 2);
   });
