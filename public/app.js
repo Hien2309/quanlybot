@@ -14,7 +14,7 @@ const MAX_MAP_ZOOM = 32;
 const DETAIL_ZOOM_THRESHOLD = 2.2;
 const TILE_CACHE_MAX = 64;
 const TILE_BATCH_MAX = 16;
-const OVERVIEW_LIVE_THROTTLE_MS = 1500;
+const OVERVIEW_LIVE_THROTTLE_MS = 30000;
 const BOT_ONLINE_MS = 45000;
 const BOT_DELAYED_MS = 15000;
 const SSE_WATCHDOG_MS = 38000;
@@ -3220,6 +3220,13 @@ window.addEventListener('online', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || isOffline) return;
+  if (detail1x1Enabled && !replayActive) {
+    if (mapZoom >= DETAIL_ZOOM_THRESHOLD) {
+      scheduleTileSync();
+    } else if (overviewStale) {
+      scheduleOverviewRefresh(300);
+    }
+  }
   if (usingPolling) {
     if (pollingTimer) clearTimeout(pollingTimer);
     runPollCycle();
@@ -3555,10 +3562,11 @@ async function fetchWorldOverview(expectedVersion = 0) {
 
 function scheduleOverviewRefresh(delayMs = OVERVIEW_LIVE_THROTTLE_MS) {
   overviewStale = true;
+  if (document.hidden) return;
   if (overviewRefreshTimer) return;
   overviewRefreshTimer = setTimeout(() => {
     overviewRefreshTimer = null;
-    if (!detail1x1Enabled || replayActive || mapZoom >= DETAIL_ZOOM_THRESHOLD) {
+    if (document.hidden || !detail1x1Enabled || replayActive || mapZoom >= DETAIL_ZOOM_THRESHOLD) {
       overviewStale = true;
       return;
     }
@@ -3805,9 +3813,11 @@ function applyLiveBlocksFlat(flat, tileVersions) {
 }
 
 function scheduleTileSync() {
+  if (document.hidden) return;
   if (tileSyncTimer) return;
   tileSyncTimer = setTimeout(() => {
     tileSyncTimer = null;
+    if (document.hidden) return;
     syncVisibleTiles();
   }, 80);
 }
