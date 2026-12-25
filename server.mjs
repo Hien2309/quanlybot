@@ -198,6 +198,12 @@ let cachedFlatCellsJson = null;
 let cachedFlatCellsJsonVersion = -1;
 let cachedBootstrapFullResp = null;
 let cachedBuiltCellsFullResp = null;
+let cachedStateResp = null;
+let cachedDailyDayCounts = null;
+let cachedDailyDayCountsVersion = -1;
+let cachedDailyDayCountsLegacy = -1;
+let cachedDailyDayCountsTimed = -1;
+let lastBroadcastSummaryKey = '';
 const replayEncodedCache = new Map();
 const REPLAY_CACHE_MAX = 12;
 let stateRevision = 0;
@@ -325,6 +331,7 @@ async function hydrateMemoryFromDb() {
         for (let i = 0; i < TILE_BYTES; i++) {
           if (buf[i] !== 0) bc++;
         }
+        if (bc <= 0) continue;
         mapTiles.set(tileKey, {
           tile_key: tileKey,
           tx,
@@ -336,9 +343,10 @@ async function hydrateMemoryFromDb() {
           gzipCache: rawGz,
         });
         totalBlocks1x1 += bc;
-        if (bc > 0) dirtyOverviewTiles.add(tileKey);
+        dirtyOverviewTiles.add(tileKey);
       } else if (raw.length === LEGACY_TILE_BYTES_V1) {
         const upgraded = upgradeLegacyTileV1ToR8(raw);
+        if (upgraded.blockCount <= 0) continue;
         mapTiles.set(tileKey, {
           tile_key: tileKey,
           tx,
@@ -351,7 +359,7 @@ async function hydrateMemoryFromDb() {
         });
         totalBlocks1x1 += upgraded.blockCount;
         dirtyTiles.add(tileKey);
-        if (upgraded.blockCount > 0) dirtyOverviewTiles.add(tileKey);
+        dirtyOverviewTiles.add(tileKey);
       }
     } catch (err) {
       console.warn('Skipping corrupt map_tile row:', row?.tile_key, err?.message || err);
@@ -409,6 +417,17 @@ function cacheSnapshotBlob(id, gzBuf) {
   }
 }
 
+async function ensureOverviewGzipAsync() {
+  const buf = rebuildWorldOverviewIfNeeded();
+  if (overviewGzipCache) return overviewGzipCache;
+  const ver = overviewVersion;
+  const gz = await gzipAsync(buf, { level: TILE_GZIP_LEVEL });
+  if (overviewVersion === ver && dirtyOverviewTiles.size === 0) {
+    overviewGzipCache = gz;
+  }
+  return gz;
+}
+
 async function captureMapSnapshot({ kind = 'auto', label = '' } = {}) {
   if (typeof db.insertMapSnapshot !== 'function' || totalBlocks1x1 <= 0) {
     return null;
@@ -416,23 +435,23 @@ async function captureMapSnapshot({ kind = 'auto', label = '' } = {}) {
   const s = computeSummary();
   const placed = Number(s.placedBlocks || 0);
   const normKind = kind === 'manual' ? 'manual' : 'auto';
-  if (normKind === 'auto') {
-    lastAutoSnapshotMs = Date.now();
-    lastAutoSnapshotBlocks = totalBlocks1x1;
-    lastAutoSnapshotPlaced = placed;
-  }
-  const buf = rebuildWorldOverviewIfNeeded();
-  if (!overviewGzipCache) overviewGzipCache = gzipSync(buf, { level: TILE_GZIP_LEVEL });
-  const gzBuf = Buffer.from(overviewGzipCache);
+  const blocksAtSnap = totalBlocks1x1;
+  const gzData = await ensureOverviewGzipAsync();
+  const gzBuf = Buffer.from(gzData);
   const created = await db.insertMapSnapshot({
     label: String(label || '').trim().slice(0, 80),
     kind: normKind,
     created_at: nowIso(),
-    total_blocks_1x1: totalBlocks1x1,
+    total_blocks_1x1: blocksAtSnap,
     placed_blocks: placed,
     percent: s.percent,
     overview_data: gzBuf,
   });
+  if (normKind === 'auto') {
+    lastAutoSnapshotMs = Date.now();
+    lastAutoSnapshotBlocks = blocksAtSnap;
+    lastAutoSnapshotPlaced = placed;
+  }
   mapSnapshotsMeta.push(created);
   cacheSnapshotBlob(created.id, gzBuf);
   if (created.kind === 'auto') {
@@ -461,22 +480,39 @@ function buildDailyBuiltEras() {
     }
     return 0;
   };
-  const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
-  const dayCounts = new Map(); // 'YYYY-MM-DD' -> { count, maxTs }
-  for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
-    const tsMs = builtTimelineFlat[i + 2];
-    if (tsMs <= 0) continue;
-    const d = new Date(tsMs + VN_OFFSET_MS);
-    const key = d.toISOString().slice(0, 10);
-    const cur = dayCounts.get(key);
-    if (!cur) {
-      dayCounts.set(key, { count: 1, maxTs: tsMs });
-    } else {
-      cur.count++;
-      if (tsMs > cur.maxTs) cur.maxTs = tsMs;
+  let days = cachedDailyDayCounts;
+  if (
+    !days
+    || cachedDailyDayCountsVersion !== cellsVersion
+    || cachedDailyDayCountsLegacy !== timelineLegacyCount
+    || cachedDailyDayCountsTimed !== timelineTimedCount
+  ) {
+    const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+    const MS_PER_DAY = 86_400_000;
+    const dayCounts = new Map(); // dayEpochIdx -> { count, maxTs }
+    for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
+      const tsMs = builtTimelineFlat[i + 2];
+      if (tsMs <= 0) continue;
+      const dayIdx = Math.floor((tsMs + VN_OFFSET_MS) / MS_PER_DAY);
+      const cur = dayCounts.get(dayIdx);
+      if (!cur) {
+        dayCounts.set(dayIdx, { count: 1, maxTs: tsMs });
+      } else {
+        cur.count++;
+        if (tsMs > cur.maxTs) cur.maxTs = tsMs;
+      }
     }
+    days = Array.from(dayCounts.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([dayIdx, info]) => {
+        const day = new Date(dayIdx * MS_PER_DAY).toISOString().slice(0, 10);
+        return [day, info];
+      });
+    cachedDailyDayCounts = days;
+    cachedDailyDayCountsVersion = cellsVersion;
+    cachedDailyDayCountsLegacy = timelineLegacyCount;
+    cachedDailyDayCountsTimed = timelineTimedCount;
   }
-  const days = Array.from(dayCounts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
   const eras = [];
   let cumulative = 0;
   if (timelineLegacyCount > 0) {
@@ -959,10 +995,13 @@ function recordSpeedSample() {
   }
   stateRevision++;
   checkDiscordFleetAlerts();
+  const summaryKey = JSON.stringify(s);
+  const includeSummary = summaryKey !== lastBroadcastSummaryKey;
+  if (includeSummary) lastBroadcastSummaryKey = summaryKey;
   pushSseEvent({
     type: 'speed',
     sample,
-    summary: s,
+    ...(includeSummary ? { summary: s } : {}),
   });
 }
 
@@ -1623,19 +1662,28 @@ async function flushDirtyToDb({ forceTiles = false } = {}) {
         for (const tk of tileKeys) {
           const tile = mapTiles.get(tk);
           if (!tile) continue;
-          const gzData = tile.gzipCache || gzipSync(tile.buf, { level: TILE_GZIP_LEVEL });
-          tile.gzipCache = gzData;
-          const tileSnap = {
-            tile_key: tile.tile_key,
-            tx: tile.tx,
-            tz: tile.tz,
-            data: gzData,
-            block_count: tile.blockCount,
-            updated_at: tile.updatedAt,
-          };
+          const verAtSnap = tile.version;
+          const cachedGz = tile.gzipCache;
+          const bufSnap = cachedGz ? null : Buffer.from(tile.buf);
+          const blockCountSnap = tile.blockCount;
+          const updatedAtSnap = tile.updatedAt;
+          const tileKeySnap = tile.tile_key;
+          const txSnap = tile.tx;
+          const tzSnap = tile.tz;
           taskFns.push(async () => {
             try {
-              await db.upsertMapTile(tileSnap);
+              const gzData = cachedGz || await gzipAsync(bufSnap, { level: TILE_GZIP_LEVEL });
+              if (!cachedGz && tile.version === verAtSnap && mapTiles.get(tk) === tile) {
+                tile.gzipCache = gzData;
+              }
+              await db.upsertMapTile({
+                tile_key: tileKeySnap,
+                tx: txSnap,
+                tz: tzSnap,
+                data: gzData,
+                block_count: blockCountSnap,
+                updated_at: updatedAtSnap,
+              });
             } catch (err) {
               failedTiles.push(tk);
               throw err;
@@ -1738,7 +1786,9 @@ const sessionLastSeq = new Map();
 const sessionLastPlaced = new Map();
 
 function recordSessionMap(map, key, value) {
-  if (map.size > 500 && !map.has(key)) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= 500) {
     const firstKey = map.keys().next().value;
     map.delete(firstKey);
   }
@@ -1873,12 +1923,14 @@ function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = nul
       pendingPatchStrangers = false;
       pendingPatchLogs = false;
 
+      const patchSummary = computeSummary();
+      lastBroadcastSummaryKey = JSON.stringify(patchSummary);
       pushSseEvent({
         type: 'patch',
         ts: nowIso(),
         members,
         regions,
-        summary: computeSummary(),
+        summary: patchSummary,
         ...(cellsFlat.length > 0 ? { cells_flat: cellsFlat } : {}),
         ...(blocksFlat.length > 0 ? { blocks_flat: blocksFlat } : {}),
         ...(tileVersionsObj ? { tile_versions: tileVersionsObj } : {}),
@@ -1890,6 +1942,9 @@ function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = nul
 }
 
 function broadcastSync(reason = 'update', extra = null) {
+  if (extra && extra.summary) {
+    lastBroadcastSummaryKey = JSON.stringify(extra.summary);
+  }
   pushSseEvent({
     type: 'sync',
     reason,
@@ -1981,10 +2036,19 @@ function safeDecodeSegment(seg) {
   }
 }
 
+function etagMatches(headerVal, etag) {
+  if (!headerVal || !etag) return false;
+  const raw = String(headerVal).trim();
+  if (!raw) return false;
+  if (raw === etag || raw === '*') return true;
+  if (!raw.includes(',')) return false;
+  return raw.split(',').some((part) => part.trim() === etag);
+}
+
 async function encodeBufferCachedAsync(raw, meta = {}) {
   const compressible = raw.length > 512;
-  const brQuality = raw.length > 32768 ? 2 : 4;
-  const gzLevel = raw.length > 32768 ? 1 : 4;
+  const brQuality = 4;
+  const gzLevel = 4;
   const [br, gz] = compressible
     ? await Promise.all([
       brotliCompressAsync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality } }),
@@ -1999,8 +2063,8 @@ async function encodeJsonCachedAsync(data, meta = {}) {
   return encodeBufferCachedAsync(raw, meta);
 }
 
-function sendPreencoded(res, status, entry, req = null) {
-  if (res.destroyed || res.writableEnded) return;
+function sendPreencoded(res, status, entry, req = null, extraHeaders = null) {
+  if (res.destroyed || res.writableEnded || res.headersSent) return;
   const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
   const cors = getCorsHeaders(req);
   const baseHeaders = {
@@ -2008,6 +2072,7 @@ function sendPreencoded(res, status, entry, req = null) {
     ...cors,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...(extraHeaders || {}),
   };
   if (entry.br && acceptEnc.includes('br')) {
     const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': entry.br.length }, 'Accept-Encoding');
@@ -2023,44 +2088,58 @@ function sendPreencoded(res, status, entry, req = null) {
   res.end(entry.raw);
 }
 
-async function sendRawJsonBuf(res, status, bodyBuf, req = null, extraHeaders = null) {
-  if (res.destroyed || res.writableEnded) return;
-  const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
-  const cors = getCorsHeaders(req);
-  const baseHeaders = {
-    ...SECURITY_HEADERS,
-    ...cors,
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    ...(extraHeaders || {}),
-  };
+async function sendRawBufferCompressed(res, status, bodyBuf, contentType, req = null, extraHeaders = null) {
+  if (res.destroyed || res.writableEnded || res.headersSent) return;
+  try {
+    const acceptEnc = req ? String(req.headers['accept-encoding'] || '') : '';
+    const cors = getCorsHeaders(req);
+    const baseHeaders = {
+      ...SECURITY_HEADERS,
+      ...cors,
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store',
+      ...(extraHeaders || {}),
+    };
 
-  if (bodyBuf.length > 512) {
-    const brQuality = bodyBuf.length > 32768 ? 2 : 4;
-    const gzLevel = bodyBuf.length > 32768 ? 1 : 4;
-    if (acceptEnc.includes('br')) {
-      const br = await brotliCompressAsync(bodyBuf, {
-        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality },
-      });
-      if (res.destroyed || res.writableEnded) return;
-      const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': br.length }, 'Accept-Encoding');
-      res.writeHead(status, h);
-      return res.end(br);
+    if (bodyBuf.length > 512) {
+      const brQuality = bodyBuf.length > 32768 ? 2 : 4;
+      const gzLevel = bodyBuf.length > 32768 ? 1 : 4;
+      if (acceptEnc.includes('br')) {
+        const br = await brotliCompressAsync(bodyBuf, {
+          params: { [zlibConstants.BROTLI_PARAM_QUALITY]: brQuality },
+        });
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
+        const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'br', 'Content-Length': br.length }, 'Accept-Encoding');
+        res.writeHead(status, h);
+        return res.end(br);
+      }
+      if (acceptEnc.includes('gzip')) {
+        const gz = await gzipAsync(bodyBuf, { level: gzLevel });
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
+        const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': gz.length }, 'Accept-Encoding');
+        res.writeHead(status, h);
+        return res.end(gz);
+      }
     }
-    if (acceptEnc.includes('gzip')) {
-      const gz = await gzipAsync(bodyBuf, { level: gzLevel });
-      if (res.destroyed || res.writableEnded) return;
-      const h = withVaryHeader({ ...baseHeaders, 'Content-Encoding': 'gzip', 'Content-Length': gz.length }, 'Accept-Encoding');
-      res.writeHead(status, h);
-      return res.end(gz);
+    res.writeHead(status, { ...baseHeaders, 'Content-Length': bodyBuf.length });
+    res.end(bodyBuf);
+  } catch (err) {
+    console.error('Response send error:', err?.message || err);
+    if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+      try {
+        res.writeHead(500, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Internal server error');
+      } catch {}
     }
   }
-  res.writeHead(status, { ...baseHeaders, 'Content-Length': bodyBuf.length });
-  res.end(bodyBuf);
+}
+
+async function sendRawJsonBuf(res, status, bodyBuf, req = null, extraHeaders = null) {
+  return sendRawBufferCompressed(res, status, bodyBuf, 'application/json; charset=utf-8', req, extraHeaders);
 }
 
 function sendJson(res, status, data, req = null, extraHeaders = null) {
-  if (res.destroyed || res.writableEnded) return;
+  if (res.destroyed || res.writableEnded || res.headersSent) return;
   const bodyBuf = Buffer.from(JSON.stringify(data), 'utf8');
   if (bodyBuf.length <= 512) {
     const cors = getCorsHeaders(req);
@@ -2081,6 +2160,12 @@ function sendJson(res, status, data, req = null, extraHeaders = null) {
 function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const contentEncoding = String(req.headers['content-encoding'] || '').trim().toLowerCase();
+    if (contentEncoding && contentEncoding !== 'identity' && contentEncoding !== 'gzip' && contentEncoding !== 'x-gzip') {
+      const err = new Error('Unsupported Content-Encoding');
+      err.code = 'UNSUPPORTED_ENCODING';
+      req.resume();
+      return reject(err);
+    }
     const isGzip = contentEncoding === 'gzip' || contentEncoding === 'x-gzip';
     const chunks = [];
     let totalBytes = 0;
@@ -2141,15 +2226,25 @@ function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
       cleanup();
       reject(err);
     };
+    const onClose = () => {
+      if (settled || req.complete) return;
+      settled = true;
+      cleanup();
+      const err = new Error('Client aborted request');
+      err.code = 'REQUEST_ABORTED';
+      reject(err);
+    };
     const cleanup = () => {
       clearTimeout(timer);
       req.off('data', onData);
       req.off('end', onEnd);
       req.off('error', onError);
+      req.off('close', onClose);
     };
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
+    req.on('close', onClose);
   });
 }
 
@@ -2231,12 +2326,14 @@ function serveStatic(req, res, pathname) {
   }
   const ext = path.extname(fullPath).toLowerCase();
   const entry = getStaticEntry(fullPath, ext, stat);
-  if (req.headers['if-none-match'] === entry.etag) {
-    res.writeHead(304, {
+  if (etagMatches(req.headers['if-none-match'], entry.etag)) {
+    const h = {
       ...SECURITY_HEADERS,
       ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
-    });
+    };
+    if (entry.br || entry.gz) h.Vary = 'Accept-Encoding';
+    res.writeHead(304, h);
     return res.end();
   }
   const acceptEnc = String(req.headers['accept-encoding'] || '');
@@ -2302,7 +2399,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/health' && (method === 'GET' || method === 'HEAD')) {
     const now = Date.now();
     const forceDb = url.searchParams.get('db') === '1';
-    const needDbPing = (now - lastDbPingAt >= 3600_000) || (forceDb && (now - lastDbPingAt >= HEALTH_DB_FORCE_THROTTLE_MS));
+    const retryDelay = lastDbPingOk ? 3600_000 : HEALTH_DB_FORCE_THROTTLE_MS;
+    const needDbPing = (now - lastDbPingAt >= retryDelay) || (forceDb && (now - lastDbPingAt >= HEALTH_DB_FORCE_THROTTLE_MS));
     let dbOk = lastDbPingOk;
     if (needDbPing) {
       try {
@@ -2398,6 +2496,8 @@ const server = http.createServer(async (req, res) => {
       sseClients.add(res);
       const cleanup = () => sseClients.delete(res);
       req.on('close', cleanup);
+      req.on('error', cleanup);
+      res.on('close', cleanup);
       res.on('error', cleanup);
       return;
     }
@@ -2438,12 +2538,21 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/state') {
-      return sendJson(res, 200, {
-        ...getMemoryState(),
-        boot_id: SERVER_BOOT_ID,
-        event_id: sseEventId,
-        cells_version: cellsVersion,
-      }, req);
+      const nowMs = Date.now();
+      if (
+        !cachedStateResp
+        || cachedStateResp.version !== cellsVersion
+        || cachedStateResp.stateRev !== stateRevision
+        || (nowMs - cachedStateResp.cachedAt) > 2000
+      ) {
+        cachedStateResp = await encodeJsonCachedAsync({
+          ...getMemoryState(),
+          boot_id: SERVER_BOOT_ID,
+          event_id: sseEventId,
+          cells_version: cellsVersion,
+        }, { stateRev: stateRevision, cachedAt: nowMs });
+      }
+      return sendPreencoded(res, 200, cachedStateResp, req);
     }
 
     if (method === 'GET' && pathname === '/api/history') {
@@ -2635,14 +2744,9 @@ const server = http.createServer(async (req, res) => {
         ].map(csvEsc).join(','));
         const csv = '\uFEFF' + [header.join(','), ...rows].join('\r\n');
         const buf = Buffer.from(csv, 'utf8');
-        res.writeHead(200, {
-          ...SECURITY_HEADERS,
-          'Content-Type': 'text/csv; charset=utf-8',
+        return sendRawBufferCompressed(res, 200, buf, 'text/csv; charset=utf-8', req, {
           'Content-Disposition': `attachment; filename="eye-logo-progress-${stamp}.csv"`,
-          'Content-Length': buf.length,
-          'Cache-Control': 'no-store',
         });
-        return res.end(buf);
       }
       const payload = Buffer.from(JSON.stringify({
         exported_at: nowIso(),
@@ -2654,14 +2758,9 @@ const server = http.createServer(async (req, res) => {
         built_cells_count: builtCellMap.size,
         snapshots_count: longSnapshots.length,
       }, null, 2), 'utf8');
-      res.writeHead(200, {
-        ...SECURITY_HEADERS,
-        'Content-Type': 'application/json; charset=utf-8',
+      return sendRawBufferCompressed(res, 200, payload, 'application/json; charset=utf-8', req, {
         'Content-Disposition': `attachment; filename="eye-logo-backup-${stamp}.json"`,
-        'Content-Length': payload.length,
-        'Cache-Control': 'no-store',
       });
-      return res.end(payload);
     }
 
     if (method === 'GET' && pathname === '/api/map-snapshots') {
@@ -2685,8 +2784,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Invalid snapshot id' }, req);
       }
       const etag = `"snap-${snapId}"`;
-      if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, 'Cache-Control': 'public, max-age=86400' });
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'public, max-age=86400' });
         return res.end();
       }
       let gzBuf = mapSnapshotBlobCache.get(snapId);
@@ -2720,7 +2819,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, headers);
         return res.end(gzBuf);
       }
-      const rawBuf = gunzipSync(gzBuf);
+      const rawBuf = gunzipSync(gzBuf, { maxOutputLength: OVERVIEW_W * OVERVIEW_H + 1024 });
       headers['Content-Length'] = rawBuf.length;
       res.writeHead(200, headers);
       return res.end(rawBuf);
@@ -2765,7 +2864,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && pathname === '/api/tiles/index') {
       const etag = `"tidx-${SERVER_BOOT_ID}-${overviewVersion}-${totalBlocks1x1}-${mapTiles.size}"`;
-      if (req.headers['if-none-match'] === etag) {
+      if (etagMatches(req.headers['if-none-match'], etag)) {
         res.writeHead(304, {
           ...SECURITY_HEADERS,
           ...getCorsHeaders(req),
@@ -2802,28 +2901,30 @@ const server = http.createServer(async (req, res) => {
         return res.end();
       }
       const etag = `"overview-v${overviewVersion}"`;
-      if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, 'Cache-Control': 'no-cache' });
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-cache' });
         return res.end();
       }
+      const verAtStart = overviewVersion;
       const buf = rebuildWorldOverviewIfNeeded();
       const acceptEnc = String(req.headers['accept-encoding'] || '');
       const headers = withVaryHeader({
         ...SECURITY_HEADERS,
         ...getCorsHeaders(req),
         'Content-Type': 'application/octet-stream',
-        ETag: etag,
+        ETag: `"overview-v${verAtStart}"`,
         'X-Overview-Width': String(OVERVIEW_W),
         'X-Overview-Height': String(OVERVIEW_H),
-        'X-Overview-Version': String(overviewVersion),
+        'X-Overview-Version': String(verAtStart),
         'Cache-Control': 'no-cache',
       }, 'Accept-Encoding');
       if (acceptEnc.includes('gzip')) {
-        if (!overviewGzipCache) overviewGzipCache = gzipSync(buf, { level: TILE_GZIP_LEVEL });
+        const gz = overviewGzipCache || await ensureOverviewGzipAsync();
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
         headers['Content-Encoding'] = 'gzip';
-        headers['Content-Length'] = overviewGzipCache.length;
+        headers['Content-Length'] = gz.length;
         res.writeHead(200, headers);
-        return res.end(overviewGzipCache);
+        return res.end(gz);
       }
       const rawBuf = Buffer.from(buf);
       headers['Content-Length'] = rawBuf.length;
@@ -2864,6 +2965,12 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(204, { ...SECURITY_HEADERS, ...getCorsHeaders(req), 'Cache-Control': 'no-cache' });
         return res.end();
       }
+      const batchTagKey = foundTiles.map((t) => `${t.tx},${t.tz}:${t.version}`).join('|');
+      const batchEtag = `"tbatch-${createHash('sha1').update(batchTagKey).digest('hex').slice(0, 16)}"`;
+      if (etagMatches(req.headers['if-none-match'], batchEtag)) {
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: batchEtag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-cache' });
+        return res.end();
+      }
       const entryStride = 6 + TILE_BYTES;
       const out = Buffer.allocUnsafe(2 + foundTiles.length * entryStride);
       out.writeUInt16BE(foundTiles.length, 0);
@@ -2880,13 +2987,14 @@ const server = http.createServer(async (req, res) => {
         ...SECURITY_HEADERS,
         ...getCorsHeaders(req),
         'Content-Type': 'application/octet-stream',
+        ETag: batchEtag,
         'X-Tile-Format': 'r8',
         'X-Tile-Count': String(foundTiles.length),
         'Cache-Control': 'no-cache',
       }, 'Accept-Encoding');
       if (acceptEnc.includes('gzip')) {
         const gz = await gzipAsync(out, { level: TILE_GZIP_LEVEL });
-        if (res.destroyed || res.writableEnded) return;
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
         headers['Content-Encoding'] = 'gzip';
         headers['Content-Length'] = gz.length;
         res.writeHead(200, headers);
@@ -2909,9 +3017,11 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(204, { ...SECURITY_HEADERS, ...getCorsHeaders(req), 'Cache-Control': 'no-cache' });
         return res.end();
       }
-      const etag = `"tile-${tx}-${tz}-v${tile.version}"`;
-      if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, 'Cache-Control': 'no-cache' });
+      const tileVer = tile.version;
+      const tileBlocks = tile.blockCount;
+      const etag = `"tile-${tx}-${tz}-v${tileVer}"`;
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-cache' });
         return res.end();
       }
       const acceptEnc = String(req.headers['accept-encoding'] || '');
@@ -2921,16 +3031,21 @@ const server = http.createServer(async (req, res) => {
         'Content-Type': 'application/octet-stream',
         ETag: etag,
         'X-Tile-Format': 'r8',
-        'X-Tile-Version': String(tile.version),
-        'X-Tile-Blocks': String(tile.blockCount),
+        'X-Tile-Version': String(tileVer),
+        'X-Tile-Blocks': String(tileBlocks),
         'Cache-Control': 'no-cache',
       }, 'Accept-Encoding');
       if (acceptEnc.includes('gzip')) {
-        if (!tile.gzipCache) tile.gzipCache = gzipSync(tile.buf, { level: TILE_GZIP_LEVEL });
+        let gz = tile.gzipCache;
+        if (!gz) {
+          gz = await gzipAsync(Buffer.from(tile.buf), { level: TILE_GZIP_LEVEL });
+          if (tile.version === tileVer) tile.gzipCache = gz;
+        }
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
         headers['Content-Encoding'] = 'gzip';
-        headers['Content-Length'] = tile.gzipCache.length;
+        headers['Content-Length'] = gz.length;
         res.writeHead(200, headers);
-        return res.end(tile.gzipCache);
+        return res.end(gz);
       }
       const rawBuf = Buffer.from(tile.buf);
       headers['Content-Length'] = rawBuf.length;
@@ -2942,13 +3057,18 @@ const server = http.createServer(async (req, res) => {
       const sinceRaw = url.searchParams.get('since');
       const cellsPayload = getBuiltCellsPayload(sinceRaw);
       if (cellsPayload.cells_mode === 'full') {
+        const etag = `"cells-v${cellsVersion}"`;
+        if (etagMatches(req.headers['if-none-match'], etag)) {
+          res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-cache' });
+          return res.end();
+        }
         if (!cachedBuiltCellsFullResp || cachedBuiltCellsFullResp.version !== cellsVersion) {
           cachedBuiltCellsFullResp = await encodeJsonCachedAsync({
             cells: Array.from(builtCellMap.values()),
             ...cellsPayload,
           });
         }
-        return sendPreencoded(res, 200, cachedBuiltCellsFullResp, req);
+        return sendPreencoded(res, 200, cachedBuiltCellsFullResp, req, { ETag: etag, 'Cache-Control': 'no-cache' });
       }
       return sendJson(res, 200, cellsPayload, req);
     }
@@ -2960,8 +3080,17 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, buildReplayResponse(builderFilter, onlyTimed), req);
       }
       const cacheKey = `${builderFilter.toLowerCase()}\0${onlyTimed ? '1' : '0'}`;
+      const etag = `"replay-v${cellsVersion}-${createHash('sha1').update(cacheKey).digest('hex').slice(0, 12)}"`;
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, { ...SECURITY_HEADERS, ...getCorsHeaders(req), ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-cache' });
+        return res.end();
+      }
       let entry = replayEncodedCache.get(cacheKey);
-      if (!entry || entry.version !== cellsVersion) {
+      if (entry && entry.version === cellsVersion) {
+        replayEncodedCache.delete(cacheKey);
+        replayEncodedCache.set(cacheKey, entry);
+      } else {
+        if (replayEncodedCache.has(cacheKey)) replayEncodedCache.delete(cacheKey);
         if (replayEncodedCache.size >= REPLAY_CACHE_MAX) {
           const firstKey = replayEncodedCache.keys().next().value;
           if (firstKey !== undefined) replayEncodedCache.delete(firstKey);
@@ -2969,7 +3098,7 @@ const server = http.createServer(async (req, res) => {
         entry = await encodeJsonCachedAsync(buildReplayResponse(builderFilter, onlyTimed));
         replayEncodedCache.set(cacheKey, entry);
       }
-      return sendPreencoded(res, 200, entry, req);
+      return sendPreencoded(res, 200, entry, req, { ETag: etag, 'Cache-Control': 'no-cache' });
     }
 
     if (method === 'PATCH' && pathname.startsWith('/api/regions/')) {
@@ -3580,11 +3709,60 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      const peers = [];
+      const peerNowMs = Date.now();
+      for (const m of membersMap.values()) {
+        if (!m || !m.name || m.name.toLowerCase() === selfLower) continue;
+        if (m.status === 'offline') continue;
+        if (m.pos_x == null || m.pos_z == null) continue;
+        const lsMs = m.last_seen ? Date.parse(m.last_seen) : 0;
+        if (!lsMs || (peerNowMs - lsMs) > 45000) continue;
+        const t = m.telemetry && typeof m.telemetry.target === 'string' ? m.telemetry.target : null;
+        peers.push({
+          n: m.name,
+          x: m.pos_x,
+          y: m.pos_y ?? 319,
+          z: m.pos_z,
+          s: m.status || 'building',
+          r: m.current_region || '',
+          t,
+        });
+        if (peers.length >= 16) break;
+      }
+
+      const activeRegion = regionToUpdate || posRegionId || '';
+      const teamwork = botStatus === 'offline' ? null : (() => {
+        if (!activeRegion || !name) return null;
+        const reg = regionsMap.get(activeRegion);
+        if (!reg || !Number.isFinite(reg.min_x) || !Number.isFinite(reg.max_x) || !Number.isFinite(reg.min_z) || !Number.isFinite(reg.max_z)) return null;
+        const groupSet = new Set();
+        groupSet.add(selfLower);
+        for (const m of membersMap.values()) {
+          if (!m || !m.name) continue;
+          if (m.status === 'offline') continue;
+          if ((m.current_region || '') !== activeRegion) continue;
+          const lsMs = m.last_seen ? Date.parse(m.last_seen) : 0;
+          if (!lsMs || (peerNowMs - lsMs) > 45000) continue;
+          groupSet.add(m.name.toLowerCase());
+        }
+        const group = Array.from(groupSet).sort((a, b) => a.localeCompare(b));
+        if (group.length < 2) return null;
+        const idx = group.indexOf(selfLower);
+        if (idx < 0) return null;
+        const count = group.length;
+        const totalW = Math.max(1, reg.max_x - reg.min_x + 1);
+        const sMinX = reg.min_x + Math.floor((totalW * idx) / count);
+        const sMaxX = idx === count - 1 ? reg.max_x : reg.min_x + Math.floor((totalW * (idx + 1)) / count) - 1;
+        return { r: activeRegion, slot: idx + 1, count, min_x: sMinX, max_x: sMaxX, min_z: reg.min_z, max_z: reg.max_z };
+      })();
+
       return sendJson(res, 200, {
         ok: true,
         deduped: false,
         detected_region: regionToUpdate || posRegionId,
         region_progress: regionProgress,
+        peers,
+        teamwork,
         server_time: ts,
       }, req);
     }
@@ -3595,7 +3773,15 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: 'Endpoint not found' }, req);
   } catch (err) {
-    if (err instanceof SyntaxError || err?.message === 'Body too large' || err?.code === 'REQUEST_TIMEOUT' || err?.code === 'INVALID_GZIP') {
+    if (err?.code === 'REQUEST_ABORTED') return;
+    if (res.headersSent || res.destroyed || res.writableEnded) {
+      console.error('Server error after response started:', err?.message || err);
+      return;
+    }
+    if (err instanceof SyntaxError || err?.message === 'Body too large' || err?.code === 'REQUEST_TIMEOUT' || err?.code === 'INVALID_GZIP' || err?.code === 'UNSUPPORTED_ENCODING') {
+      if (err?.code === 'UNSUPPORTED_ENCODING') {
+        return sendJson(res, 415, { error: err.message }, req);
+      }
       if (err?.code === 'REQUEST_TIMEOUT') {
         const body = Buffer.from(JSON.stringify({ error: 'Request timeout' }), 'utf8');
         res.writeHead(408, {

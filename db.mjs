@@ -13,9 +13,14 @@ function isTransientPoolErr(err) {
   const msg = String(err?.message || err || '');
   return err?.code === '53300'
     || err?.code === '57P01'
+    || err?.code === '57P03'
+    || err?.code === '08000'
+    || err?.code === '08003'
+    || err?.code === '08006'
     || err?.code === 'ECONNRESET'
     || err?.code === 'ETIMEDOUT'
     || err?.code === 'EPIPE'
+    || err?.code === 'EAI_AGAIN'
     || msg.includes('EMAXCONNSESSION')
     || msg.includes('max clients reached')
     || msg.includes('remaining connection slots')
@@ -23,7 +28,8 @@ function isTransientPoolErr(err) {
     || msg.includes('Connection terminated unexpectedly')
     || msg.includes('Client has encountered a connection error')
     || msg.includes('ECONNRESET')
-    || msg.includes('ETIMEDOUT');
+    || msg.includes('ETIMEDOUT')
+    || msg.includes('EAI_AGAIN');
 }
 
 async function withDbRetry(fn, attempts = 5) {
@@ -300,7 +306,9 @@ export async function createDb({ dataDir }) {
             const pz = entry[1];
             if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
             const key = (px << 10) | pz;
-            const builtSeq = entry.length >= 3 && Number.isFinite(Number(entry[2])) ? Number(entry[2]) : null;
+            const builtSeq = entry.length >= 3 && entry[2] != null && entry[2] !== '' && Number.isFinite(Number(entry[2]))
+              ? Number(entry[2])
+              : null;
             const builtAt = entry.length >= 4 && entry[3] ? String(entry[3]) : null;
             const builder = entry.length >= 5 && entry[4] ? String(entry[4]).slice(0, 64) : '';
             placeholders.push(`($${++i}, $${++i}, $${++i}, $${++i}, $${++i}, $${++i})`);
@@ -677,7 +685,9 @@ export async function createDb({ dataDir }) {
           const px = entry[0];
           const pz = entry[1];
           if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
-          const builtSeq = entry.length >= 3 && Number.isFinite(Number(entry[2])) ? Number(entry[2]) : null;
+          const builtSeq = entry.length >= 3 && entry[2] != null && entry[2] !== '' && Number.isFinite(Number(entry[2]))
+            ? Number(entry[2])
+            : null;
           const builtAt = entry.length >= 4 && entry[3] ? String(entry[3]) : null;
           const builder = entry.length >= 5 && entry[4] ? String(entry[4]).slice(0, 64) : '';
           stmt.run((px << 10) | pz, px, pz, builtSeq, builtAt, builder);

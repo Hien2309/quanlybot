@@ -48,6 +48,7 @@ let historyRange = '10m';
 let historyStats = null;
 let historyStatsRange = '10m';
 let historySamples = [];
+let historySamplesRange = '';
 let historyFetchSeq = 0;
 const heatCells = [];
 let heatRafId = null;
@@ -89,6 +90,7 @@ let mapDragMoved = false;
 let tileIndex = {};
 const tileCache = new Map(); // "tx,tz" -> { tx, tz, version, buf, canvas, ctx, imgData, imgU32, lastUsed }
 const tileInFlight = new Set();
+let tileIndexFetchPromise = null;
 let tileSyncTimer = null;
 let totalBlocks1x1 = 0;
 let overviewBuf = null;
@@ -217,19 +219,6 @@ let modalBackdropMouseDownTarget = null;
 let reclampMapPan = null;
 let layoutResizeTimer = null;
 let replayAutoFallbackDone = false;
-let eraActive = false;
-let eraPlaying = false;
-let eraPlayTimer = null;
-let eraItems = [];
-let eraIndex = 0;
-let eraRequestSeq = 0;
-let eraLoadSeq = 0;
-let lastEraChipsSig = '';
-let eraMutationInFlight = false;
-const eraOverviewCache = new Map();
-let eraReplayCache = null;
-let eraReplayPromise = null;
-let eraActiveBuf = null;
 
 const gridNodeMap = new Map();
 const markerNodeMap = new Map();
@@ -534,6 +523,7 @@ function trackEventMeta(msg, allowReset = false, applyCellsVersion = false) {
       lastEventId = 0;
       lastCellsVersion = 0;
       tileIndex = {};
+      for (const ent of tileCache.values()) ent.version = 0;
       overviewVersion = 0;
       overviewStale = true;
       scheduleReload(120, true);
@@ -811,7 +801,15 @@ function hydrateFromCache() {
     if (!raw) return;
     const cached = JSON.parse(raw);
     if (cached && Array.isArray(cached.regions) && cached.regions.length > 0) {
-      state = { ...cached, strangers: [], waypoints: Array.isArray(cached.waypoints) ? cached.waypoints : [] };
+      state = {
+        regions: cached.regions,
+        members: Array.isArray(cached.members) ? cached.members : [],
+        logs: Array.isArray(cached.logs) ? cached.logs : [],
+        summary: cached.summary && typeof cached.summary === 'object' ? cached.summary : {},
+        strangers: [],
+        waypoints: Array.isArray(cached.waypoints) ? cached.waypoints : [],
+        supplies: [],
+      };
       mergeSpeedHistory(cached.speed_history);
       builtCanvasDirty = true;
       renderAll();
@@ -1227,6 +1225,7 @@ async function fetchHistory(range = historyRange) {
     const data = await api(`/api/history?range=${encodeURIComponent(range)}`);
     if (seq !== historyFetchSeq) return;
     historySamples = Array.isArray(data.samples) ? data.samples : [];
+    historySamplesRange = data.range || range;
     historyStats = data.stats || null;
     historyStatsRange = data.range || range;
     if (Array.isArray(data.speed_history) && data.speed_history.length > 0) {
@@ -1236,11 +1235,17 @@ async function fetchHistory(range = historyRange) {
   } catch {}
 }
 
+function getActiveHistorySamples() {
+  if (historyRange === '10m' && speedHistory.length > 0) return speedHistory;
+  if (historySamplesRange === historyRange && historySamples.length > 0) return historySamples;
+  return historyRange === '10m' ? speedHistory : [];
+}
+
 function renderHistoryChart() {
   const canvas = el('historyChart');
   const statsBox = el('historyStats');
   if (!canvas) return;
-  const samples = (historyRange === '10m' && speedHistory.length > 0) ? speedHistory : (historySamples.length > 0 ? historySamples : speedHistory);
+  const samples = getActiveHistorySamples();
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const cssW = canvas.clientWidth || 340;
   const cssH = canvas.clientHeight || 112;
@@ -1812,6 +1817,43 @@ function playBeep(kind = 'warn') {
   } catch {}
 }
 
+function computeClientTeamSectors() {
+  const byBot = new Map();
+  const regions = [];
+  const groups = new Map();
+  for (const m of state.members) {
+    if (!m || !m.name || !isBotOnline(m) || !m.current_region) continue;
+    let list = groups.get(m.current_region);
+    if (!list) {
+      list = [];
+      groups.set(m.current_region, list);
+    }
+    list.push(m);
+  }
+  for (const [regionId, list] of groups.entries()) {
+    if (list.length < 2) continue;
+    const reg = state.regions.find((x) => x.id === regionId);
+    if (!reg || !Number.isFinite(reg.min_x) || !Number.isFinite(reg.max_x) || !Number.isFinite(reg.min_z) || !Number.isFinite(reg.max_z)) continue;
+    const unique = new Map();
+    for (const m of list) unique.set(m.name.toLowerCase(), m);
+    if (unique.size < 2) continue;
+    const sortedKeys = Array.from(unique.keys()).sort((a, b) => a.localeCompare(b));
+    const count = sortedKeys.length;
+    const totalW = Math.max(1, reg.max_x - reg.min_x + 1);
+    const slices = [];
+    for (let idx = 0; idx < count; idx++) {
+      const m = unique.get(sortedKeys[idx]);
+      const sMinX = reg.min_x + Math.floor((totalW * idx) / count);
+      const sMaxX = idx === count - 1 ? reg.max_x : reg.min_x + Math.floor((totalW * (idx + 1)) / count) - 1;
+      const sector = { region: regionId, slot: idx + 1, count, min_x: sMinX, max_x: sMaxX, min_z: reg.min_z, max_z: reg.max_z };
+      byBot.set(m.name, sector);
+      slices.push(sector);
+    }
+    regions.push({ reg, slices });
+  }
+  return { byBot, regions };
+}
+
 function renderTrailCanvas() {
   const canvas = el('trailCanvas');
   if (!canvas || trailHidden) return;
@@ -1819,6 +1861,26 @@ function renderTrailCanvas() {
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
+
+  const teamSectors = computeClientTeamSectors();
+  if (teamSectors.regions.length > 0) {
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = 'rgba(167, 139, 250, 0.55)';
+    ctx.lineWidth = 1.2;
+    for (const { reg, slices } of teamSectors.regions) {
+      const rz0 = ((reg.min_z - MAP_MIN_Z) / MAP_H) * h;
+      const rz1 = ((reg.max_z - MAP_MIN_Z) / MAP_H) * h;
+      for (let i = 1; i < slices.length; i++) {
+        const sx = ((slices[i].min_x - MAP_MIN_X) / MAP_W) * w;
+        ctx.beginPath();
+        ctx.moveTo(sx, rz0);
+        ctx.lineTo(sx, rz1);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
 
   const liveNames = new Set();
   for (const m of state.members) {
@@ -1868,6 +1930,11 @@ function renderTrailCanvas() {
           ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
           ctx.lineWidth = 1.4;
           ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.arc(tx, tz, 2.2, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.95)';
+          ctx.fill();
           ctx.restore();
         }
       }
@@ -2193,6 +2260,7 @@ function layoutBotLabels() {
 function renderMarkers() {
   const layer = el('markersLayer');
   if (!layer) return;
+  const { byBot: teamSectors } = computeClientTeamSectors();
   const seenNames = new Set();
 
   for (const m of state.members) {
@@ -2207,7 +2275,8 @@ function renderMarkers() {
     const edgeCls = `${leftPct > 72 ? ' label-left' : ''}${topPct > 86 ? ' label-top' : ''}`;
     const nextClass = `bot-marker${stateCls}${edgeCls}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
     const posStr = `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}`;
-    const titleStr = `${m.name} | ${posStr} | Khu: ${m.current_region || '-'} | Tổng build: ${fmt(m.total_built)} block | Lần cuối: ${formatLastSeen(m.last_seen)}`;
+    const sec = teamSectors.get(m.name);
+    const titleStr = `${m.name} | ${posStr} | Khu: ${m.current_region || '-'}${sec ? ` | Phân vùng ${sec.slot}/${sec.count}` : ''} | Tổng build: ${fmt(m.total_built)} block | Lần cuối: ${formatLastSeen(m.last_seen)}`;
     const labelStr = `${m.name}`;
 
     let dot = markerNodeMap.get(m.name);
@@ -2347,13 +2416,14 @@ function renderInspector() {
   const regionBpm = Math.round(regionOnlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0));
   const activeBots = regionOnlineBots.map((m) => esc(m.name));
   const regionLogs = (state.logs || []).filter((l) => l.region_id === r.id).slice(0, 3);
-  const sig = JSON.stringify([r.id, r.status, r.placed_blocks, r.total_blocks, r.assignee, r.updated_at, r.note, activeBots, regionBpm, regionLogs.map((l) => [l.id, l.created_at])]);
+  const updatedLabel = formatLastSeen(r.updated_at);
+  const sig = JSON.stringify([r.id, r.status, r.placed_blocks, r.total_blocks, r.assignee, updatedLabel, r.note, activeBots, regionBpm, regionLogs.map((l) => [l.id, l.created_at])]);
   if (sig !== lastInspSig) {
     lastInspSig = sig;
     el('inspCoords').innerHTML = `
       <div><strong>Tọa độ góc (Y=${r.y}):</strong> X [${r.min_x} → ${r.max_x}] | Z [${r.min_z} → ${r.max_z}]</div>
       <div><strong>Tâm khu:</strong> X: ${r.center_x}, Y: ${r.y}, Z: ${r.center_z} <span class="item-sub">(Nether ${Math.round(r.center_x / 8)}, ${Math.round(r.center_z / 8)})</span></div>
-      <div class="region-meta-row"><span>Phụ trách: <strong>${esc(r.assignee || 'Chưa gán')}</strong></span><span>Cập nhật: ${esc(formatLastSeen(r.updated_at))}</span></div>
+      <div class="region-meta-row"><span>Phụ trách: <strong>${esc(r.assignee || 'Chưa gán')}</strong></span><span>Cập nhật: ${esc(updatedLabel)}</span></div>
     `;
 
     const obsBoxes = Math.ceil(r.obsidian / 1728);
@@ -2506,11 +2576,14 @@ function renderMembers() {
   const emptyEl = list.querySelector('.empty-state');
   if (emptyEl) emptyEl.remove();
 
+  const { byBot: teamSectors } = computeClientTeamSectors();
   const keptNames = new Set();
   sorted.forEach((m, idx) => {
     keptNames.add(m.name);
     const t = getTele(m);
     const online = isBotOnline(m);
+    const sec = teamSectors.get(m.name);
+    const secSig = sec ? `${sec.slot}/${sec.count}` : '';
     const posText = m.pos_x != null ? `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}` : 'Chưa có tọa độ';
     const isConfirmingDel = pendingDeleteId === Number(m.id);
     const isFocused = m.name === focusedBotName;
@@ -2520,7 +2593,7 @@ function renderMembers() {
     const lastTs = m.last_seen ? Date.parse(m.last_seen) : NaN;
     const staleSec = Number.isNaN(lastTs) ? 0 : Math.max(0, Math.floor((Date.now() - lastTs) / 1000));
     const delayedBucket = (online && staleSec >= Math.floor(BOT_DELAYED_MS / 1000)) ? Math.floor(staleSec / 5) : 0;
-    const sig = JSON.stringify([idx, m.id, online, delayedBucket, statusLabel, posText, m.current_region, m.total_built, seenLabel, t, isConfirmingDel, isFocused, isFollowing]);
+    const sig = JSON.stringify([idx, m.id, online, delayedBucket, statusLabel, posText, m.current_region, secSig, m.total_built, seenLabel, t, isConfirmingDel, isFocused, isFollowing]);
 
     let card = memberNodeMap.get(m.name);
     if (!card) {
@@ -2539,6 +2612,7 @@ function renderMembers() {
     if (memberSigMap.get(m.name) !== sig) {
       const chips = [];
       chips.push(`<span class="stat-chip">Tổng: ${fmt(m.total_built)}</span>`);
+      if (sec) chips.push(`<span class="stat-chip" title="Web tự chia vùng chống trùng block với đồng đội">Phân vùng ${sec.slot}/${sec.count}</span>`);
       if (t.bpm > 0) chips.push(`<span class="stat-chip">${fmt(t.bpm)} b/phút</span>`);
       if (t.session_placed !== undefined) chips.push(`<span class="stat-chip">Phiên: ${fmt(t.session_placed)}</span>`);
       if (t.hp !== undefined) {
@@ -2659,8 +2733,9 @@ function renderRegionsBreakdown() {
     const activeBots = state.members.filter((m) => m.current_region === r.id && isBotOnline(m));
     const regBpm = Math.round(activeBots.reduce((acc, m) => acc + getTele(m).bpm, 0));
     const etaTxt = regBpm > 0 && rem > 0 ? ` • ETA ${formatDurationMinutes(rem / regBpm)}` : '';
+    const updatedLabel = formatLastSeen(r.updated_at);
     const isSel = r.id === selectedId;
-    const sig = JSON.stringify([idx, r.status, r.placed_blocks, r.total_blocks, r.assignee, r.updated_at, activeBots.map((m) => m.name), regBpm, isSel]);
+    const sig = JSON.stringify([idx, r.status, r.placed_blocks, r.total_blocks, r.assignee, updatedLabel, activeBots.map((m) => m.name), regBpm, isSel]);
 
     let row = regionRowMap.get(r.id);
     if (!row) {
@@ -2695,7 +2770,7 @@ function renderRegionsBreakdown() {
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
         <div class="region-meta-row mono">
           <span>Còn ${fmt(remBoxes)} box (<span class="obs-text">${obsBoxRem}O</span>/<span class="cry-text">${cryBoxRem}C</span>)${etaTxt}</span>
-          <span>${activeBots.length > 0 ? `<span class="region-bot-dot"></span>${esc(activeBots.map((b) => b.name).join(', '))}` : esc(r.assignee || formatLastSeen(r.updated_at))}</span>
+          <span>${activeBots.length > 0 ? `<span class="region-bot-dot"></span>${esc(activeBots.map((b) => b.name).join(', '))}` : esc(r.assignee || updatedLabel)}</span>
         </div>
       `;
       regionRowSigMap.set(r.id, sig);
@@ -3005,8 +3080,10 @@ async function runPollCycle() {
           trackEventMeta(delta, false, false);
         }
       }
-      if (detail1x1Enabled && !replayActive && (pollCycleCount % 2 === 1)) {
+      if (detail1x1Enabled && !replayActive && !document.hidden && (pollCycleCount % 2 === 1)) {
         fetchTileIndex();
+      } else if (detail1x1Enabled && document.hidden) {
+        overviewStale = true;
       }
     }
   } catch {}
@@ -3070,10 +3147,12 @@ function connectSSE(isProbe = false) {
     hadSseDisconnect = false;
     updateLiveBadge();
     if (needCatchup) {
-      if (lastEventId === 0 || state.regions.length === 0) {
+      if ((lastEventId === 0 || state.regions.length === 0) && !reloadInFlight) {
         loadState(true).catch(() => {});
       }
-      fetchTileIndex();
+      if (!document.hidden && detail1x1Enabled && !tileIndexFetchPromise) {
+        fetchTileIndex();
+      }
     }
   };
 
@@ -3122,14 +3201,15 @@ function connectSSE(isProbe = false) {
     if (msg.type === 'speed') {
       if (msg.sample) pushSpeedSample(msg.sample);
       if (msg.summary) state.summary = msg.summary;
-      renderSummary();
-      if (activeTab === 'analytics') renderHistoryChart();
+      if (!document.hidden) {
+        renderSummary();
+        if (activeTab === 'analytics') renderHistoryChart();
+      }
       updateLiveBadge();
       return;
     }
     if (msg.type === 'sync') {
       if (msg.reason === 'snapshots') {
-        if (eraActive) loadEraData(true).catch(() => {});
         return;
       }
       if (msg.reason === 'waypoint' && Array.isArray(msg.waypoints)) {
@@ -3220,11 +3300,17 @@ window.addEventListener('online', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || isOffline) return;
+  scheduleRender('live');
   if (detail1x1Enabled && !replayActive) {
     if (mapZoom >= DETAIL_ZOOM_THRESHOLD) {
       scheduleTileSync();
     } else if (overviewStale) {
-      scheduleOverviewRefresh(300);
+      if (overviewRefreshTimer) {
+        clearTimeout(overviewRefreshTimer);
+        overviewRefreshTimer = null;
+      }
+      if (Object.keys(tileIndex).length === 0) fetchTileIndex();
+      else fetchWorldOverview(0);
     }
   }
   if (usingPolling) {
@@ -3318,14 +3404,6 @@ function getLoadedBlockCodeAtWorld(wx, wz) {
   const rx = Math.floor(wx) - MAP_MIN_X;
   const rz = Math.floor(wz) - MAP_MIN_Z;
   if (rx < 0 || rx >= MAP_W || rz < 0 || rz >= MAP_H) return -1;
-  if (eraActive && isViewingHistoricalEra() && eraActiveBuf) {
-    const ox = rx >> 2;
-    const oz = rz >> 2;
-    if (ox >= 0 && ox < OVERVIEW_W && oz >= 0 && oz < OVERVIEW_H) {
-      return eraActiveBuf[oz * OVERVIEW_W + ox];
-    }
-    return -1;
-  }
   const tx = rx >> 8;
   const tz = rz >> 8;
   const entry = tileCache.get(`${tx},${tz}`);
@@ -3392,7 +3470,7 @@ function patchOverviewFromTile(tx, tz, buf) {
   const cellH = Math.min(64, OVERVIEW_H - ozBase);
   if (cellW <= 0 || cellH <= 0) return;
 
-  const surf = (eraActive && isViewingHistoricalEra()) ? null : ensureOverviewSurface();
+  const surf = ensureOverviewSurface();
   const dst32 = surf ? surf.u32 : null;
   const freq = overviewFreqScratch;
   const touched = overviewTouchedScratch;
@@ -3539,9 +3617,7 @@ async function fetchWorldOverview(expectedVersion = 0) {
       overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
       overviewFailCount = 0;
       fetchedOk = true;
-      if (!(eraActive && isViewingHistoricalEra())) {
-        renderWorldOverviewCanvas(overviewBuf);
-      }
+      renderWorldOverviewCanvas(overviewBuf);
       syncVisibleTiles();
     } catch {
       overviewStale = true;
@@ -3552,7 +3628,7 @@ async function fetchWorldOverview(expectedVersion = 0) {
     } finally {
       overviewInFlight = false;
       overviewFetchPromise = null;
-      if (fetchedOk && overviewStale && detail1x1Enabled && !replayActive && !(eraActive && isViewingHistoricalEra()) && mapZoom < DETAIL_ZOOM_THRESHOLD && !overviewRefreshTimer) {
+      if (fetchedOk && overviewStale && detail1x1Enabled && !replayActive && mapZoom < DETAIL_ZOOM_THRESHOLD && !overviewRefreshTimer) {
         scheduleOverviewRefresh(OVERVIEW_LIVE_THROTTLE_MS);
       }
     }
@@ -3627,6 +3703,7 @@ async function fetchTilesBatch(items) {
   try {
     const resp = await fetchWithTimeout(`/api/tiles/batch?keys=${keysParam}`, { cache: 'no-cache' }, 18000);
     if (resp.status === 204) {
+      tileRetryFailCount = 0;
       for (const it of batch) {
         const curMeta = tileIndex[it.key];
         if (curMeta && curMeta.v <= it.v && !tileCache.has(it.key)) {
@@ -3711,22 +3788,32 @@ async function fetchTilesBatch(items) {
 }
 
 async function fetchTileIndex() {
-  try {
-    const data = await api('/api/tiles/index', { timeoutMs: 8000 });
-    if (data && data.tiles && typeof data.tiles === 'object') {
-      tileIndex = data.tiles;
-      totalBlocks1x1 = Number(data.total_blocks_1x1 || 0);
-      const ov = Number(data.overview_version || 0);
-      if (totalBlocks1x1 > 0 && (!overviewBuf || ov > overviewVersion)) {
-        if (overviewBuf && mapZoom >= DETAIL_ZOOM_THRESHOLD) {
-          overviewStale = true;
-        } else {
-          fetchWorldOverview(ov);
+  if (!detail1x1Enabled || document.hidden) {
+    overviewStale = true;
+    return;
+  }
+  if (tileIndexFetchPromise) return tileIndexFetchPromise;
+  tileIndexFetchPromise = (async () => {
+    try {
+      const data = await api('/api/tiles/index', { timeoutMs: 8000 });
+      if (data && data.tiles && typeof data.tiles === 'object') {
+        tileIndex = data.tiles;
+        totalBlocks1x1 = Number(data.total_blocks_1x1 || 0);
+        const ov = Number(data.overview_version || 0);
+        if (totalBlocks1x1 > 0 && (!overviewBuf || ov > overviewVersion)) {
+          if (overviewBuf && (mapZoom >= DETAIL_ZOOM_THRESHOLD || document.hidden)) {
+            overviewStale = true;
+          } else if (!document.hidden && detail1x1Enabled) {
+            fetchWorldOverview(ov);
+          }
         }
+        syncVisibleTiles();
       }
-      syncVisibleTiles();
+    } catch {} finally {
+      tileIndexFetchPromise = null;
     }
-  } catch {}
+  })();
+  return tileIndexFetchPromise;
 }
 
 function applyLiveTileVersions(tileVersions) {
@@ -3823,28 +3910,25 @@ function scheduleTileSync() {
 }
 
 function syncVisibleTiles() {
-  const historicalEra = eraActive && isViewingHistoricalEra();
   const overviewCanvas = el('worldOverviewCanvas');
-  const overviewShown = detail1x1Enabled && !replayActive && (overviewBuf !== null || historicalEra);
+  const overviewShown = detail1x1Enabled && !replayActive && overviewBuf !== null;
   if (overviewCanvas) {
     overviewCanvas.classList.toggle('hidden-layer', !overviewShown);
   }
   const builtEl = el('builtCanvas');
   if (builtEl) {
     builtEl.classList.toggle('world-map-underlay', overviewShown);
-    builtEl.classList.toggle('era-historical-hide', historicalEra);
   }
   const layer = el('tilesLayer');
   const stage = el('mapStage');
   if (!layer || !stage) return;
-  stage.classList.toggle('era-historical', historicalEra);
-  const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive && !historicalEra;
+  const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive;
   const transitionedFromDetail = wasDetailZoom && !active;
   wasDetailZoom = active;
   layer.classList.toggle('hidden-layer', !active);
   renderBlockGrid();
   if (!active) {
-    if (detail1x1Enabled && !replayActive && (!historicalEra || overviewBuf === null) && overviewStale) {
+    if (detail1x1Enabled && !replayActive && !document.hidden && overviewStale) {
       if (transitionedFromDetail) {
         if (overviewRefreshTimer) {
           clearTimeout(overviewRefreshTimer);
@@ -3896,6 +3980,21 @@ function syncVisibleTiles() {
   }
 }
 
+function getStageContentRect(stage) {
+  const sr = stage.getBoundingClientRect();
+  const cs = getComputedStyle(stage);
+  const bl = parseFloat(cs.borderLeftWidth) || 0;
+  const br = parseFloat(cs.borderRightWidth) || 0;
+  const bt = parseFloat(cs.borderTopWidth) || 0;
+  const bb = parseFloat(cs.borderBottomWidth) || 0;
+  return {
+    left: sr.left + bl,
+    top: sr.top + bt,
+    width: Math.max(0, sr.width - bl - br),
+    height: Math.max(0, sr.height - bt - bb),
+  };
+}
+
 function renderBlockGrid() {
   const canvas = el('blockGridCanvas');
   const stage = el('mapStage');
@@ -3907,11 +4006,13 @@ function renderBlockGrid() {
     return;
   }
   canvas.classList.remove('hidden-layer');
-  const w = Math.max(1, stage.clientWidth);
-  const h = Math.max(1, stage.clientHeight);
+  const cr = getStageContentRect(stage);
+  const w = Math.max(1, cr.width || stage.clientWidth);
+  const h = Math.max(1, cr.height || stage.clientHeight);
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const tw = Math.round(w * dpr);
-  const th = Math.round(h * dpr);
+  const snap = dpr <= 1 ? (v) => Math.round(v) + 0.5 : (v) => v;
+  const tw = Math.max(1, Math.round(w * dpr));
+  const th = Math.max(1, Math.round(h * dpr));
   if (canvas.width !== tw || canvas.height !== th) {
     canvas.width = tw;
     canvas.height = th;
@@ -3934,14 +4035,14 @@ function renderBlockGrid() {
     const sx0 = Math.max(MAP_MIN_X, Math.floor(wx0));
     const sx1 = Math.min(MAP_MIN_X + MAP_W, Math.ceil(wx1));
     for (let wx = sx0; wx <= sx1; wx++) {
-      const x = (wx - MAP_MIN_X) * pxPerBlockX + mapPanX;
+      const x = snap((wx - MAP_MIN_X) * pxPerBlockX + mapPanX);
       ctx.moveTo(x, 0);
       ctx.lineTo(x, h);
     }
     const sz0 = Math.max(MAP_MIN_Z, Math.floor(wz0));
     const sz1 = Math.min(MAP_MIN_Z + MAP_H, Math.ceil(wz1));
     for (let wz = sz0; wz <= sz1; wz++) {
-      const y = (wz - MAP_MIN_Z) * pxPerBlockZ + mapPanY;
+      const y = snap((wz - MAP_MIN_Z) * pxPerBlockZ + mapPanY);
       ctx.moveTo(0, y);
       ctx.lineTo(w, y);
     }
@@ -3954,14 +4055,14 @@ function renderBlockGrid() {
   const cx0 = Math.max(MAP_MIN_X, Math.floor(wx0 / 16) * 16);
   const cx1 = Math.min(MAP_MIN_X + MAP_W, Math.ceil(wx1 / 16) * 16);
   for (let wx = cx0; wx <= cx1; wx += 16) {
-    const x = (wx - MAP_MIN_X) * pxPerBlockX + mapPanX;
+    const x = snap((wx - MAP_MIN_X) * pxPerBlockX + mapPanX);
     ctx.moveTo(x, 0);
     ctx.lineTo(x, h);
   }
   const cz0 = Math.max(MAP_MIN_Z, Math.floor(wz0 / 16) * 16);
   const cz1 = Math.min(MAP_MIN_Z + MAP_H, Math.ceil(wz1 / 16) * 16);
   for (let wz = cz0; wz <= cz1; wz += 16) {
-    const y = (wz - MAP_MIN_Z) * pxPerBlockZ + mapPanY;
+    const y = snap((wz - MAP_MIN_Z) * pxPerBlockZ + mapPanY);
     ctx.moveTo(0, y);
     ctx.lineTo(w, y);
   }
@@ -3979,8 +4080,10 @@ function setupMapInteractions() {
   if (!stage || !viewport) return;
 
   function clampPan() {
-    const sw = stage.clientWidth;
-    const sh = stage.clientHeight;
+    const cr = getStageContentRect(stage);
+    const sw = cr.width || stage.clientWidth;
+    const sh = cr.height || stage.clientHeight;
+    if (sw <= 0 || sh <= 0) return;
     const minX = sw - sw * mapZoom;
     const minY = sh - sh * mapZoom;
     mapPanX = Math.min(0, Math.max(minX, mapPanX));
@@ -3991,16 +4094,16 @@ function setupMapInteractions() {
   const zoomOutBtn = el('zoomOutBtn');
   const crispLayers = [el('gridOverlay'), el('waypointsLayer'), el('markersLayer')];
   let rafPending = false;
+  let lastLayoutZoom = mapZoom;
   function applyTransform() {
     clampPan();
     if (rafPending) return;
     rafPending = true;
     requestAnimationFrame(() => {
       rafPending = false;
-      const sr = stage.getBoundingClientRect();
-      const cs = getComputedStyle(stage);
-      const sw = sr.width - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
-      const sh = sr.height - (parseFloat(cs.borderTopWidth) || 0) - (parseFloat(cs.borderBottomWidth) || 0);
+      const cr = getStageContentRect(stage);
+      const sw = cr.width;
+      const sh = cr.height;
       viewport.style.transform = `translate3d(${mapPanX}px, ${mapPanY}px, 0) scale(${mapZoom})`;
       viewport.style.setProperty('--zoom', String(mapZoom));
       viewport.style.setProperty('--inv-zoom', String(Math.max(0.03125, 1 / mapZoom)));
@@ -4016,14 +4119,17 @@ function setupMapInteractions() {
       if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
       if (zoomInBtn) zoomInBtn.disabled = mapZoom >= MAX_MAP_ZOOM - 0.001;
       if (zoomOutBtn) zoomOutBtn.disabled = mapZoom <= 1.001;
-      layoutBotLabels();
+      if (Math.abs(mapZoom - lastLayoutZoom) > 1e-4) {
+        lastLayoutZoom = mapZoom;
+        layoutBotLabels();
+      }
       renderBlockGrid();
       scheduleTileSync();
     });
   }
 
   function zoomAt(nextZoom, clientX, clientY) {
-    const rect = stage.getBoundingClientRect();
+    const rect = getStageContentRect(stage);
     const ox = clientX - rect.left;
     const oy = clientY - rect.top;
     const clamped = Math.max(1, Math.min(MAX_MAP_ZOOM, nextZoom));
@@ -4037,7 +4143,8 @@ function setupMapInteractions() {
 
   function updateHudAt(clientX, clientY) {
     if (!hud) return;
-    const rect = stage.getBoundingClientRect();
+    const rect = getStageContentRect(stage);
+    if (rect.width <= 0 || rect.height <= 0) return;
     const u = (clientX - rect.left - mapPanX) / (rect.width * mapZoom);
     const v = (clientY - rect.top - mapPanY) / (rect.height * mapZoom);
     if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
@@ -4051,8 +4158,7 @@ function setupMapInteractions() {
       const bCode = detail1x1Enabled ? getLoadedBlockCodeAtWorld(wx, wz) : -1;
       const bLabel = getBlockLabelFromCode(bCode);
       const extra = reg ? ` (${regPct}% • ${STATUS_LABEL[reg.status] || reg.status})` : '';
-      const eraPrefix = (eraActive && isViewingHistoricalEra() && eraItems[eraIndex]) ? `[Thời kỳ: ${eraItems[eraIndex].label}] ` : '';
-      hud.textContent = `${eraPrefix}X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
+      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
     }
   }
 
@@ -4073,9 +4179,11 @@ function setupMapInteractions() {
   });
 
   function clientToWorld(clientX, clientY) {
-    const rect = stage.getBoundingClientRect();
-    const u = Math.max(0, Math.min(1, (clientX - rect.left - mapPanX) / (rect.width * mapZoom)));
-    const v = Math.max(0, Math.min(1, (clientY - rect.top - mapPanY) / (rect.height * mapZoom)));
+    const rect = getStageContentRect(stage);
+    const w = Math.max(1, rect.width);
+    const h = Math.max(1, rect.height);
+    const u = Math.max(0, Math.min(1, (clientX - rect.left - mapPanX) / (w * mapZoom)));
+    const v = Math.max(0, Math.min(1, (clientY - rect.top - mapPanY) / (h * mapZoom)));
     return {
       x: Math.round(MAP_MIN_X + u * MAP_W),
       z: Math.round(MAP_MIN_Z + v * MAP_H),
@@ -4233,7 +4341,7 @@ function setupMapInteractions() {
   });
 
   focusMapOnPos = (wx, wz, targetZoom = 2.6) => {
-    const rect = stage.getBoundingClientRect();
+    const rect = getStageContentRect(stage);
     if (!rect.width || !rect.height) return;
     const u = Math.min(1, Math.max(0, (wx - MAP_MIN_X) / MAP_W));
     const v = Math.min(1, Math.max(0, (wz - MAP_MIN_Z) / MAP_H));
@@ -4276,7 +4384,7 @@ function setupMapInteractions() {
   if (canvas && tip) {
     const wrap = el('historyWrap') || canvas.parentElement || canvas;
     canvas.addEventListener('mousemove', (e) => {
-      const samples = (historyRange === '10m' && speedHistory.length > 0) ? speedHistory : (historySamples.length > 0 ? historySamples : speedHistory);
+      const samples = getActiveHistorySamples();
       if (samples.length === 0) return;
       const rect = canvas.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 16)));
@@ -4438,7 +4546,7 @@ async function fetchTilesForExport(items, onProgress) {
       let gotBatch = false;
       try {
         const keysParam = batch.map((it) => `${it.tx},${it.tz}`).join(';');
-        const resp = await fetch(`/api/tiles/batch?keys=${keysParam}`, { cache: 'no-cache' });
+        const resp = await fetchWithTimeout(`/api/tiles/batch?keys=${keysParam}`, { cache: 'no-cache' }, 20000);
         if (resp.status === 200) {
           const arr = await resp.arrayBuffer();
           const view = new DataView(arr);
@@ -4467,7 +4575,7 @@ async function fetchTilesForExport(items, onProgress) {
       if (!gotBatch) {
         for (const it of batch) {
           try {
-            const resp = await fetch(`/api/tiles/${it.tx}/${it.tz}?v=${it.v}`, { cache: 'no-cache' });
+            const resp = await fetchWithTimeout(`/api/tiles/${it.tx}/${it.tz}?v=${it.v}`, { cache: 'no-cache' }, 15000);
             if (resp.status === 200) {
               const arr = await resp.arrayBuffer();
               if (arr.byteLength === TILE_BYTES) {
@@ -4486,7 +4594,7 @@ async function fetchTilesForExport(items, onProgress) {
 }
 
 function setExportButtonsBusy(busy) {
-  ['exportPng1x1Btn', 'exportPngViewBtn', 'eraExportPngBtn', 'exportPngStartBtn', 'exportPngCloseBtn'].forEach((id) => {
+  ['exportPng1x1Btn', 'exportPngViewBtn', 'exportPngStartBtn', 'exportPngCloseBtn'].forEach((id) => {
     const b = el(id);
     if (b) b.disabled = busy;
   });
@@ -4496,8 +4604,12 @@ function setExportProgress(visible, pct = 0, text = '') {
   const wrap = el('exportPngProgressWrap');
   const bar = el('exportPngProgressBar');
   const label = el('exportPngProgressText');
+  const clamped = Math.max(0, Math.min(100, pct));
   if (wrap) wrap.classList.toggle('hidden', !visible);
-  if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
+  if (bar) {
+    bar.style.width = `${clamped.toFixed(1)}%`;
+    bar.setAttribute('aria-valuenow', String(Math.round(clamped)));
+  }
   if (label && text) label.textContent = text;
 }
 
@@ -4515,24 +4627,11 @@ function resolveSafeExportScale(baseW, baseH, requestedScale) {
 }
 
 function computeExportCrop(scope) {
-  const curEra = (eraActive && isViewingHistoricalEra()) ? eraItems[eraIndex] : null;
-  if (scope === 'era' && curEra && curEra.type === 'snapshot') {
-    return {
-      scope: 'era',
-      source: 'overview',
-      eraItem: curEra,
-      rx0: 0,
-      rz0: 0,
-      rx1: OVERVIEW_W - 1,
-      rz1: OVERVIEW_H - 1,
-      w: OVERVIEW_W,
-      h: OVERVIEW_H,
-    };
-  }
   if (scope === 'view') {
     const stage = el('mapStage');
-    const sw = stage?.clientWidth || 1;
-    const sh = stage?.clientHeight || 1;
+    const cr = stage ? getStageContentRect(stage) : { width: 1, height: 1 };
+    const sw = cr.width || stage?.clientWidth || 1;
+    const sh = cr.height || stage?.clientHeight || 1;
     const u0 = Math.max(0, -mapPanX / (sw * mapZoom));
     const v0 = Math.max(0, -mapPanY / (sh * mapZoom));
     const u1 = Math.min(1, (sw - mapPanX) / (sw * mapZoom));
@@ -4544,7 +4643,6 @@ function computeExportCrop(scope) {
     return {
       scope: 'view',
       source: 'tiles',
-      eraItem: null,
       rx0,
       rz0,
       rx1,
@@ -4554,9 +4652,8 @@ function computeExportCrop(scope) {
     };
   }
   return {
-    scope: scope === 'era' && curEra && curEra.type === 'day' ? 'era' : 'full',
+    scope: 'full',
     source: 'tiles',
-    eraItem: scope === 'era' && curEra && curEra.type === 'day' ? curEra : null,
     rx0: 0,
     rz0: 0,
     rx1: MAP_W - 1,
@@ -4570,15 +4667,6 @@ function updateExportModalInfo() {
   const info = el('exportPngInfo');
   const scopeSel = el('exportPngScope');
   const scaleSel = el('exportPngScale');
-  const eraOpt = el('exportScopeEraOpt');
-  const histAvailable = Boolean(eraActive && isViewingHistoricalEra() && eraItems[eraIndex]);
-  if (eraOpt) {
-    eraOpt.disabled = !histAvailable;
-    eraOpt.textContent = histAvailable ? `Thời kỳ: ${eraItems[eraIndex].label}` : 'Mốc thời kỳ (chưa mở)';
-  }
-  if (scopeSel && scopeSel.value === 'era' && !histAvailable) {
-    scopeSel.value = 'full';
-  }
   const scope = scopeSel?.value || 'full';
   const reqScale = Number(scaleSel?.value) || 2;
   const poster = Boolean(el('exportOptPoster')?.checked);
@@ -4589,13 +4677,10 @@ function updateExportModalInfo() {
   const outH = crop.h * effScale + footerH;
   if (!info) return;
   const clampedNote = effScale < reqScale ? ` • tự hạ ${reqScale}× → ${effScale}× (giới hạn RAM)` : '';
-  const srcNote = crop.source === 'overview'
-    ? 'Snapshot 1408×928'
-    : (crop.eraItem?.type === 'day' ? 'Ghép full 1×1 theo ngày' : 'Tile 1×1 từng khối');
-  const tileHint = lastExportTileMetaCount > 0 && crop.source === 'tiles' && crop.scope === 'full'
+  const tileHint = lastExportTileMetaCount > 0 && crop.scope === 'full'
     ? ` • ${lastExportTileMetaCount} tile`
     : '';
-  info.textContent = `${fmt(outW)} × ${fmt(outH)} px • PNG lossless • ${srcNote}${tileHint}${clampedNote}`;
+  info.textContent = `${fmt(outW)} × ${fmt(outH)} px • PNG lossless • Tile 1×1 từng khối${tileHint}${clampedNote}`;
 }
 
 function openExportPngModal(defaultScope = 'full') {
@@ -4609,11 +4694,8 @@ function openExportPngModal(defaultScope = 'full') {
   }
   const scopeSel = el('exportPngScope');
   const scaleSel = el('exportPngScale');
-  const histAvailable = Boolean(eraActive && isViewingHistoricalEra() && eraItems[eraIndex]);
   if (scopeSel) {
-    if (defaultScope === 'era' && histAvailable) scopeSel.value = 'era';
-    else if (defaultScope === 'view') scopeSel.value = 'view';
-    else scopeSel.value = 'full';
+    scopeSel.value = defaultScope === 'view' ? 'view' : 'full';
   }
   if (scaleSel) {
     scaleSel.value = (defaultScope === 'view' && mapZoom >= 3) ? '4' : '2';
@@ -4634,7 +4716,7 @@ function closeExportPngModal(restoreFocus = true) {
   if (restoreFocus) restoreFocusSafe(toFocus);
 }
 
-function blitBlockBufferScaled(srcBuf, srcW, srcH, worldX0, worldZ0, scale, dstU32, reliefEnabled, seamAt4x, dayMaskFn) {
+function blitBlockBufferScaled(srcBuf, srcW, srcH, worldX0, worldZ0, scale, dstU32, reliefEnabled, seamAt4x) {
   const dstW = srcW * scale;
   const bevel = reliefEnabled ? 6 : 0;
   for (let lz = 0; lz < srcH; lz++) {
@@ -4642,14 +4724,8 @@ function blitBlockBufferScaled(srcBuf, srcW, srcH, worldX0, worldZ0, scale, dstU
     const wz = worldZ0 + lz;
     const dstRowBase = lz * scale * dstW;
     for (let lx = 0; lx < srcW; lx++) {
-      let code = srcBuf[srcRow + lx];
+      const code = srcBuf[srcRow + lx];
       const wx = worldX0 + lx;
-      if (code !== 0 && dayMaskFn) {
-        const cidMask = code >>> 2;
-        if ((cidMask === 62 || cidMask === 63) && !dayMaskFn(wx, wz)) {
-          code = 0;
-        }
-      }
       if (code === 0) {
         if (scale === 1) {
           dstU32[dstRowBase + lx] = EXPORT_BG_U32;
@@ -4807,31 +4883,15 @@ function drawExportPosterFooter(ctx, canvasW, mapH, footerH, leftTitle, leftSub,
   ctx.restore();
 }
 
-async function buildDayEraMaskFn(eraItem) {
-  const data = await ensureEraReplayTimeline();
-  if (!data || !Array.isArray(data.frames)) return null;
-  const trackedBitmap = new Uint8Array(704 * 464);
-  const builtUpToBitmap = new Uint8Array(704 * 464);
-  const frames = data.frames;
-  const cutoff = Number(eraItem.cutoffMs || 0);
-  for (let i = 0; i + 3 < frames.length; i += 4) {
-    const px = frames[i];
-    const pz = frames[i + 1];
-    if (px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
-    const bi = pz * 704 + px;
-    trackedBitmap[bi] = 1;
-    const ts = Number(frames[i + 2] || 0);
-    if (cutoff === 0 ? ts === 0 : (ts === 0 || ts <= cutoff)) {
-      builtUpToBitmap[bi] = 1;
-    }
-  }
-  return (wx, wz) => {
-    const cx = (wx - MAP_MIN_X) >> 3;
-    const cz = (wz - MAP_MIN_Z) >> 3;
-    if (cx < 0 || cx >= 704 || cz < 0 || cz >= 464) return true;
-    const bi = cz * 704 + cx;
-    return trackedBitmap[bi] === 0 || builtUpToBitmap[bi] === 1;
-  };
+function formatExportDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}/${mm} ${hh}:${mi}`;
 }
 
 async function export1x1Png(options = {}) {
@@ -4850,55 +4910,17 @@ async function export1x1Png(options = {}) {
   export1x1InFlight = true;
   setExportButtonsBusy(true);
   setExportProgress(true, 4, 'Đang chuẩn bị dữ liệu xuất ảnh...');
+  let exportSucceeded = false;
 
   try {
     const crop = computeExportCrop(scope);
     const scale = resolveSafeExportScale(crop.w, crop.h, reqScale);
-    const mapOutW = crop.w * scale;
-    const footerH = poster ? Math.max(48, Math.round(mapOutW * 0.014)) : 0;
-    const mapOutH = crop.h * scale;
-    const canvasW = mapOutW;
-    const canvasH = mapOutH + footerH;
     const stamp = formatExportStamp();
-
-    let dayMaskFn = null;
-    if (crop.eraItem && crop.eraItem.type === 'day') {
-      setExportProgress(true, 10, `Đang nạp lịch sử ${crop.eraItem.label}...`);
-      dayMaskFn = await buildDayEraMaskFn(crop.eraItem);
-    }
 
     const renderToCanvas = async (useScale) => {
       const mW = crop.w * useScale;
       const fH = poster ? Math.max(48, Math.round(mW * 0.014)) : 0;
       const mH = crop.h * useScale;
-      const canvas = document.createElement('canvas');
-      canvas.width = mW;
-      canvas.height = mH + fH;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#0d0d14';
-      ctx.fillRect(0, 0, mW, mH);
-
-      if (crop.source === 'overview') {
-        if (!eraActiveBuf) throw new Error('Chưa có dữ liệu snapshot');
-        setExportProgress(true, 45, `Đang vẽ snapshot ${fmt(mW)}×${fmt(mH)}...`);
-        await new Promise((r) => setTimeout(r, 0));
-        const img = ctx.createImageData(mW, mH);
-        const dst32 = new Uint32Array(img.data.buffer);
-        blitBlockBufferScaled(eraActiveBuf, OVERVIEW_W, OVERVIEW_H, MAP_MIN_X, MAP_MIN_Z, useScale, dst32, relief, showGrid, null);
-        ctx.putImageData(img, 0, 0);
-        if (showGrid) drawExportChunkGrid(ctx, 0, 0, mW, mH, useScale, 4);
-        if (showRegions) drawExportRegionGrid(ctx, 0, 0, mW, mH, useScale, 4);
-        if (poster) {
-          const cur = crop.eraItem;
-          drawExportPosterFooter(
-            ctx, mW, mH, fH,
-            `EYE LOGO COMMAND • ${cur?.label || 'Mốc lịch sử'}`,
-            `2y2c.org • X:${MAP_MIN_X}..${MAP_MIN_X + MAP_W - 1} Z:${MAP_MIN_Z}..${MAP_MIN_Z + MAP_H - 1} • ${fmt(cur?.totalBlocks1x1 || 0)} px 1×1`,
-            `${Number(cur?.percent || 0).toFixed(2)}% logo • ${fmt(mW)}×${fmt(mH + fH)} (${useScale}×)`
-          );
-        }
-        return { canvas, outW: mW, outH: mH + fH };
-      }
 
       const data = await api('/api/tiles/index', { timeoutMs: 12000 });
       const tilesMeta = (data && data.tiles && typeof data.tiles === 'object') ? data.tiles : {};
@@ -4917,8 +4939,6 @@ async function export1x1Png(options = {}) {
         }
       }
       if (items.length === 0) {
-        canvas.width = 0;
-        canvas.height = 0;
         throw new Error('Chưa có dữ liệu 1×1 để xuất ảnh.');
       }
       lastExportTileMetaCount = items.length;
@@ -4927,60 +4947,69 @@ async function export1x1Png(options = {}) {
         setExportProgress(true, pct, `Đang tải tile 1×1: ${done}/${total}...`);
       });
 
-      const tileOutSize = TILE_SIZE * useScale;
-      const tileImg = ctx.createImageData(tileOutSize, tileOutSize);
-      const tileU32 = new Uint32Array(tileImg.data.buffer);
-      let rendered = 0;
-      for (const it of items) {
-        const buf = tileMap.get(it.key);
-        if (!buf || buf.length !== TILE_BYTES) continue;
-        blitBlockBufferScaled(
-          buf, TILE_SIZE, TILE_SIZE,
-          MAP_MIN_X + it.tx * TILE_SIZE,
-          MAP_MIN_Z + it.tz * TILE_SIZE,
-          useScale, tileU32, relief, showGrid, dayMaskFn
-        );
-        const dx = (it.tx * TILE_SIZE - crop.rx0) * useScale;
-        const dy = (it.tz * TILE_SIZE - crop.rz0) * useScale;
-        const clipX0 = Math.max(0, -dx);
-        const clipY0 = Math.max(0, -dy);
-        const clipW = Math.min(tileOutSize, mW - dx) - clipX0;
-        const clipH = Math.min(tileOutSize, mH - dy) - clipY0;
-        if (clipW > 0 && clipH > 0) {
-          if (clipX0 === 0 && clipY0 === 0 && clipW === tileOutSize && clipH === tileOutSize) {
-            ctx.putImageData(tileImg, dx, dy);
-          } else {
-            ctx.putImageData(tileImg, dx, dy, clipX0, clipY0, clipW, clipH);
+      const canvas = document.createElement('canvas');
+      canvas.width = mW;
+      canvas.height = mH + fH;
+      try {
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#0d0d14';
+        ctx.fillRect(0, 0, mW, mH);
+
+        const tileOutSize = TILE_SIZE * useScale;
+        const tileImg = ctx.createImageData(tileOutSize, tileOutSize);
+        const tileU32 = new Uint32Array(tileImg.data.buffer);
+        let rendered = 0;
+        for (const it of items) {
+          const buf = tileMap.get(it.key);
+          if (!buf || buf.length !== TILE_BYTES) continue;
+          blitBlockBufferScaled(
+            buf, TILE_SIZE, TILE_SIZE,
+            MAP_MIN_X + it.tx * TILE_SIZE,
+            MAP_MIN_Z + it.tz * TILE_SIZE,
+            useScale, tileU32, relief, showGrid
+          );
+          const dx = (it.tx * TILE_SIZE - crop.rx0) * useScale;
+          const dy = (it.tz * TILE_SIZE - crop.rz0) * useScale;
+          const clipX0 = Math.max(0, -dx);
+          const clipY0 = Math.max(0, -dy);
+          const clipW = Math.min(tileOutSize, mW - dx) - clipX0;
+          const clipH = Math.min(tileOutSize, mH - dy) - clipY0;
+          if (clipW > 0 && clipH > 0) {
+            if (clipX0 === 0 && clipY0 === 0 && clipW === tileOutSize && clipH === tileOutSize) {
+              ctx.putImageData(tileImg, dx, dy);
+            } else {
+              ctx.putImageData(tileImg, dx, dy, clipX0, clipY0, clipW, clipH);
+            }
+          }
+          rendered++;
+          if (rendered % 16 === 0 || rendered === items.length) {
+            const pct = 70 + (rendered / items.length) * 20;
+            setExportProgress(true, pct, `Đang dựng ảnh HD: ${rendered}/${items.length} tile...`);
+            await new Promise((r) => setTimeout(r, 0));
           }
         }
-        rendered++;
-        if (rendered % 16 === 0 || rendered === items.length) {
-          const pct = 70 + (rendered / items.length) * 20;
-          setExportProgress(true, pct, `Đang dựng ảnh HD: ${rendered}/${items.length} tile...`);
-          await new Promise((r) => setTimeout(r, 0));
+        if (showGrid) drawExportChunkGrid(ctx, crop.rx0, crop.rz0, mW, mH, useScale, 1);
+        if (showRegions) drawExportRegionGrid(ctx, crop.rx0, crop.rz0, mW, mH, useScale, 1);
+        if (poster) {
+          const wx0 = MAP_MIN_X + crop.rx0;
+          const wx1 = MAP_MIN_X + crop.rx1;
+          const wz0 = MAP_MIN_Z + crop.rz0;
+          const wz1 = MAP_MIN_Z + crop.rz1;
+          const livePct = Number(state.summary?.percent || 0);
+          const title = crop.scope === 'view' ? 'EYE LOGO COMMAND • CẬN CẢNH 1×1' : 'EYE LOGO COMMAND • BẢN ĐỒ 1×1 TOÀN CẢNH';
+          drawExportPosterFooter(
+            ctx, mW, mH, fH,
+            title,
+            `2y2c.org • X:${wx0}..${wx1} Z:${wz0}..${wz1} • Y=319 • ${fmt(totalBlocks1x1 || Number(data.total_blocks_1x1 || 0))} block 1×1`,
+            `${livePct.toFixed(2)}% logo • ${fmt(mW)}×${fmt(mH + fH)} (${useScale}×${relief ? ' HD' : ''}) • ${formatExportDateTime(new Date().toISOString())}`
+          );
         }
+        return { canvas, outW: mW, outH: mH + fH };
+      } catch (drawErr) {
+        canvas.width = 0;
+        canvas.height = 0;
+        throw drawErr;
       }
-      if (showGrid) drawExportChunkGrid(ctx, crop.rx0, crop.rz0, mW, mH, useScale, 1);
-      if (showRegions) drawExportRegionGrid(ctx, crop.rx0, crop.rz0, mW, mH, useScale, 1);
-      if (poster) {
-        const wx0 = MAP_MIN_X + crop.rx0;
-        const wx1 = MAP_MIN_X + crop.rx1;
-        const wz0 = MAP_MIN_Z + crop.rz0;
-        const wz1 = MAP_MIN_Z + crop.rz1;
-        const livePct = crop.eraItem?.type === 'day'
-          ? Number(crop.eraItem.percent || 0)
-          : Number(state.summary?.percent || 0);
-        const title = crop.eraItem?.type === 'day'
-          ? `EYE LOGO COMMAND • ${crop.eraItem.label}`
-          : (crop.scope === 'view' ? 'EYE LOGO COMMAND • CẬN CẢNH 1×1' : 'EYE LOGO COMMAND • BẢN ĐỒ 1×1 TOÀN CẢNH');
-        drawExportPosterFooter(
-          ctx, mW, mH, fH,
-          title,
-          `2y2c.org • X:${wx0}..${wx1} Z:${wz0}..${wz1} • Y=319 • ${fmt(totalBlocks1x1 || Number(data.total_blocks_1x1 || 0))} block 1×1`,
-          `${livePct.toFixed(2)}% logo • ${fmt(mW)}×${fmt(mH + fH)} (${useScale}×${relief ? ' HD' : ''}) • ${formatEraDateTime(new Date().toISOString())}`
-        );
-      }
-      return { canvas, outW: mW, outH: mH + fH };
     };
 
     let usedScale = scale;
@@ -4989,25 +5018,23 @@ async function export1x1Png(options = {}) {
       built = await renderToCanvas(usedScale);
       setExportProgress(true, 94, `Đang nén PNG ${fmt(built.outW)}×${fmt(built.outH)}...`);
       await new Promise((r) => setTimeout(r, 0));
-      const slug = crop.eraItem
-        ? `era-${String(crop.eraItem.key || 'era').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase()}`
-        : (crop.scope === 'view' ? 'view' : '1x1');
+      const slug = crop.scope === 'view' ? 'view' : '1x1';
       const filename = `eye-logo-${slug}-${built.outW}x${built.outH}-${usedScale}x-${stamp}.png`;
       await downloadCanvasPng(built.canvas, filename);
       setExportProgress(true, 100, `Hoàn tất! ${fmt(built.outW)}×${fmt(built.outH)} px`);
       showToast(`Đã xuất ảnh PNG ${fmt(built.outW)}×${fmt(built.outH)} (${usedScale}×${relief ? ' HD' : ''})`);
-      el('exportPngModal')?.classList.add('hidden');
+      exportSucceeded = true;
     } catch (blobErr) {
       if (usedScale > 1) {
         showToast(`Thiết bị thiếu RAM ở ${usedScale}×, tự chuyển sang 1×...`);
         usedScale = 1;
         built = await renderToCanvas(1);
         setExportProgress(true, 94, `Đang nén PNG 1× ${fmt(built.outW)}×${fmt(built.outH)}...`);
-        const slug = crop.eraItem ? 'era' : (crop.scope === 'view' ? 'view' : '1x1');
+        const slug = crop.scope === 'view' ? 'view' : '1x1';
         const filename = `eye-logo-${slug}-${built.outW}x${built.outH}-1x-${stamp}.png`;
         await downloadCanvasPng(built.canvas, filename);
         showToast(`Đã xuất ảnh PNG ${fmt(built.outW)}×${fmt(built.outH)} (1× fallback)`);
-        el('exportPngModal')?.classList.add('hidden');
+        exportSucceeded = true;
       } else {
         throw blobErr;
       }
@@ -5018,11 +5045,10 @@ async function export1x1Png(options = {}) {
   } finally {
     export1x1InFlight = false;
     setExportButtonsBusy(false);
+    if (exportSucceeded) {
+      closeExportPngModal(true);
+    }
   }
-}
-
-async function exportCurrentEraPng() {
-  openExportPngModal(isViewingHistoricalEra() ? 'era' : 'full');
 }
 
 el('exportToggleBtn')?.addEventListener('click', (e) => {
@@ -5031,6 +5057,33 @@ el('exportToggleBtn')?.addEventListener('click', (e) => {
   if (!menu) return;
   const isHidden = menu.classList.toggle('hidden');
   el('exportToggleBtn')?.setAttribute('aria-expanded', String(!isHidden));
+});
+
+el('exportToggleBtn')?.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const menu = el('exportMenu');
+    if (!menu) return;
+    menu.classList.remove('hidden');
+    el('exportToggleBtn')?.setAttribute('aria-expanded', 'true');
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+    if (items.length > 0) {
+      (e.key === 'ArrowDown' ? items[0] : items[items.length - 1]).focus();
+    }
+  }
+});
+
+el('exportMenu')?.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
+  const items = Array.from(el('exportMenu')?.querySelectorAll('[role="menuitem"]') || []);
+  if (items.length === 0) return;
+  e.preventDefault();
+  const cur = items.indexOf(document.activeElement);
+  let next = 0;
+  if (e.key === 'ArrowDown') next = cur < 0 ? 0 : (cur + 1) % items.length;
+  else if (e.key === 'ArrowUp') next = cur < 0 ? items.length - 1 : (cur - 1 + items.length) % items.length;
+  else if (e.key === 'End') next = items.length - 1;
+  items[next].focus();
 });
 
 el('exportPng1x1Btn')?.addEventListener('click', () => {
@@ -5048,14 +5101,15 @@ el('exportPngViewBtn')?.addEventListener('click', () => {
 (function initExportPngModal() {
   const modal = el('exportPngModal');
   if (!modal) return;
-  el('exportPngCloseBtn')?.addEventListener('click', closeExportPngModal);
+  el('exportPngCloseBtn')?.addEventListener('click', () => closeExportPngModal(true));
   modal.addEventListener('mousedown', (e) => {
     modalBackdropMouseDownTarget = e.target;
   });
   modal.addEventListener('click', (e) => {
     if (e.target === modal && modalBackdropMouseDownTarget === modal) {
-      closeExportPngModal();
+      closeExportPngModal(true);
     }
+    modalBackdropMouseDownTarget = null;
   });
   ['exportPngScope', 'exportPngScale', 'exportOptRelief', 'exportOptPoster', 'exportOptRegions', 'exportOptGrid'].forEach((id) => {
     el(id)?.addEventListener('change', updateExportModalInfo);
@@ -5564,8 +5618,10 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
 
   el('detailToggleBtn')?.addEventListener('click', () => {
     detail1x1Enabled = !detail1x1Enabled;
-    if (!detail1x1Enabled && eraActive) closeEra();
     savePrefs();
+    if (detail1x1Enabled && Object.keys(tileIndex).length === 0) {
+      fetchTileIndex();
+    }
     syncToggleUi();
   });
 
@@ -6745,7 +6801,6 @@ async function loadReplayData(autoPlay = false) {
 
 function openReplay() {
   if (replayActive) return;
-  if (eraActive) closeEra();
   measureMode = false;
   pinMode = false;
   followBotEnabled = false;
@@ -6764,6 +6819,7 @@ function openReplay() {
   el('mapStage')?.classList.add('replay-open');
   el('mapPanel')?.classList.add('has-replay');
   el('replayBar')?.classList.remove('hidden');
+  syncVisibleTiles();
   syncReplayWindowPills();
   syncReplaySpeedOptions();
   updateReplayUiControls();
@@ -6802,462 +6858,11 @@ function closeReplay() {
   renderedCellCount = 0;
   updateReplayUiControls();
   renderBuiltCanvas();
-  requestAnimationFrame(() => {
-    reclampMapPan?.();
-  });
-}
-
-function isViewingHistoricalEra() {
-  return false;
-}
-
-function getEraAuthHeaders() {
-  const headers = { 'Content-Type': 'application/json' };
-  const pin = sessionStorage.getItem('tbm_pin') || localStorage.getItem('tbm_manager_pin') || '';
-  if (pin) headers['X-Manager-Pin'] = pin;
-  return headers;
-}
-
-function stopEraPlayback() {
-  eraPlaying = false;
-  if (eraPlayTimer) {
-    clearInterval(eraPlayTimer);
-    eraPlayTimer = null;
-  }
-  const btn = el('eraPlayBtn');
-  if (btn) btn.textContent = 'Phát';
-}
-
-function startEraPlayback() {
-  if (!eraActive || eraItems.length <= 1) return;
-  if (eraIndex >= eraItems.length - 1) eraIndex = 0;
-  eraPlaying = true;
-  const btn = el('eraPlayBtn');
-  if (btn) btn.textContent = 'Tạm dừng';
-  selectEra(eraIndex);
-  eraPlayTimer = setInterval(() => {
-    if (!eraActive || eraItems.length <= 1) {
-      stopEraPlayback();
-      return;
-    }
-    if (eraIndex >= eraItems.length - 1) {
-      stopEraPlayback();
-      return;
-    }
-    selectEra(eraIndex + 1);
-  }, 1500);
-}
-
-function formatEraDateTime(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${dd}/${mm} ${hh}:${mi}`;
-}
-
-function renderEraControls() {
-  const chips = el('eraChips');
-  const scrub = el('eraScrubber');
-  const delBtn = el('eraDeleteBtn');
-  const meta = el('eraMeta');
-  const prevBtn = el('eraPrevBtn');
-  const nextBtn = el('eraNextBtn');
-  if (scrub) {
-    scrub.max = String(Math.max(0, eraItems.length - 1));
-    scrub.value = String(Math.min(Math.max(0, eraIndex), Math.max(0, eraItems.length - 1)));
-  }
-  const cur = eraItems[eraIndex];
-  if (prevBtn) prevBtn.disabled = eraIndex <= 0;
-  if (nextBtn) nextBtn.disabled = eraIndex >= eraItems.length - 1;
-  if (delBtn) delBtn.classList.toggle('hidden', !(cur && cur.type === 'snapshot'));
-  if (chips) {
-    const chipsSig = eraItems.map((it) => `${it.key}:${it.label}`).join('|');
-    if (chipsSig !== lastEraChipsSig) {
-      lastEraChipsSig = chipsSig;
-      chips.innerHTML = eraItems.map((it, idx) => {
-        const cls = ['era-chip',
-          it.type === 'day' ? 'is-day' : '',
-          it.type === 'snapshot' && it.kind === 'manual' ? 'is-manual' : '',
-          it.type === 'live' ? 'is-live' : '',
-          idx === eraIndex ? 'active' : '',
-        ].filter(Boolean).join(' ');
-        return `<button type="button" class="${cls}" data-era-idx="${idx}" role="tab" aria-selected="${idx === eraIndex}" title="${esc(it.sublabel || it.label)}">${esc(it.label)}</button>`;
-      }).join('');
-      chips.querySelectorAll('[data-era-idx]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          stopEraPlayback();
-          selectEra(Number(btn.dataset.eraIdx));
-        });
-      });
-    } else {
-      chips.querySelectorAll('[data-era-idx]').forEach((btn) => {
-        const isActive = Number(btn.dataset.eraIdx) === eraIndex;
-        btn.classList.toggle('active', isActive);
-        btn.setAttribute('aria-selected', String(isActive));
-      });
-    }
-    const activeChip = chips.querySelector('.era-chip.active');
-    if (activeChip && typeof activeChip.scrollIntoView === 'function') {
-      activeChip.scrollIntoView({ behavior: eraPlaying ? 'smooth' : 'auto', block: 'nearest', inline: 'center' });
-    }
-  }
-  if (meta) {
-    if (!cur) {
-      meta.textContent = 'Chưa có mốc 1×1 nào. Nhấn "+ Lưu mốc" để chụp hiện trạng.';
-    } else if (cur.type === 'live') {
-      const livePx = Math.max(Number(cur.totalBlocks1x1 || 0), Number(totalBlocks1x1 || 0));
-      const livePct = Number(state.summary?.percent ?? cur.percent ?? 0);
-      meta.textContent = `Hiện tại (Live) • ${fmt(livePx)} pixel 1×1 • ${livePct.toFixed(2)}% logo`;
-    } else if (cur.type === 'snapshot') {
-      const tag = cur.kind === 'manual' ? 'Mốc lưu tay' : 'Mốc tự động';
-      meta.textContent = `${tag}: ${cur.label} • ${fmt(cur.totalBlocks1x1 || 0)} pixel 1×1 • ${Number(cur.percent || 0).toFixed(2)}% logo (${formatEraDateTime(cur.createdAt)})`;
-    } else if (cur.type === 'day') {
-      meta.textContent = `${cur.label} • Lũy kế ${fmt(cur.cellsCount || 0)} ô xây (~${Number(cur.percent || 0).toFixed(2)}% logo trên nền 1×1)`;
-    }
-  }
-}
-
-async function ensureEraReplayTimeline() {
-  if (eraReplayCache) return eraReplayCache;
-  if (eraReplayPromise) return eraReplayPromise;
-  eraReplayPromise = api('/api/replay?timed=0', { timeoutMs: 20000 })
-    .then((data) => {
-      eraReplayCache = data;
-      return data;
-    })
-    .catch(() => null)
-    .finally(() => {
-      eraReplayPromise = null;
-    });
-  return eraReplayPromise;
-}
-
-async function renderDayEraCanvas(item) {
-  const reqId = ++eraRequestSeq;
-  const meta = el('eraMeta');
-  if (meta) meta.textContent = `Đang dựng bản đồ "${item.label}"...`;
-  if (!overviewBuf) {
-    await fetchWorldOverview(0);
-  }
-  if (!eraActive || reqId !== eraRequestSeq) return;
-  if (!overviewBuf) {
-    eraActiveBuf = null;
-    if (meta) meta.textContent = `Không tải được nền 1×1 cho "${item.label}", nhấn ↻ để thử lại.`;
-    return;
-  }
-  const data = await ensureEraReplayTimeline();
-  if (!eraActive || reqId !== eraRequestSeq) return;
-  if (!data || !Array.isArray(data.frames)) {
-    eraActiveBuf = null;
-    if (meta) meta.textContent = `Không tải được lịch sử ô cho "${item.label}", nhấn ↻ để thử lại.`;
-    return;
-  }
-  const trackedBitmap = new Uint8Array(704 * 464);
-  const builtUpToBitmap = new Uint8Array(704 * 464);
-  const frames = data.frames;
-  const cutoff = Number(item.cutoffMs || 0);
-  for (let i = 0; i + 3 < frames.length; i += 4) {
-    const px = frames[i];
-    const pz = frames[i + 1];
-    if (px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
-    const bi = pz * 704 + px;
-    trackedBitmap[bi] = 1;
-    const ts = Number(frames[i + 2] || 0);
-    if (cutoff === 0 ? ts === 0 : (ts === 0 || ts <= cutoff)) {
-      builtUpToBitmap[bi] = 1;
-    }
-  }
-  const derived = new Uint8Array(OVERVIEW_W * OVERVIEW_H);
-  for (let oz = 0; oz < OVERVIEW_H; oz++) {
-    const rowOff = oz * OVERVIEW_W;
-    const bRow = (oz >> 1) * 704;
-    for (let ox = 0; ox < OVERVIEW_W; ox++) {
-      const code = overviewBuf[rowOff + ox];
-      if (code === 0) continue;
-      const cid = code >>> 2;
-      if (cid === 62 || cid === 63) {
-        const bi = bRow + (ox >> 1);
-        if (trackedBitmap[bi] === 0 || builtUpToBitmap[bi] === 1) {
-          derived[rowOff + ox] = code;
-        }
-      } else {
-        derived[rowOff + ox] = code;
-      }
-    }
-  }
-  eraActiveBuf = derived;
-  renderWorldOverviewCanvas(derived);
-  syncVisibleTiles();
-  renderEraControls();
-}
-
-async function selectEra(idx) {
-  if (!eraItems.length) return;
-  eraIndex = Math.max(0, Math.min(eraItems.length - 1, idx));
-  renderEraControls();
-  const item = eraItems[eraIndex];
-  if (!item) return;
-  if (item.type === 'live') {
-    eraRequestSeq++;
-    eraActiveBuf = null;
-    if (overviewBuf) {
-      renderWorldOverviewCanvas(overviewBuf);
-      if (overviewStale) fetchWorldOverview(0);
-    } else {
-      fetchWorldOverview(0);
-    }
-    syncVisibleTiles();
-    return;
-  }
-  if (item.type === 'day') {
-    await renderDayEraCanvas(item);
-    return;
-  }
-  if (item.type === 'snapshot') {
-    const reqId = ++eraRequestSeq;
-    const cached = eraOverviewCache.get(item.id);
-    if (cached) {
-      eraActiveBuf = cached;
-      renderWorldOverviewCanvas(cached);
-      syncVisibleTiles();
-      return;
-    }
-    const meta = el('eraMeta');
-    if (meta) meta.textContent = `Đang tải mốc "${item.label}"...`;
-    try {
-      const resp = await fetchWithTimeout(`/api/map-snapshots/${item.id}/overview`, { cache: 'force-cache' }, 15000);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const arr = await resp.arrayBuffer();
-      if (arr.byteLength !== OVERVIEW_W * OVERVIEW_H) throw new Error('Invalid size');
-      const buf = new Uint8Array(arr);
-      eraOverviewCache.set(item.id, buf);
-      while (eraOverviewCache.size > 10) {
-        const k = eraOverviewCache.keys().next().value;
-        eraOverviewCache.delete(k);
-      }
-      if (!eraActive || reqId !== eraRequestSeq) return;
-      eraActiveBuf = buf;
-      renderWorldOverviewCanvas(buf);
-      syncVisibleTiles();
-      renderEraControls();
-    } catch (err) {
-      if (meta) meta.textContent = `Lỗi tải mốc "${item.label}": ${err?.message || err}`;
-    }
-  }
-}
-
-async function loadEraData(preserveSelection = false) {
-  const loadSeq = ++eraLoadSeq;
-  const prevKey = preserveSelection && eraItems[eraIndex] ? eraItems[eraIndex].key : '';
-  const meta = el('eraMeta');
-  if (meta && !preserveSelection) meta.textContent = 'Đang tải danh sách thời kỳ...';
-  try {
-    const data = await api('/api/map-snapshots', { timeoutMs: 12000 });
-    if (!eraActive || loadSeq !== eraLoadSeq) return;
-    const historicalItems = [];
-    const days = Array.isArray(data?.daily_eras) ? data.daily_eras : [];
-    for (const d of days) {
-      const sortTs = d.day === 'legacy' ? 0 : (Number(d.cutoff_ms || 0) || 1);
-      historicalItems.push({
-        key: `day:${d.day}`,
-        type: 'day',
-        sortTs,
-        label: d.day === 'legacy' ? 'Trước ghi giờ' : `Ngày ${d.label}`,
-        sublabel: `Lũy kế tới ${d.label} (${fmt(d.cells_count || 0)} ô)`,
-        cutoffMs: Number(d.cutoff_ms || 0),
-        cellsCount: Number(d.cells_count || 0),
-        percent: Number(d.percent || 0),
-      });
-    }
-    const snaps = Array.isArray(data?.snapshots) ? data.snapshots : [];
-    for (const sn of snaps) {
-      const dt = formatEraDateTime(sn.created_at);
-      const label = sn.label || dt || `Mốc #${sn.id}`;
-      const parsedTs = Date.parse(sn.created_at || '');
-      historicalItems.push({
-        key: `snap:${sn.id}`,
-        type: 'snapshot',
-        sortTs: Number.isNaN(parsedTs) ? 1 : parsedTs,
-        id: Number(sn.id),
-        kind: sn.kind || 'auto',
-        label,
-        sublabel: `${label} • ${fmt(sn.total_blocks_1x1 || 0)}px`,
-        createdAt: sn.created_at,
-        totalBlocks1x1: Number(sn.total_blocks_1x1 || 0),
-        placedBlocks: Number(sn.placed_blocks || 0),
-        percent: Number(sn.percent || 0),
-      });
-    }
-    historicalItems.sort((a, b) => {
-      if (a.sortTs !== b.sortTs) return a.sortTs - b.sortTs;
-      if (a.type !== b.type) return a.type === 'day' ? -1 : 1;
-      return a.key.localeCompare(b.key);
-    });
-    const live = data?.live || {};
-    const items = [
-      ...historicalItems,
-      {
-        key: 'live',
-        type: 'live',
-        label: 'Hiện tại',
-        sublabel: 'Bản đồ 1×1 trực tiếp (Live)',
-        totalBlocks1x1: Number(live.total_blocks_1x1 || 0),
-        placedBlocks: Number(live.placed_blocks || 0),
-        percent: Number(live.percent || 0),
-      },
-    ];
-    eraItems = items;
-    lastEraChipsSig = '';
-    if (prevKey) {
-      const found = eraItems.findIndex((x) => x.key === prevKey);
-      eraIndex = found >= 0 ? found : eraItems.length - 1;
-    } else {
-      eraIndex = eraItems.length - 1;
-    }
-    renderEraControls();
-    if (!preserveSelection) {
-      await selectEra(eraIndex);
-    }
-  } catch (err) {
-    if (!eraActive || loadSeq !== eraLoadSeq) return;
-    if (meta) meta.textContent = `Không tải được danh sách thời kỳ: ${err?.message || err}`;
-  }
-}
-
-async function saveManualEraSnapshot() {
-  if (eraMutationInFlight) return;
-  const rawLabel = window.prompt('Tên mốc bản đồ 1×1 (để trống sẽ dùng ngày giờ):', '');
-  if (rawLabel === null) return;
-  const saveBtn = el('eraSaveBtn');
-  eraMutationInFlight = true;
-  if (saveBtn) saveBtn.disabled = true;
-  try {
-    const resp = await fetchWithTimeout('/api/map-snapshots', {
-      method: 'POST',
-      headers: getEraAuthHeaders(),
-      body: JSON.stringify({ label: rawLabel.trim() }),
-    }, 15000);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    showToast('Đã lưu mốc bản đồ 1×1');
-    await loadEraData(false);
-    const savedId = data?.snapshot?.id;
-    if (savedId) {
-      const idx = eraItems.findIndex((x) => x.key === `snap:${savedId}`);
-      if (idx >= 0) await selectEra(idx);
-    }
-  } catch (err) {
-    showToast(`Không lưu được mốc: ${err?.message || err}`);
-  } finally {
-    eraMutationInFlight = false;
-    if (saveBtn) saveBtn.disabled = false;
-  }
-}
-
-async function deleteSelectedEraSnapshot() {
-  if (eraMutationInFlight) return;
-  const cur = eraItems[eraIndex];
-  if (!cur || cur.type !== 'snapshot') return;
-  if (!window.confirm(`Xóa mốc "${cur.label}"?`)) return;
-  const delBtn = el('eraDeleteBtn');
-  eraMutationInFlight = true;
-  if (delBtn) delBtn.disabled = true;
-  try {
-    const resp = await fetchWithTimeout(`/api/map-snapshots/${cur.id}`, {
-      method: 'DELETE',
-      headers: getEraAuthHeaders(),
-    }, 15000);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    eraOverviewCache.delete(cur.id);
-    showToast('Đã xóa mốc bản đồ');
-    await loadEraData(false);
-  } catch (err) {
-    showToast(`Không xóa được mốc: ${err?.message || err}`);
-  } finally {
-    eraMutationInFlight = false;
-    if (delBtn) delBtn.disabled = false;
-  }
-}
-
-function openEra() {
-  eraActive = false;
-  el('mapPanel')?.classList.remove('has-era');
-  el('mapStage')?.classList.remove('era-historical');
-  el('eraBar')?.classList.add('hidden');
-}
-
-function closeEra() {
-  if (!eraActive) return;
-  stopEraPlayback();
-  eraActive = false;
-  eraActiveBuf = null;
-  eraRequestSeq++;
-  eraLoadSeq++;
-  const btn = el('eraToggleBtn');
-  if (btn) {
-    btn.classList.remove('active');
-    btn.setAttribute('aria-pressed', 'false');
-  }
-  el('mapPanel')?.classList.remove('has-era');
-  el('mapStage')?.classList.remove('era-historical');
-  el('eraBar')?.classList.add('hidden');
-  if (overviewBuf) {
-    renderWorldOverviewCanvas(overviewBuf);
-    if (overviewStale) fetchWorldOverview(0);
-  }
   syncVisibleTiles();
   requestAnimationFrame(() => {
     reclampMapPan?.();
   });
 }
-
-(function initEraControls() {
-  const bar = el('eraBar');
-  if (bar) {
-    ['pointerdown', 'mousedown', 'wheel', 'click', 'dblclick'].forEach((evt) => {
-      bar.addEventListener(evt, (e) => e.stopPropagation());
-    });
-  }
-  el('eraToggleBtn')?.addEventListener('click', () => {
-    if (eraActive) closeEra();
-    else openEra();
-  });
-  el('eraCloseBtn')?.addEventListener('click', closeEra);
-  el('eraRefreshBtn')?.addEventListener('click', () => {
-    eraReplayCache = null;
-    eraReplayPromise = null;
-    loadEraData(true);
-  });
-  el('eraPrevBtn')?.addEventListener('click', () => {
-    stopEraPlayback();
-    if (eraIndex > 0) selectEra(eraIndex - 1);
-  });
-  el('eraNextBtn')?.addEventListener('click', () => {
-    stopEraPlayback();
-    if (eraIndex < eraItems.length - 1) selectEra(eraIndex + 1);
-  });
-  el('eraLiveBtn')?.addEventListener('click', () => {
-    stopEraPlayback();
-    const liveIdx = eraItems.findIndex((x) => x.type === 'live');
-    if (liveIdx >= 0) selectEra(liveIdx);
-  });
-  el('eraPlayBtn')?.addEventListener('click', () => {
-    if (eraPlaying) stopEraPlayback();
-    else startEraPlayback();
-  });
-  el('eraSaveBtn')?.addEventListener('click', saveManualEraSnapshot);
-  el('eraExportPngBtn')?.addEventListener('click', exportCurrentEraPng);
-  el('eraDeleteBtn')?.addEventListener('click', deleteSelectedEraSnapshot);
-  el('eraScrubber')?.addEventListener('input', (e) => {
-    stopEraPlayback();
-    selectEra(Number(e.target.value));
-  });
-})();
 
 (function initReplayControls() {
   const bar = el('replayBar');
@@ -7486,10 +7091,6 @@ document.addEventListener('keydown', (e) => {
       closeReplay();
       return;
     }
-    if (eraActive) {
-      closeEra();
-      return;
-    }
     if (wpPendingDeleteId !== null) {
       wpPendingDeleteId = null;
       clearTimeout(wpPendingDeleteTimer);
@@ -7537,7 +7138,7 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'p') el('pinToggleBtn')?.click();
   else if (k === 'f') el('fullscreenBtn')?.click();
   else if (k === 'r' || k === '0') el('zoomResetBtn')?.click();
-  else if (e.code === 'Space' && replayActive) {
+  else if (e.code === 'Space' && replayActive && tag !== 'BUTTON' && tag !== 'A') {
     e.preventDefault();
     if (replayPlaying) stopReplayPlayback();
     else startReplayPlayback();
