@@ -219,6 +219,32 @@ let modalBackdropMouseDownTarget = null;
 let reclampMapPan = null;
 let layoutResizeTimer = null;
 let replayAutoFallbackDone = false;
+let lastStateCacheSaveAt = 0;
+let lastLiveBadgeCls = '';
+let lastLiveBadgeText = '';
+let lastSparkSig = '';
+let speedHistoryRev = 0;
+let historyDataRev = 0;
+let sparkCssW = 0;
+let sparkCssH = 0;
+let sparkCtx = null;
+let lastHistCanvasSig = '';
+let lastHistStatsHtml = '';
+let histCssW = 0;
+let histCssH = 0;
+let histCtx = null;
+let lastTrailSig = '';
+let trailCtx = null;
+let lastAlertStripHidden = null;
+let stageRectDirty = true;
+let stageBordersDirty = true;
+let cachedStageRect = { left: 0, top: 0, width: 0, height: 0 };
+let cachedStageBorders = { bl: 0, br: 0, bt: 0, bb: 0 };
+let blockGridCtx = null;
+let lastBlockGridKey = '';
+let lastBlockGridHidden = null;
+const markerMetaMap = new WeakMap();
+const strangerMetaMap = new WeakMap();
 
 const gridNodeMap = new Map();
 const markerNodeMap = new Map();
@@ -309,10 +335,10 @@ function getDefaultMapHudText() {
   return 'Rê chuột xem X / Z • Cuộn hoặc chụm để zoom (32×) • Phím G/L/T/B/M/P/R/F';
 }
 
-function positionTipClamped(tip, wrap, clientX, edgePad = 6) {
-  if (!tip || !wrap) return;
-  const wrapRect = wrap.getBoundingClientRect();
-  const tipW = tip.offsetWidth || 0;
+function positionTipClamped(tip, wrap, clientX, edgePad = 6, cachedWrapRect = null, cachedTipW = 0) {
+  if (!tip || !wrap) return 0;
+  const wrapRect = cachedWrapRect || wrap.getBoundingClientRect();
+  const tipW = cachedTipW > 0 ? cachedTipW : (tip.offsetWidth || 0);
   const relX = clientX - wrapRect.left;
   let desiredLeft = relX - tipW / 2;
   // Clamp to wrap bounds first when wrap is wider than tip, then strictly to viewport.
@@ -330,6 +356,7 @@ function positionTipClamped(tip, wrap, clientX, edgePad = 6) {
   tip.style.right = 'auto';
   tip.style.transform = 'none';
   tip.style.left = `${Math.round(desiredLeft)}px`;
+  return tipW;
 }
 
 function getFocusableElements(container) {
@@ -368,8 +395,17 @@ function restoreFocusSafe(target) {
 }
 
 function scheduleLayoutResizeSync() {
+  invalidateStageRect(true);
+  sparkCssW = 0;
+  sparkCssH = 0;
+  histCssW = 0;
+  histCssH = 0;
+  lastSparkSig = '';
+  lastHistCanvasSig = '';
+  lastBlockGridKey = '';
   clearTimeout(layoutResizeTimer);
   layoutResizeTimer = setTimeout(() => {
+    invalidateStageRect(true);
     reclampMapPan?.();
     renderSpeedSparkline();
     if (activeTab === 'analytics') renderHistoryChart();
@@ -605,23 +641,36 @@ function getTele(m) {
 }
 
 let renderRafId = null;
-let renderFlags = { all: false, live: false, logs: false };
+let renderFlags = { all: false, live: false, tick: false, summary: false, waypoints: false, logs: false };
 
 function scheduleRender(kind = 'live') {
   if (kind === 'all') renderFlags.all = true;
+  else if (kind === 'live') renderFlags.live = true;
+  else if (kind === 'tick') renderFlags.tick = true;
+  else if (kind === 'summary') renderFlags.summary = true;
+  else if (kind === 'waypoints') renderFlags.waypoints = true;
   else if (kind === 'logs') renderFlags.logs = true;
   else renderFlags.live = true;
   if (renderRafId) return;
   renderRafId = requestAnimationFrame(() => {
     renderRafId = null;
     const f = renderFlags;
-    renderFlags = { all: false, live: false, logs: false };
+    renderFlags = { all: false, live: false, tick: false, summary: false, waypoints: false, logs: false };
     if (f.all) {
       renderAll();
       return;
     }
     if (f.live) {
       renderLivePatch();
+    } else if (f.tick) {
+      renderTickPatch();
+    } else if (f.summary) {
+      renderSummary();
+      if (activeTab === 'analytics') renderHistoryChart();
+    }
+    if (f.waypoints && !f.live) {
+      renderWaypoints();
+      if (activeTab === 'analytics') renderWaypointsList();
     }
     if (f.logs && activeTab === 'logs') {
       renderLogs();
@@ -632,6 +681,7 @@ function scheduleRender(kind = 'live') {
 function mergeSpeedHistory(incoming) {
   if (!Array.isArray(incoming) || incoming.length === 0) return;
   speedHistory = incoming.slice(-SPEED_HISTORY_MAX);
+  speedHistoryRev++;
 }
 
 function pushSpeedSample(sample) {
@@ -643,6 +693,7 @@ function pushSpeedSample(sample) {
     speedHistory.push(sample);
     if (speedHistory.length > SPEED_HISTORY_MAX) speedHistory.shift();
   }
+  speedHistoryRev++;
 }
 
 function applyLivePatch(msg) {
@@ -661,7 +712,7 @@ function applyLivePatch(msg) {
         state.members.push(incoming);
       }
       if (detailBotName && incoming.name === detailBotName) detailTouched = true;
-      if (followBotEnabled && focusedBotName === incoming.name && incoming.pos_x != null && incoming.pos_z != null && focusMapOnPos) {
+      if (!document.hidden && followBotEnabled && focusedBotName === incoming.name && incoming.pos_x != null && incoming.pos_z != null && focusMapOnPos) {
         focusMapOnPos(incoming.pos_x, incoming.pos_z, Math.max(mapZoom, 2.2));
       }
     }
@@ -692,7 +743,7 @@ function applyLivePatch(msg) {
   }
   if (Array.isArray(msg.logs)) {
     state.logs = msg.logs;
-    if (activeTab === 'logs') renderLogs();
+    if (activeTab === 'logs') scheduleRender('logs');
   }
   if (Array.isArray(msg.blocks_flat) && msg.blocks_flat.length > 0) {
     applyLiveBlocksFlat(msg.blocks_flat, msg.tile_versions || null);
@@ -761,16 +812,7 @@ async function loadState(includeCells = true) {
     if (!state.regions.some((r) => r.id === selectedId) && state.regions.length > 0) {
       selectedId = state.regions[0].id;
     }
-    try {
-      localStorage.setItem(STATE_CACHE_KEY, JSON.stringify({
-        regions: state.regions,
-        members: state.members,
-        logs: state.logs,
-        waypoints: state.waypoints,
-        summary: state.summary,
-        speed_history: speedHistory,
-      }));
-    } catch {}
+    persistStateCache(includeCells);
     updateLiveBadge();
     scheduleRender('all');
   } catch (err) {
@@ -859,6 +901,31 @@ function scheduleAnalyticsRender() {
   }
 }
 
+function persistStateCache(force = false) {
+  const now = Date.now();
+  if (!force && lastStateCacheSaveAt > 0 && (now - lastStateCacheSaveAt) < 10000) return;
+  lastStateCacheSaveAt = now;
+  try {
+    localStorage.setItem(STATE_CACHE_KEY, JSON.stringify({
+      regions: state.regions,
+      members: state.members,
+      logs: state.logs,
+      waypoints: state.waypoints,
+      summary: state.summary,
+      speed_history: speedHistory,
+    }));
+  } catch {}
+}
+
+function renderTickPatch() {
+  renderSummary();
+  renderAlerts();
+  renderGrid();
+  renderMarkers();
+  renderInspector();
+  if (activeTab === 'team') renderMembers();
+}
+
 function renderLivePatch() {
   renderSummary();
   renderAlerts();
@@ -893,7 +960,7 @@ function renderAll() {
 // ==================== HEAT PULSE, WAYPOINTS, MEASURE & ANALYTICS ====================
 
 function pushHeatCells(flat) {
-  if (replayActive) return;
+  if (replayActive || document.hidden) return;
   if (!Array.isArray(flat) || flat.length < 2) return;
   const now = performance.now();
   for (let i = 0; i + 1 < flat.length; i += 2) {
@@ -1228,6 +1295,7 @@ async function fetchHistory(range = historyRange) {
     historySamplesRange = data.range || range;
     historyStats = data.stats || null;
     historyStatsRange = data.range || range;
+    historyDataRev++;
     if (Array.isArray(data.speed_history) && data.speed_history.length > 0) {
       mergeSpeedHistory(data.speed_history);
     }
@@ -1247,96 +1315,117 @@ function renderHistoryChart() {
   if (!canvas) return;
   const samples = getActiveHistorySamples();
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const cssW = canvas.clientWidth || 340;
-  const cssH = canvas.clientHeight || 112;
+  if (histCssW <= 0 || histCssH <= 0) {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w > 0 && h > 0) {
+      histCssW = w;
+      histCssH = h;
+    }
+  }
+  const cssW = histCssW || 340;
+  const cssH = histCssH || 112;
   if (cssW <= 0 || cssH <= 0) return;
   const tw = Math.round(cssW * dpr);
   const th = Math.round(cssH * dpr);
-  if (canvas.width !== tw || canvas.height !== th) {
-    canvas.width = tw;
-    canvas.height = th;
-  }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cssW, cssH);
+  const rev = historyRange === '10m' ? speedHistoryRev : historyDataRev;
+  const canvasSig = `${historyRange}|${rev}|${tw}x${th}|${samples.length}|${hoveredHistoryIdx}`;
+  if (canvasSig !== lastHistCanvasSig) {
+    lastHistCanvasSig = canvasSig;
+    if (canvas.width !== tw || canvas.height !== th) {
+      canvas.width = tw;
+      canvas.height = th;
+      histCtx = null;
+    }
+    if (!histCtx || histCtx.canvas !== canvas) histCtx = canvas.getContext('2d');
+    const ctx = histCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
 
-  // Grid lines
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
-  ctx.lineWidth = 1;
-  for (let i = 1; i <= 3; i++) {
-    const gy = (cssH - 18) * (i / 4) + 6;
-    ctx.beginPath();
-    ctx.moveTo(6, gy);
-    ctx.lineTo(cssW - 6, gy);
-    ctx.stroke();
-  }
-
-  if (samples.length === 0) {
-    ctx.fillStyle = '#a39ead';
-    ctx.font = '11px sans-serif';
-    ctx.fillText('Đang thu thập dữ liệu tốc độ...', 12, cssH / 2);
-  } else {
-    const vals = samples.map((s) => Number(s.bpm || 0));
-    const maxVal = Math.max(20, Math.ceil(Math.max(...vals) * 1.12));
-    const pts = vals.map((v, i) => [
-      vals.length === 1 ? cssW / 2 : 8 + (i / (vals.length - 1)) * (cssW - 16),
-      cssH - 18 - (v / maxVal) * (cssH - 28),
-    ]);
-
-    if (pts.length >= 2) {
-      const grad = ctx.createLinearGradient(0, 6, 0, cssH - 18);
-      grad.addColorStop(0, 'rgba(184, 92, 255, 0.36)');
-      grad.addColorStop(1, 'rgba(184, 92, 255, 0.02)');
+    // Grid lines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i <= 3; i++) {
+      const gy = (cssH - 18) * (i / 4) + 6;
       ctx.beginPath();
-      ctx.moveTo(pts[0][0], cssH - 18);
-      for (const [x, y] of pts) ctx.lineTo(x, y);
-      ctx.lineTo(pts[pts.length - 1][0], cssH - 18);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
-
-      ctx.beginPath();
-      pts.forEach(([x, y], i) => {
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.strokeStyle = '#b85cff';
-      ctx.lineWidth = 2;
+      ctx.moveTo(6, gy);
+      ctx.lineTo(cssW - 6, gy);
       ctx.stroke();
     }
 
-    const last = pts[pts.length - 1];
-    ctx.fillStyle = '#34d3bd';
-    ctx.beginPath();
-    ctx.arc(last[0], last[1], 3, 0, Math.PI * 2);
-    ctx.fill();
+    if (samples.length === 0) {
+      ctx.fillStyle = '#a39ead';
+      ctx.font = '11px sans-serif';
+      ctx.fillText('Đang thu thập dữ liệu tốc độ...', 12, cssH / 2);
+    } else {
+      let maxRaw = 0;
+      const vals = new Array(samples.length);
+      for (let i = 0; i < samples.length; i++) {
+        const v = Number(samples[i].bpm || 0);
+        vals[i] = v;
+        if (v > maxRaw) maxRaw = v;
+      }
+      const maxVal = Math.max(20, Math.ceil(maxRaw * 1.12));
+      const pts = vals.map((v, i) => [
+        vals.length === 1 ? cssW / 2 : 8 + (i / (vals.length - 1)) * (cssW - 16),
+        cssH - 18 - (v / maxVal) * (cssH - 28),
+      ]);
 
-    if (hoveredHistoryIdx >= 0 && hoveredHistoryIdx < pts.length) {
-      const [hx, hy] = pts[hoveredHistoryIdx];
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(hx, 6);
-      ctx.lineTo(hx, cssH - 18);
-      ctx.stroke();
+      if (pts.length >= 2) {
+        const grad = ctx.createLinearGradient(0, 6, 0, cssH - 18);
+        grad.addColorStop(0, 'rgba(184, 92, 255, 0.36)');
+        grad.addColorStop(1, 'rgba(184, 92, 255, 0.02)');
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], cssH - 18);
+        for (const [x, y] of pts) ctx.lineTo(x, y);
+        ctx.lineTo(pts[pts.length - 1][0], cssH - 18);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
 
+        ctx.beginPath();
+        pts.forEach(([x, y], i) => {
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = '#b85cff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      const last = pts[pts.length - 1];
+      ctx.fillStyle = '#34d3bd';
       ctx.beginPath();
-      ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#fff';
+      ctx.arc(last[0], last[1], 3, 0, Math.PI * 2);
       ctx.fill();
-    }
 
-    ctx.fillStyle = '#a39ead';
-    ctx.font = '10px monospace';
-    const startTxt = formatClock(samples[0].ts);
-    const endTxt = formatClock(samples[samples.length - 1].ts);
-    const endW = ctx.measureText(endTxt).width;
-    const startW = ctx.measureText(startTxt).width;
-    const endX = Math.max(8, cssW - endW - 8);
-    if (startTxt && samples.length > 1 && endX > startW + 16) {
-      ctx.fillText(startTxt, 8, cssH - 4);
+      if (hoveredHistoryIdx >= 0 && hoveredHistoryIdx < pts.length) {
+        const [hx, hy] = pts[hoveredHistoryIdx];
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hx, 6);
+        ctx.lineTo(hx, cssH - 18);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+      }
+
+      ctx.fillStyle = '#a39ead';
+      ctx.font = '10px monospace';
+      const startTxt = formatClock(samples[0].ts);
+      const endTxt = formatClock(samples[samples.length - 1].ts);
+      const endW = ctx.measureText(endTxt).width;
+      const startW = ctx.measureText(startTxt).width;
+      const endX = Math.max(8, cssW - endW - 8);
+      if (startTxt && samples.length > 1 && endX > startW + 16) {
+        ctx.fillText(startTxt, 8, cssH - 4);
+      }
+      if (endTxt) ctx.fillText(endTxt, endX, cssH - 4);
     }
-    if (endTxt) ctx.fillText(endTxt, endX, cssH - 4);
   }
 
   if (statsBox) {
@@ -1356,12 +1445,16 @@ function renderHistoryChart() {
     const rateForEta = useServerStats ? (historyStats.sustainedBpm || avg) : avg;
     const remLive = Number(state.summary?.remainingBlocks || 0);
     const etaMin = rateForEta > 0 && remLive > 0 ? (remLive / rateForEta) : null;
-    statsBox.innerHTML = `
+    const nextStatsHtml = `
       <div class="logi-item"><span>Trung bình (${historyRange})</span><strong>${fmt(avg)} b/p</strong></div>
       <div class="logi-item"><span>Đỉnh (${historyRange})</span><strong>${fmt(pk)} b/p</strong></div>
       <div class="logi-item"><span>Đã đặt trong mốc</span><strong>${fmt(delta)} block</strong></div>
       <div class="logi-item"><span>ETA ổn định</span><strong>${etaMin ? formatDurationMinutes(etaMin) : '-'}</strong></div>
     `;
+    if (nextStatsHtml !== lastHistStatsHtml) {
+      lastHistStatsHtml = nextStatsHtml;
+      statsBox.innerHTML = nextStatsHtml;
+    }
   }
 }
 
@@ -1538,24 +1631,45 @@ function renderAnalytics() {
   }
 }
 
+const lastKpiTexts = Object.create(null);
+function setTextIfChanged(id, value) {
+  if (lastKpiTexts[id] === value) return;
+  const node = el(id);
+  if (!node) return;
+  lastKpiTexts[id] = value;
+  node.textContent = value;
+}
+let lastKpiBarWidth = '';
+let lastKpiBarAria = '';
+
 function renderSummary() {
   const s = state.summary || {};
   const placed = Number(s.placedBlocks || 0);
   const total = Number(s.totalBlocks || 0);
   const remaining = Math.max(0, total - placed);
   const pctClamped = Math.min(100, Math.max(0, Number(s.percent || 0)));
-  el('kpiProgress').textContent = `${fmt(placed)} / ${fmt(total)}`;
-  const kpiBar = el('kpiBar');
-  if (kpiBar) {
-    kpiBar.style.width = `${pctClamped}%`;
-    kpiBar.setAttribute('aria-valuenow', String(Math.round(pctClamped)));
+  setTextIfChanged('kpiProgress', `${fmt(placed)} / ${fmt(total)}`);
+  const widthStr = `${pctClamped}%`;
+  const ariaStr = String(Math.round(pctClamped));
+  if (widthStr !== lastKpiBarWidth || ariaStr !== lastKpiBarAria) {
+    const kpiBar = el('kpiBar');
+    if (kpiBar) {
+      if (widthStr !== lastKpiBarWidth) {
+        kpiBar.style.width = widthStr;
+        lastKpiBarWidth = widthStr;
+      }
+      if (ariaStr !== lastKpiBarAria) {
+        kpiBar.setAttribute('aria-valuenow', ariaStr);
+        lastKpiBarAria = ariaStr;
+      }
+    }
   }
-  el('kpiPercent').textContent = `${s.percent || 0}% hoàn thành`;
+  setTextIfChanged('kpiPercent', `${s.percent || 0}% hoàn thành`);
 
   const onlineBots = state.members.filter(isBotOnline);
   const totalBpm = onlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
   const roundedBpm = Math.round(totalBpm);
-  el('kpiSpeed').textContent = `${fmt(roundedBpm)} b/phút`;
+  setTextIfChanged('kpiSpeed', `${fmt(roundedBpm)} b/phút`);
 
   const nextTitle = onlineBots.length > 0
     ? `${s.percent || 0}% • ${onlineBots.length} bot | Eye Logo Command`
@@ -1565,15 +1679,17 @@ function renderSummary() {
     lastDocTitle = nextTitle;
   }
 
+  let etaStr;
   if (onlineBots.length === 0) {
-    el('kpiEta').textContent = `${state.members.length} bot offline`;
+    etaStr = `${state.members.length} bot offline`;
   } else if (roundedBpm > 0 && remaining > 0) {
-    el('kpiEta').textContent = `${onlineBots.length} online • ETA ${formatDurationMinutes(remaining / roundedBpm)}`;
+    etaStr = `${onlineBots.length} online • ETA ${formatDurationMinutes(remaining / roundedBpm)}`;
   } else if (roundedBpm === 0) {
-    el('kpiEta').textContent = `${onlineBots.length} online • Đang chờ đặt block`;
+    etaStr = `${onlineBots.length} online • Đang chờ đặt block`;
   } else {
-    el('kpiEta').textContent = `${onlineBots.length} online • ${fmt(roundedBpm * 60)} b/giờ`;
+    etaStr = `${onlineBots.length} online • ${fmt(roundedBpm * 60)} b/giờ`;
   }
+  setTextIfChanged('kpiEta', etaStr);
 
   renderSpeedSparkline();
 
@@ -1582,34 +1698,47 @@ function renderSummary() {
   }
   lastDoneCount = s.doneRegions || 0;
 
-  el('kpiRegions').textContent = `${s.doneRegions || 0} / ${s.totalRegions || 16}`;
-  el('kpiRegionsSub').textContent = `${s.activeRegions || 0} khu đang build / chờ duyệt`;
+  setTextIfChanged('kpiRegions', `${s.doneRegions || 0} / ${s.totalRegions || 16}`);
+  setTextIfChanged('kpiRegionsSub', `${s.activeRegions || 0} khu đang build / chờ duyệt`);
 
   const obsRem = s.obsRemaining !== undefined ? Number(s.obsRemaining) : Number(s.totalObs || 0);
   const obsBoxesRem = s.obsShulkersRemaining !== undefined ? Number(s.obsShulkersRemaining) : Number(s.obsShulkersTotal || 0);
-  el('kpiObs').textContent = fmt(obsRem);
-  el('kpiObsShulkers').textContent = `~${fmt(obsBoxesRem)} box (tổng ${fmt(s.obsShulkersTotal || Math.ceil(obsRem / 1728))})`;
+  setTextIfChanged('kpiObs', fmt(obsRem));
+  setTextIfChanged('kpiObsShulkers', `~${fmt(obsBoxesRem)} box (tổng ${fmt(s.obsShulkersTotal || Math.ceil(obsRem / 1728))})`);
 
   const cryRem = s.cryRemaining !== undefined ? Number(s.cryRemaining) : Number(s.totalCry || 0);
   const cryBoxesRem = s.cryShulkersRemaining !== undefined ? Number(s.cryShulkersRemaining) : Number(s.cryShulkersTotal || 0);
-  el('kpiCry').textContent = fmt(cryRem);
-  el('kpiCryShulkers').textContent = `~${fmt(cryBoxesRem)} box (tổng ${fmt(s.cryShulkersTotal || Math.ceil(cryRem / 1728))})`;
+  setTextIfChanged('kpiCry', fmt(cryRem));
+  setTextIfChanged('kpiCryShulkers', `~${fmt(cryBoxesRem)} box (tổng ${fmt(s.cryShulkersTotal || Math.ceil(cryRem / 1728))})`);
 }
 
 function renderSpeedSparkline() {
   const canvas = el('speedSparkline');
   if (!canvas) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const cssW = canvas.clientWidth || 128;
-  const cssH = canvas.clientHeight || 28;
+  if (sparkCssW <= 0 || sparkCssH <= 0) {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w > 0 && h > 0) {
+      sparkCssW = w;
+      sparkCssH = h;
+    }
+  }
+  const cssW = sparkCssW || 128;
+  const cssH = sparkCssH || 28;
   if (cssW <= 0 || cssH <= 0) return;
   const targetW = Math.round(cssW * dpr);
   const targetH = Math.round(cssH * dpr);
+  const sparkSig = `${speedHistoryRev}|${targetW}x${targetH}|${speedHistory.length}|${hoveredSparkIdx}`;
+  if (sparkSig === lastSparkSig) return;
+  lastSparkSig = sparkSig;
   if (canvas.width !== targetW || canvas.height !== targetH) {
     canvas.width = targetW;
     canvas.height = targetH;
+    sparkCtx = null;
   }
-  const ctx = canvas.getContext('2d');
+  if (!sparkCtx || sparkCtx.canvas !== canvas) sparkCtx = canvas.getContext('2d');
+  const ctx = sparkCtx;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
 
@@ -1622,8 +1751,14 @@ function renderSpeedSparkline() {
   ctx.stroke();
 
   if (speedHistory.length === 0) return;
-  const vals = speedHistory.map((p) => Number(p.bpm || 0));
-  const maxVal = Math.max(20, Math.ceil(Math.max(...vals) * 1.12));
+  let maxRaw = 0;
+  const vals = new Array(speedHistory.length);
+  for (let i = 0; i < speedHistory.length; i++) {
+    const v = Number(speedHistory[i].bpm || 0);
+    vals[i] = v;
+    if (v > maxRaw) maxRaw = v;
+  }
+  const maxVal = Math.max(20, Math.ceil(maxRaw * 1.12));
   const pts = vals.map((v, i) => {
     const x = vals.length === 1 ? cssW / 2 : 2 + (i / (vals.length - 1)) * (cssW - 4);
     const y = cssH - 4 - (v / maxVal) * (cssH - 8);
@@ -1750,14 +1885,22 @@ function renderAlerts() {
 
   const sig = alerts.map((a) => a.sigKey).join('|');
   if (alerts.length === 0) {
-    strip.classList.add('hidden');
+    if (lastAlertStripHidden !== true) {
+      strip.classList.add('hidden');
+      lastAlertStripHidden = true;
+      stageRectDirty = true;
+    }
     if (strip.innerHTML) strip.innerHTML = '';
     lastAlertSig = '';
     alertsInitialized = true;
     return;
   }
 
-  strip.classList.remove('hidden');
+  if (lastAlertStripHidden !== false) {
+    strip.classList.remove('hidden');
+    lastAlertStripHidden = false;
+    stageRectDirty = true;
+  }
   const shown = alerts.slice(0, 8);
   if (sig !== lastAlertSig) {
     strip.innerHTML = '';
@@ -1857,12 +2000,36 @@ function computeClientTeamSectors() {
 function renderTrailCanvas() {
   const canvas = el('trailCanvas');
   if (!canvas || trailHidden) return;
-  const ctx = canvas.getContext('2d');
   const w = canvas.width;
   const h = canvas.height;
+  const teamSectors = computeClientTeamSectors();
+  const sigParts = [];
+  for (let i = 0; i < teamSectors.regions.length; i++) {
+    const item = teamSectors.regions[i];
+    sigParts.push(`S:${item.reg.id}:${item.slices.length}`);
+  }
+  const liveNames = new Set();
+  for (const m of state.members) {
+    liveNames.add(m.name);
+    if (m.pos_x == null || m.pos_z == null) continue;
+    const online = isBotOnline(m);
+    const tele = getTele(m);
+    sigParts.push(`${m.name}:${online ? 1 : 0}:${m.current_region || ''}:${m.pos_x},${m.pos_z}:${online && tele.target ? tele.target : ''}`);
+  }
+  for (const name of botTrails.keys()) {
+    if (!liveNames.has(name)) {
+      botTrails.delete(name);
+      sigParts.push(`D:${name}`);
+    }
+  }
+  const trailSig = sigParts.join('|');
+  if (trailSig === lastTrailSig) return;
+  lastTrailSig = trailSig;
+
+  if (!trailCtx || trailCtx.canvas !== canvas) trailCtx = canvas.getContext('2d');
+  const ctx = trailCtx;
   ctx.clearRect(0, 0, w, h);
 
-  const teamSectors = computeClientTeamSectors();
   if (teamSectors.regions.length > 0) {
     ctx.save();
     ctx.setLineDash([5, 4]);
@@ -1882,9 +2049,7 @@ function renderTrailCanvas() {
     ctx.restore();
   }
 
-  const liveNames = new Set();
   for (const m of state.members) {
-    liveNames.add(m.name);
     if (m.pos_x == null || m.pos_z == null) continue;
     const px = ((m.pos_x - MAP_MIN_X) / MAP_W) * w;
     const pz = ((m.pos_z - MAP_MIN_Z) / MAP_H) * h;
@@ -1939,9 +2104,6 @@ function renderTrailCanvas() {
         }
       }
     }
-  }
-  for (const name of botTrails.keys()) {
-    if (!liveNames.has(name)) botTrails.delete(name);
   }
 }
 
@@ -2209,9 +2371,15 @@ function renderGrid() {
     }
     if (rec.node.className !== nextClass) rec.node.className = nextClass;
     const isSel = r.id === selectedId;
-    rec.node.setAttribute('aria-pressed', String(isSel));
+    if (rec.ariaPressed !== isSel) {
+      rec.ariaPressed = isSel;
+      rec.node.setAttribute('aria-pressed', String(isSel));
+    }
     const cellAria = `Khu ${r.id}, ${STATUS_LABEL[r.status] || r.status}, ${pct}%${hasBots ? `, bot: ${activeBots.join(', ')}` : ''}`;
-    if (rec.node.getAttribute('aria-label') !== cellAria) rec.node.setAttribute('aria-label', cellAria);
+    if (rec.ariaLabel !== cellAria) {
+      rec.ariaLabel = cellAria;
+      rec.node.setAttribute('aria-label', cellAria);
+    }
     if (rec.idEl.textContent !== r.id) rec.idEl.textContent = r.id;
     const pctStr = `${pct}%`;
     if (rec.pctEl.textContent !== pctStr) rec.pctEl.textContent = pctStr;
@@ -2232,10 +2400,11 @@ function layoutBotLabels() {
   for (const m of state.members) {
     const dot = markerNodeMap.get(m.name);
     if (!dot) continue;
-    const x = parseFloat(dot.style.left);
-    const y = parseFloat(dot.style.top);
+    const meta = markerMetaMap.get(dot);
+    const x = meta ? meta.leftPct : parseFloat(dot.style.left);
+    const y = meta ? meta.topPct : parseFloat(dot.style.top);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    items.push({ name: m.name, dot, x, y, online: isBotOnline(m) });
+    items.push({ name: m.name, dot, meta, x, y, online: isBotOnline(m) });
   }
   items.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
   const threshX = 6.5 / Math.max(1, mapZoom);
@@ -2252,7 +2421,10 @@ function layoutBotLabels() {
       }
       if (usedDy.has(chosenDy)) chosenDy = (near.length % 2 === 0 ? 1 : -1) * Math.ceil(near.length / 2) * 20;
     }
-    it.dot.style.setProperty('--label-dy', `${chosenDy}px`);
+    if (!it.meta || it.meta.dy !== chosenDy) {
+      if (it.meta) it.meta.dy = chosenDy;
+      it.dot.style.setProperty('--label-dy', `${chosenDy}px`);
+    }
     placed.push({ x: it.x, y: it.y, dy: chosenDy });
   }
 }
@@ -2303,13 +2475,28 @@ function renderMarkers() {
         }
       });
       markerNodeMap.set(m.name, dot);
+      markerMetaMap.set(dot, { leftPct: NaN, topPct: NaN, leftStr: '', topStr: '', ariaLabel: '', dy: null });
       layer.appendChild(dot);
     }
+    const meta = markerMetaMap.get(dot);
     if (dot.className !== nextClass) dot.className = nextClass;
-    dot.style.left = `${leftPct}%`;
-    dot.style.top = `${topPct}%`;
+    const leftStr = `${leftPct}%`;
+    const topStr = `${topPct}%`;
+    if (meta.leftStr !== leftStr) {
+      meta.leftStr = leftStr;
+      meta.leftPct = leftPct;
+      dot.style.left = leftStr;
+    }
+    if (meta.topStr !== topStr) {
+      meta.topStr = topStr;
+      meta.topPct = topPct;
+      dot.style.top = topStr;
+    }
     if (dot.title !== titleStr) dot.title = titleStr;
-    if (dot.getAttribute('aria-label') !== titleStr) dot.setAttribute('aria-label', titleStr);
+    if (meta.ariaLabel !== titleStr) {
+      meta.ariaLabel = titleStr;
+      dot.setAttribute('aria-label', titleStr);
+    }
     const label = dot.firstElementChild;
     if (label && label.textContent !== labelStr) label.textContent = labelStr;
   }
@@ -2362,17 +2549,30 @@ function renderMarkers() {
         }
       });
       strangerNodeMap.set(skey, dot);
+      strangerMetaMap.set(dot, { leftStr: '', topStr: '', ariaLabel: '' });
       layer.appendChild(dot);
     }
+    const smeta = strangerMetaMap.get(dot);
     dot.dataset.sname = s.name;
     dot.dataset.sx = String(s.x);
     dot.dataset.sy = String(s.y ?? 319);
     dot.dataset.sz = String(s.z);
     if (dot.className !== nextClass) dot.className = nextClass;
-    dot.style.left = `${leftPct}%`;
-    dot.style.top = `${topPct}%`;
+    const leftStr = `${leftPct}%`;
+    const topStr = `${topPct}%`;
+    if (smeta.leftStr !== leftStr) {
+      smeta.leftStr = leftStr;
+      dot.style.left = leftStr;
+    }
+    if (smeta.topStr !== topStr) {
+      smeta.topStr = topStr;
+      dot.style.top = topStr;
+    }
     if (dot.title !== titleStr) dot.title = titleStr;
-    if (dot.getAttribute('aria-label') !== titleStr) dot.setAttribute('aria-label', titleStr);
+    if (smeta.ariaLabel !== titleStr) {
+      smeta.ariaLabel = titleStr;
+      dot.setAttribute('aria-label', titleStr);
+    }
     const lbl = dot.firstElementChild;
     if (lbl && lbl.textContent !== labelStr) lbl.textContent = labelStr;
   }
@@ -2789,9 +2989,32 @@ function renderRegionsBreakdown() {
   }
 }
 
+let logsClickBound = false;
 function renderLogs() {
   const list = el('logsList');
   if (!list) return;
+  if (!logsClickBound) {
+    logsClickBound = true;
+    list.addEventListener('click', (ev) => {
+      const botBtn = ev.target.closest('[data-log-bot]');
+      if (botBtn) {
+        const actor = botBtn.getAttribute('data-log-bot');
+        if (actor) focusBotByName(actor, 2.5);
+        return;
+      }
+      const regBtn = ev.target.closest('[data-log-region]');
+      if (regBtn) {
+        const rid = regBtn.getAttribute('data-log-region');
+        const reg = state.regions.find((x) => x.id === rid);
+        if (!reg) return;
+        selectedId = reg.id;
+        savePrefs();
+        renderGrid();
+        renderInspector();
+        if (focusMapOnPos) focusMapOnPos(reg.center_x, reg.center_z, 2.0);
+      }
+    });
+  }
   const all = Array.isArray(state.logs) ? state.logs : [];
   const q = logSearchQuery.toLowerCase();
   const filtered = all.filter((l) => {
@@ -2810,6 +3033,7 @@ function renderLogs() {
   const nextLogsSig = JSON.stringify([logActionFilter, q, memberNames, filtered.map((l) => [l.id, l.created_at, l.actor, l.region_id, l.action, l.detail])]);
   if (nextLogsSig === lastLogsSig) return;
   lastLogsSig = nextLogsSig;
+  const memberNameSet = new Set(memberNames);
   const frag = document.createDocumentFragment();
   for (const l of filtered) {
     const t = formatClock(l.created_at);
@@ -2817,7 +3041,7 @@ function renderLogs() {
     const bm = actionBadgeMeta(l.action);
     const item = document.createElement('div');
     item.className = 'list-item';
-    const hasBot = memberNames.includes(l.actor);
+    const hasBot = memberNameSet.has(l.actor);
     item.innerHTML = `
       <div>
         <span class="log-badge ${bm.cls}">${bm.label}</span>
@@ -2827,16 +3051,6 @@ function renderLogs() {
       </div>
       <span class="item-sub mono" title="${esc(fullTime)}">${esc(t)}</span>
     `;
-    item.querySelector('[data-log-bot]')?.addEventListener('click', () => focusBotByName(l.actor, 2.5));
-    item.querySelector('[data-log-region]')?.addEventListener('click', () => {
-      const reg = state.regions.find((x) => x.id === l.region_id);
-      if (!reg) return;
-      selectedId = reg.id;
-      savePrefs();
-      renderGrid();
-      renderInspector();
-      if (focusMapOnPos) focusMapOnPos(reg.center_x, reg.center_z, 2.0);
-    });
     frag.appendChild(item);
   }
   list.innerHTML = '';
@@ -2924,6 +3138,9 @@ function activateTab(tabName) {
   savePrefs();
   if (activeTab === 'team') renderMembers();
   else if (activeTab === 'analytics') {
+    histCssW = 0;
+    histCssH = 0;
+    lastHistCanvasSig = '';
     renderAnalytics();
     fetchHistory(historyRange);
   }
@@ -2969,33 +3186,39 @@ function updateLiveBadge() {
   const badge = el('liveBadge');
   const text = el('liveText');
   if (!badge || !text) return;
-  badge.classList.remove('ok', 'warn', 'bad');
+  let nextState;
+  let nextText;
   if (isOffline) {
-    badge.classList.add('bad');
-    text.textContent = 'Ngoại tuyến (chờ mạng)';
-    return;
-  }
-  if (usingPolling) {
+    nextState = 'bad';
+    nextText = 'Ngoại tuyến (chờ mạng)';
+  } else if (usingPolling) {
     const lagSec = lastSyncAt > 0 ? Math.max(0, Math.floor((Date.now() - lastSyncAt) / 1000)) : 0;
-    badge.classList.add('warn');
-    text.textContent = lagSec >= 15 ? `Dự phòng • trễ ${lagSec}s` : 'Dự phòng (Polling)';
-    return;
-  }
-  if (hadSseDisconnect || !eventSource || eventSource.readyState !== EventSource.OPEN) {
-    badge.classList.add('bad');
-    text.textContent = 'Mất kết nối, đang thử lại...';
-    return;
-  }
-  const lagSec = lastSseActivityAt > 0 ? Math.max(0, Math.floor((Date.now() - lastSseActivityAt) / 1000)) : 0;
-  if (lagSec >= 15) {
-    badge.classList.add('warn');
-    text.textContent = `Live • trễ ${lagSec}s`;
-  } else if (lastApiRttMs >= 600) {
-    badge.classList.add('warn');
-    text.textContent = `Live • ${lastApiRttMs}ms`;
+    nextState = 'warn';
+    nextText = lagSec >= 15 ? `Dự phòng • trễ ${lagSec}s` : 'Dự phòng (Polling)';
+  } else if (hadSseDisconnect || !eventSource || eventSource.readyState !== EventSource.OPEN) {
+    nextState = 'bad';
+    nextText = 'Mất kết nối, đang thử lại...';
   } else {
-    badge.classList.add('ok');
-    text.textContent = lastApiRttMs > 0 ? `Live • ${lastApiRttMs}ms` : 'Live Sync';
+    const lagSec = lastSseActivityAt > 0 ? Math.max(0, Math.floor((Date.now() - lastSseActivityAt) / 1000)) : 0;
+    if (lagSec >= 15) {
+      nextState = 'warn';
+      nextText = `Live • trễ ${lagSec}s`;
+    } else if (lastApiRttMs >= 600) {
+      nextState = 'warn';
+      nextText = `Live • ${lastApiRttMs}ms`;
+    } else {
+      nextState = 'ok';
+      nextText = lastApiRttMs > 0 ? `Live • ${lastApiRttMs}ms` : 'Live Sync';
+    }
+  }
+  if (nextState !== lastLiveBadgeCls) {
+    badge.classList.remove('ok', 'warn', 'bad');
+    badge.classList.add(nextState);
+    lastLiveBadgeCls = nextState;
+  }
+  if (nextText !== lastLiveBadgeText) {
+    text.textContent = nextText;
+    lastLiveBadgeText = nextText;
   }
 }
 
@@ -3202,8 +3425,7 @@ function connectSSE(isProbe = false) {
       if (msg.sample) pushSpeedSample(msg.sample);
       if (msg.summary) state.summary = msg.summary;
       if (!document.hidden) {
-        renderSummary();
-        if (activeTab === 'analytics') renderHistoryChart();
+        scheduleRender('summary');
       }
       updateLiveBadge();
       return;
@@ -3214,8 +3436,7 @@ function connectSSE(isProbe = false) {
       }
       if (msg.reason === 'waypoint' && Array.isArray(msg.waypoints)) {
         state.waypoints = msg.waypoints;
-        renderWaypoints();
-        if (activeTab === 'analytics') renderWaypointsList();
+        scheduleRender('waypoints');
         return;
       }
       if (msg.region && msg.summary) {
@@ -3319,9 +3540,15 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   const staleMs = lastSseActivityAt > 0 ? Date.now() - lastSseActivityAt : Infinity;
-  if (!eventSource || eventSource.readyState !== EventSource.OPEN || staleMs > 20000) {
+  const connectingFresh = eventSource
+    && eventSource.readyState === EventSource.CONNECTING
+    && sseConnectStartedAt > 0
+    && (Date.now() - sseConnectStartedAt) < 10000;
+  if (!connectingFresh && (!eventSource || eventSource.readyState !== EventSource.OPEN || staleMs > 20000)) {
     connectSSE(false);
-    loadState(true).catch(() => {});
+    if (!reloadInFlight && (!hasBootstrappedCells || staleMs > 20000)) {
+      loadState(true).catch(() => {});
+    }
   }
 });
 
@@ -3842,11 +4069,15 @@ function applyLiveBlocksFlat(flat, tileVersions) {
   if (!Array.isArray(flat) || flat.length < 3) return;
   if (tileVersions && typeof tileVersions === 'object') {
     for (const [k, v] of Object.entries(tileVersions)) {
+      const nextV = Number(v) || 1;
       const prev = tileIndex[k];
-      tileIndex[k] = { v: Number(v) || 1, n: prev ? prev.n : 1 };
+      if (!prev || prev.v < nextV) {
+        tileIndex[k] = { v: nextV, n: prev ? prev.n : 1 };
+      }
     }
   }
-  const touchedTiles = overviewBuf ? new Set() : null;
+  const now = Date.now();
+  const dirtyTiles = new Map();
   for (let i = 0; i + 2 < flat.length; i += 3) {
     const wx = Number(flat[i]);
     const wz = Number(flat[i + 1]);
@@ -3869,24 +4100,30 @@ function applyLiveBlocksFlat(flat, tileVersions) {
     const idx = (lz << 8) | lx;
     entry.buf[idx] = code;
     if (entry.imgU32) entry.imgU32[idx] = MAP_PALETTE_U32[code];
-    entry.lastUsed = Date.now();
+    entry.lastUsed = now;
     if (tileVersions && tileVersions[key] != null) {
-      entry.version = Number(tileVersions[key]) || entry.version;
+      const nextV = Number(tileVersions[key]) || 0;
+      if (nextV > entry.version) entry.version = nextV;
     }
-    if (touchedTiles) touchedTiles.add(entry);
-    if (code === 0) {
-      entry.ctx.clearRect(lx, lz, 1, 1);
+    let dirty = dirtyTiles.get(entry);
+    if (!dirty) {
+      dirty = { minX: lx, minZ: lz, maxX: lx, maxZ: lz };
+      dirtyTiles.set(entry, dirty);
     } else {
-      const style = getTileBlockStyle(code);
-      if (style) {
-        entry.ctx.fillStyle = style;
-        entry.ctx.fillRect(lx, lz, 1, 1);
-      }
+      if (lx < dirty.minX) dirty.minX = lx;
+      if (lz < dirty.minZ) dirty.minZ = lz;
+      if (lx > dirty.maxX) dirty.maxX = lx;
+      if (lz > dirty.maxZ) dirty.maxZ = lz;
     }
   }
-  if (touchedTiles && touchedTiles.size > 0) {
-    for (const ent of touchedTiles) {
-      patchOverviewFromTile(ent.tx, ent.tz, ent.buf);
+  if (dirtyTiles.size > 0) {
+    for (const [ent, d] of dirtyTiles.entries()) {
+      if (ent.imgData && ent.ctx) {
+        ent.ctx.putImageData(ent.imgData, 0, 0, d.minX, d.minZ, d.maxX - d.minX + 1, d.maxZ - d.minZ + 1);
+      }
+      if (overviewBuf) {
+        patchOverviewFromTile(ent.tx, ent.tz, ent.buf);
+      }
     }
   }
   overviewStale = true;
@@ -3942,8 +4179,9 @@ function syncVisibleTiles() {
     return;
   }
 
-  const sw = stage.clientWidth || 1;
-  const sh = stage.clientHeight || 1;
+  const size = getStageContentSize(stage);
+  const sw = size.width || 1;
+  const sh = size.height || 1;
   const u0 = Math.max(0, -mapPanX / (sw * mapZoom));
   const v0 = Math.max(0, -mapPanY / (sh * mapZoom));
   const u1 = Math.min(1, (sw - mapPanX) / (sw * mapZoom));
@@ -3980,19 +4218,40 @@ function syncVisibleTiles() {
   }
 }
 
+function invalidateStageRect(includeBorders = false) {
+  stageRectDirty = true;
+  if (includeBorders) stageBordersDirty = true;
+}
+
 function getStageContentRect(stage) {
+  if (!stage) return cachedStageRect;
+  if (!stageRectDirty && cachedStageRect.width > 0 && cachedStageRect.height > 0) {
+    return cachedStageRect;
+  }
   const sr = stage.getBoundingClientRect();
-  const cs = getComputedStyle(stage);
-  const bl = parseFloat(cs.borderLeftWidth) || 0;
-  const br = parseFloat(cs.borderRightWidth) || 0;
-  const bt = parseFloat(cs.borderTopWidth) || 0;
-  const bb = parseFloat(cs.borderBottomWidth) || 0;
-  return {
-    left: sr.left + bl,
-    top: sr.top + bt,
-    width: Math.max(0, sr.width - bl - br),
-    height: Math.max(0, sr.height - bt - bb),
+  if (stageBordersDirty) {
+    const cs = getComputedStyle(stage);
+    cachedStageBorders.bl = parseFloat(cs.borderLeftWidth) || 0;
+    cachedStageBorders.br = parseFloat(cs.borderRightWidth) || 0;
+    cachedStageBorders.bt = parseFloat(cs.borderTopWidth) || 0;
+    cachedStageBorders.bb = parseFloat(cs.borderBottomWidth) || 0;
+    stageBordersDirty = false;
+  }
+  cachedStageRect = {
+    left: sr.left + cachedStageBorders.bl,
+    top: sr.top + cachedStageBorders.bt,
+    width: Math.max(0, sr.width - cachedStageBorders.bl - cachedStageBorders.br),
+    height: Math.max(0, sr.height - cachedStageBorders.bt - cachedStageBorders.bb),
   };
+  stageRectDirty = false;
+  return cachedStageRect;
+}
+
+function getStageContentSize(stage) {
+  if (cachedStageRect.width > 0 && cachedStageRect.height > 0 && !stageBordersDirty) {
+    return cachedStageRect;
+  }
+  return getStageContentRect(stage);
 }
 
 function renderBlockGrid() {
@@ -4002,22 +4261,34 @@ function renderBlockGrid() {
   const showBlock = detail1x1Enabled && mapZoom >= 10 && !replayActive;
   const showChunk = detail1x1Enabled && mapZoom >= 6 && !replayActive;
   if (!showChunk) {
-    canvas.classList.add('hidden-layer');
+    if (lastBlockGridHidden !== true) {
+      canvas.classList.add('hidden-layer');
+      lastBlockGridHidden = true;
+      lastBlockGridKey = '';
+    }
     return;
   }
-  canvas.classList.remove('hidden-layer');
-  const cr = getStageContentRect(stage);
+  if (lastBlockGridHidden !== false) {
+    canvas.classList.remove('hidden-layer');
+    lastBlockGridHidden = false;
+  }
+  const cr = getStageContentSize(stage);
   const w = Math.max(1, cr.width || stage.clientWidth);
   const h = Math.max(1, cr.height || stage.clientHeight);
   const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const gridKey = `${w}|${h}|${dpr}|${mapZoom}|${mapPanX}|${mapPanY}|${showBlock ? 1 : 0}`;
+  if (gridKey === lastBlockGridKey) return;
+  lastBlockGridKey = gridKey;
   const snap = dpr <= 1 ? (v) => Math.round(v) + 0.5 : (v) => v;
   const tw = Math.max(1, Math.round(w * dpr));
   const th = Math.max(1, Math.round(h * dpr));
   if (canvas.width !== tw || canvas.height !== th) {
     canvas.width = tw;
     canvas.height = th;
+    blockGridCtx = null;
   }
-  const ctx = canvas.getContext('2d');
+  if (!blockGridCtx || blockGridCtx.canvas !== canvas) blockGridCtx = canvas.getContext('2d');
+  const ctx = blockGridCtx;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
@@ -4080,9 +4351,9 @@ function setupMapInteractions() {
   if (!stage || !viewport) return;
 
   function clampPan() {
-    const cr = getStageContentRect(stage);
-    const sw = cr.width || stage.clientWidth;
-    const sh = cr.height || stage.clientHeight;
+    const cr = getStageContentSize(stage);
+    const sw = cr.width;
+    const sh = cr.height;
     if (sw <= 0 || sh <= 0) return;
     const minX = sw - sw * mapZoom;
     const minY = sh - sh * mapZoom;
@@ -4095,30 +4366,61 @@ function setupMapInteractions() {
   const crispLayers = [el('gridOverlay'), el('waypointsLayer'), el('markersLayer')];
   let rafPending = false;
   let lastLayoutZoom = mapZoom;
+  let lastAppliedZoom = -1;
+  let lastAppliedPanX = NaN;
+  let lastAppliedPanY = NaN;
+  let lastAppliedW = -1;
+  let lastAppliedH = -1;
+  let lastAppliedLabel = '';
   function applyTransform() {
     clampPan();
     if (rafPending) return;
     rafPending = true;
     requestAnimationFrame(() => {
       rafPending = false;
-      const cr = getStageContentRect(stage);
+      const cr = getStageContentSize(stage);
       const sw = cr.width;
       const sh = cr.height;
+      const zoomChanged = Math.abs(mapZoom - lastAppliedZoom) > 1e-6;
+      const sizeChanged = sw !== lastAppliedW || sh !== lastAppliedH;
+      const panChanged = Math.abs(mapPanX - lastAppliedPanX) > 1e-4 || Math.abs(mapPanY - lastAppliedPanY) > 1e-4;
+      if (!zoomChanged && !sizeChanged && !panChanged) return;
+      lastAppliedZoom = mapZoom;
+      lastAppliedPanX = mapPanX;
+      lastAppliedPanY = mapPanY;
+      lastAppliedW = sw;
+      lastAppliedH = sh;
+
       viewport.style.transform = `translate3d(${mapPanX}px, ${mapPanY}px, 0) scale(${mapZoom})`;
-      viewport.style.setProperty('--zoom', String(mapZoom));
-      viewport.style.setProperty('--inv-zoom', String(Math.max(0.03125, 1 / mapZoom)));
-      const layerW = `${sw * mapZoom}px`;
-      const layerH = `${sh * mapZoom}px`;
       const layerTf = `translate3d(${mapPanX}px, ${mapPanY}px, 0)`;
-      for (const layer of crispLayers) {
-        if (!layer) continue;
-        layer.style.width = layerW;
-        layer.style.height = layerH;
-        layer.style.transform = layerTf;
+      if (zoomChanged || sizeChanged) {
+        viewport.style.setProperty('--zoom', String(mapZoom));
+        viewport.style.setProperty('--inv-zoom', String(Math.max(0.03125, 1 / mapZoom)));
+        const layerW = `${sw * mapZoom}px`;
+        const layerH = `${sh * mapZoom}px`;
+        for (const layer of crispLayers) {
+          if (!layer) continue;
+          layer.style.width = layerW;
+          layer.style.height = layerH;
+          layer.style.transform = layerTf;
+        }
+      } else {
+        for (const layer of crispLayers) {
+          if (!layer) continue;
+          layer.style.transform = layerTf;
+        }
       }
-      if (zoomLabel) zoomLabel.textContent = `${mapZoom.toFixed(1)}×`;
-      if (zoomInBtn) zoomInBtn.disabled = mapZoom >= MAX_MAP_ZOOM - 0.001;
-      if (zoomOutBtn) zoomOutBtn.disabled = mapZoom <= 1.001;
+      if (zoomLabel) {
+        const nextLbl = `${mapZoom.toFixed(1)}×`;
+        if (nextLbl !== lastAppliedLabel) {
+          lastAppliedLabel = nextLbl;
+          zoomLabel.textContent = nextLbl;
+        }
+      }
+      if (zoomChanged) {
+        if (zoomInBtn) zoomInBtn.disabled = mapZoom >= MAX_MAP_ZOOM - 0.001;
+        if (zoomOutBtn) zoomOutBtn.disabled = mapZoom <= 1.001;
+      }
       if (Math.abs(mapZoom - lastLayoutZoom) > 1e-4) {
         lastLayoutZoom = mapZoom;
         layoutBotLabels();
@@ -4133,14 +4435,16 @@ function setupMapInteractions() {
     const ox = clientX - rect.left;
     const oy = clientY - rect.top;
     const clamped = Math.max(1, Math.min(MAX_MAP_ZOOM, nextZoom));
-    if (Math.abs(clamped - mapZoom) < 1e-6) return;
+    if (Math.abs(clamped - mapZoom) < 1e-6) return false;
     const ratio = clamped / mapZoom;
     mapPanX = ox - (ox - mapPanX) * ratio;
     mapPanY = oy - (oy - mapPanY) * ratio;
     mapZoom = clamped;
     applyTransform();
+    return true;
   }
 
+  let lastHudText = '';
   function updateHudAt(clientX, clientY) {
     if (!hud) return;
     const rect = getStageContentRect(stage);
@@ -4158,7 +4462,11 @@ function setupMapInteractions() {
       const bCode = detail1x1Enabled ? getLoadedBlockCodeAtWorld(wx, wz) : -1;
       const bLabel = getBlockLabelFromCode(bCode);
       const extra = reg ? ` (${regPct}% • ${STATUS_LABEL[reg.status] || reg.status})` : '';
-      hud.textContent = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
+      const nextText = `X: ${wx} | Y: 319 | Z: ${wz} (Nether ${Math.round(wx / 8)}, ${Math.round(wz / 8)}) • Khu: ${rid}${extra}${bLabel}`;
+      if (nextText !== lastHudText) {
+        lastHudText = nextText;
+        hud.textContent = nextText;
+      }
     }
   }
 
@@ -4248,11 +4556,14 @@ function setupMapInteractions() {
       const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
       const midX = (p1.x + p2.x) / 2;
       const midY = (p1.y + p2.y) / 2;
-      mapPanX += midX - lastPinchMidX;
-      mapPanY += midY - lastPinchMidY;
+      const dMidX = midX - lastPinchMidX;
+      const dMidY = midY - lastPinchMidY;
+      mapPanX += dMidX;
+      mapPanY += dMidY;
       lastPinchMidX = midX;
       lastPinchMidY = midY;
-      zoomAt(pinchStartZoom * (dist / pinchStartDist), midX, midY);
+      const zoomed = zoomAt(pinchStartZoom * (dist / pinchStartDist), midX, midY);
+      if (!zoomed && (dMidX !== 0 || dMidY !== 0)) applyTransform();
       mapDragMoved = true;
       return;
     }
@@ -4277,7 +4588,7 @@ function setupMapInteractions() {
       panStartX = mapPanX;
       panStartY = mapPanY;
       stage.classList.add('dragging');
-    } else if (dragging && activePointers.size === 0) {
+    } else if (dragging && (activePointers.size === 0 || mapZoom <= 1)) {
       dragging = false;
       stage.classList.remove('dragging');
     }
@@ -4295,13 +4606,20 @@ function setupMapInteractions() {
     stage.classList.remove('dragging');
   });
 
+  stage.addEventListener('mouseenter', () => invalidateStageRect(false));
   stage.addEventListener('mousemove', (e) => updateHudAt(e.clientX, e.clientY));
   stage.addEventListener('mouseleave', () => {
-    if (hud) hud.textContent = getDefaultMapHudText();
+    lastHudText = getDefaultMapHudText();
+    if (hud) hud.textContent = lastHudText;
   });
-  if (hud) hud.textContent = getDefaultMapHudText();
+  window.addEventListener('scroll', () => invalidateStageRect(false), { passive: true });
+  if (hud) {
+    lastHudText = getDefaultMapHudText();
+    hud.textContent = lastHudText;
+  }
 
   reclampMapPan = () => {
+    invalidateStageRect(true);
     applyTransform();
   };
 
@@ -4309,8 +4627,10 @@ function setupMapInteractions() {
   let lastStageH = stage.clientHeight;
   if (typeof ResizeObserver !== 'undefined') {
     const mapRo = new ResizeObserver(() => {
-      const nextW = stage.clientWidth;
-      const nextH = stage.clientHeight;
+      invalidateStageRect(true);
+      const cr = getStageContentRect(stage);
+      const nextW = cr.width;
+      const nextH = cr.height;
       if (nextW > 0 && nextH > 0 && lastStageW > 0 && lastStageH > 0
           && (nextW !== lastStageW || nextH !== lastStageH)) {
         mapPanX *= nextW / lastStageW;
@@ -4326,11 +4646,11 @@ function setupMapInteractions() {
   }
 
   zoomInBtn?.addEventListener('click', () => {
-    const r = stage.getBoundingClientRect();
+    const r = getStageContentRect(stage);
     zoomAt(mapZoom * 1.4, r.left + r.width / 2, r.top + r.height / 2);
   });
   zoomOutBtn?.addEventListener('click', () => {
-    const r = stage.getBoundingClientRect();
+    const r = getStageContentRect(stage);
     zoomAt(mapZoom / 1.4, r.left + r.width / 2, r.top + r.height / 2);
   });
   el('zoomResetBtn')?.addEventListener('click', () => {
@@ -4359,19 +4679,32 @@ function setupMapInteractions() {
   const tip = el('sparklineTip');
   if (!canvas || !tip) return;
   const wrap = el('sparklineWrap') || canvas.parentElement || canvas;
+  let cachedRect = null;
+  let cachedWrapRect = null;
+  let cachedTipW = 0;
+  canvas.addEventListener('mouseenter', () => {
+    cachedRect = canvas.getBoundingClientRect();
+    cachedWrapRect = wrap.getBoundingClientRect();
+  });
   canvas.addEventListener('mousemove', (e) => {
     if (speedHistory.length === 0) return;
-    const rect = canvas.getBoundingClientRect();
+    const rect = cachedRect || (cachedRect = canvas.getBoundingClientRect());
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const idx = Math.round(ratio * (speedHistory.length - 1));
-    hoveredSparkIdx = idx;
-    const pt = speedHistory[idx];
-    tip.textContent = `${fmt(pt.bpm)} b/phút • ${pt.online || 0} bot • ${formatClock(pt.ts)}`;
-    tip.classList.remove('hidden');
-    positionTipClamped(tip, wrap, e.clientX);
-    renderSpeedSparkline();
+    if (idx !== hoveredSparkIdx) {
+      hoveredSparkIdx = idx;
+      const pt = speedHistory[idx];
+      tip.textContent = `${fmt(pt.bpm)} b/phút • ${pt.online || 0} bot • ${formatClock(pt.ts)}`;
+      tip.classList.remove('hidden');
+      cachedTipW = 0;
+      renderSpeedSparkline();
+    }
+    cachedTipW = positionTipClamped(tip, wrap, e.clientX, 6, cachedWrapRect || (cachedWrapRect = wrap.getBoundingClientRect()), cachedTipW);
   });
   canvas.addEventListener('mouseleave', () => {
+    cachedRect = null;
+    cachedWrapRect = null;
+    cachedTipW = 0;
     hoveredSparkIdx = -1;
     tip.classList.add('hidden');
     renderSpeedSparkline();
@@ -4383,26 +4716,39 @@ function setupMapInteractions() {
   const tip = el('historyTip');
   if (canvas && tip) {
     const wrap = el('historyWrap') || canvas.parentElement || canvas;
+    let cachedRect = null;
+    let cachedWrapRect = null;
+    let cachedTipW = 0;
+    canvas.addEventListener('mouseenter', () => {
+      cachedRect = canvas.getBoundingClientRect();
+      cachedWrapRect = wrap.getBoundingClientRect();
+    });
     canvas.addEventListener('mousemove', (e) => {
       const samples = getActiveHistorySamples();
       if (samples.length === 0) return;
-      const rect = canvas.getBoundingClientRect();
+      const rect = cachedRect || (cachedRect = canvas.getBoundingClientRect());
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 16)));
       const idx = Math.round(ratio * (samples.length - 1));
-      hoveredHistoryIdx = idx;
-      const pt = samples[idx];
-      tip.textContent = `${fmt(pt.bpm)} b/p • ${pt.online || 0} online • ${formatClock(pt.ts)}`;
-      tip.classList.remove('hidden');
-      positionTipClamped(tip, wrap, e.clientX);
-      renderHistoryChart();
+      if (idx !== hoveredHistoryIdx) {
+        hoveredHistoryIdx = idx;
+        const pt = samples[idx];
+        tip.textContent = `${fmt(pt.bpm)} b/p • ${pt.online || 0} online • ${formatClock(pt.ts)}`;
+        tip.classList.remove('hidden');
+        cachedTipW = 0;
+        renderHistoryChart();
+      }
+      cachedTipW = positionTipClamped(tip, wrap, e.clientX, 6, cachedWrapRect || (cachedWrapRect = wrap.getBoundingClientRect()), cachedTipW);
     });
     canvas.addEventListener('mouseleave', () => {
+      cachedRect = null;
+      cachedWrapRect = null;
+      cachedTipW = 0;
       hoveredHistoryIdx = -1;
       tip.classList.add('hidden');
       renderHistoryChart();
     });
   }
-  window.addEventListener('resize', scheduleLayoutResizeSync);
+  window.addEventListener('resize', scheduleLayoutResizeSync, { passive: true });
 })();
 
 // ==================== TOOLBAR & PREFERENCES ====================
@@ -5449,7 +5795,9 @@ function openBotDetail(name) {
   el('botModalCloseBtn')?.focus();
   if (detailRefreshTimer) clearInterval(detailRefreshTimer);
   detailRefreshTimer = setInterval(() => {
-    if (detailBotName && !document.hidden) refreshBotDetail(detailBotName, true);
+    if (!detailBotName || document.hidden) return;
+    const cur = state.members.find((x) => x.name === detailBotName);
+    refreshBotDetail(detailBotName, isBotOnline(cur));
   }, 10000);
 }
 
@@ -6343,6 +6691,7 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
     const stepDelta = clamped - replayDrawnIndex;
 
     if (replayColorMode === 'bot') {
+      let lastFill = '';
       if (clamped < replayDrawnIndex || replayDrawnIndex === 0 || colorChanged) {
         replayDrawnBitmap.fill(0);
         replayRegionCounts.fill(0);
@@ -6356,7 +6705,11 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
           if (replayDrawnBitmap[bi]) continue;
           replayDrawnBitmap[bi] = 1;
           replayRegionCounts[getReplayRegionSlot(px, pz)]++;
-          ctx.fillStyle = getReplayBotColor(frames[base + 3]);
+          const fill = getReplayBotColor(frames[base + 3]);
+          if (fill !== lastFill) {
+            ctx.fillStyle = fill;
+            lastFill = fill;
+          }
           ctx.fillRect(px, pz, 1, 1);
         }
       } else if (clamped > replayDrawnIndex) {
@@ -6369,7 +6722,11 @@ function renderReplayFrame(targetIdx, flashFromIdx = -1) {
           if (replayDrawnBitmap[bi]) continue;
           replayDrawnBitmap[bi] = 1;
           replayRegionCounts[getReplayRegionSlot(px, pz)]++;
-          ctx.fillStyle = getReplayBotColor(frames[base + 3]);
+          const fill = getReplayBotColor(frames[base + 3]);
+          if (fill !== lastFill) {
+            ctx.fillStyle = fill;
+            lastFill = fill;
+          }
           ctx.fillRect(px, pz, 1, 1);
         }
       }
@@ -6995,23 +7352,39 @@ function closeReplay() {
   const histTip = el('replayHistTip');
   if (histCanvas) {
     const histWrap = histCanvas.parentElement || histCanvas;
+    let cachedHistRect = null;
+    let cachedWrapRect = null;
+    let cachedTipW = 0;
+    let lastHistBinIdx = -1;
+    histCanvas.addEventListener('mouseenter', () => {
+      cachedHistRect = histCanvas.getBoundingClientRect();
+      cachedWrapRect = histWrap.getBoundingClientRect();
+    });
     histCanvas.addEventListener('mousemove', (e) => {
       if (!histTip || !replayData || replayHistBins.length === 0) return;
-      const rect = histCanvas.getBoundingClientRect();
+      const rect = cachedHistRect || (cachedHistRect = histCanvas.getBoundingClientRect());
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
       const bi = Math.min(replayHistBins.length - 1, Math.floor(ratio * replayHistBins.length));
-      const b = replayHistBins[bi];
-      if (isTimeScrubActive()) {
-        const snap = lookupSnapshotAt((b.ts0 + b.ts1) / 2);
-        const snapTxt = snap ? ` • ~${fmt(snap.bpm)} b/p (${snap.online} bot)` : '';
-        histTip.textContent = `${formatReplayShortTime(b.ts0)} • ${fmt(b.timed)} ô${snapTxt}`;
-      } else {
-        histTip.textContent = `Ô #${fmt(b.idx0 + 1)} • cũ ${fmt(b.legacy)} / có giờ ${fmt(b.timed)}`;
+      if (bi !== lastHistBinIdx) {
+        lastHistBinIdx = bi;
+        const b = replayHistBins[bi];
+        if (isTimeScrubActive()) {
+          const snap = lookupSnapshotAt((b.ts0 + b.ts1) / 2);
+          const snapTxt = snap ? ` • ~${fmt(snap.bpm)} b/p (${snap.online} bot)` : '';
+          histTip.textContent = `${formatReplayShortTime(b.ts0)} • ${fmt(b.timed)} ô${snapTxt}`;
+        } else {
+          histTip.textContent = `Ô #${fmt(b.idx0 + 1)} • cũ ${fmt(b.legacy)} / có giờ ${fmt(b.timed)}`;
+        }
+        histTip.classList.remove('hidden');
+        cachedTipW = 0;
       }
-      histTip.classList.remove('hidden');
-      positionTipClamped(histTip, histWrap, e.clientX);
+      cachedTipW = positionTipClamped(histTip, histWrap, e.clientX, 6, cachedWrapRect || (cachedWrapRect = histWrap.getBoundingClientRect()), cachedTipW);
     });
     histCanvas.addEventListener('mouseleave', () => {
+      cachedHistRect = null;
+      cachedWrapRect = null;
+      cachedTipW = 0;
+      lastHistBinIdx = -1;
       histTip?.classList.add('hidden');
     });
     histCanvas.addEventListener('click', (e) => {
@@ -7187,10 +7560,5 @@ connectSSE();
 
 setInterval(() => {
   if (document.hidden) return;
-  renderSummary();
-  renderAlerts();
-  renderGrid();
-  renderMarkers();
-  renderInspector();
-  if (activeTab === 'team') renderMembers();
+  scheduleRender('tick');
 }, 5000);

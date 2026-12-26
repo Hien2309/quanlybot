@@ -68,20 +68,26 @@
       </div>
     </div>
 
-    <div class="metric-block">
-      <div class="metric-label">Khu vực lưới 4×4</div>
+    <div class="metric-block metric-regions">
+      <div class="metric-head">
+        <span class="metric-label">Khu vực lưới 4×4</span>
+      </div>
       <div class="metric-value mono" id="kpiRegions">0 / 16</div>
       <div class="metric-sub" id="kpiRegionsSub">0 khu đang build</div>
     </div>
 
-    <div class="metric-block">
-      <div class="metric-label">Obsidian còn lại</div>
+    <div class="metric-block metric-obs">
+      <div class="metric-head">
+        <span class="metric-label">Obsidian còn lại</span>
+      </div>
       <div class="metric-value mono obs-text" id="kpiObs">0</div>
       <div class="metric-sub mono" id="kpiObsShulkers">0 Shulker</div>
     </div>
 
-    <div class="metric-block">
-      <div class="metric-label">Crying Obsidian còn lại</div>
+    <div class="metric-block metric-cry">
+      <div class="metric-head">
+        <span class="metric-label">Crying Obsidian còn lại</span>
+      </div>
       <div class="metric-value mono cry-text" id="kpiCry">0</div>
       <div class="metric-sub mono" id="kpiCryShulkers">0 Shulker</div>
     </div>
@@ -231,7 +237,7 @@
               <option value="review">Chờ duyệt</option>
               <option value="done">Hoàn thành</option>
             </select>
-            <input type="text" id="inspNoteInput" aria-label="Ghi chú khu vực" placeholder="Ghi chú khu vực..." maxlength="160" />
+            <input type="text" id="inspNoteInput" aria-label="Ghi chú khu vực" placeholder="Ghi chú khu vực..." maxlength="160" autocomplete="off" />
             <button type="submit" class="btn-primary">Lưu thay đổi</button>
           </form>
         </div>
@@ -256,7 +262,7 @@
             <button type="button" class="btn-mini" data-bstatus="warn" aria-pressed="false">Cảnh báo</button>
           </div>
           <div class="team-filter-row">
-            <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc mã khu (VD: R1C3)..." aria-label="Tìm bot" />
+            <input type="text" id="botSearchInput" class="search-input" placeholder="Tìm tên bot hoặc mã khu (VD: R1C3)..." aria-label="Tìm bot" autocomplete="off" />
             <select id="botSortSelect" class="sort-select" aria-label="Sắp xếp bot">
               <option value="built">Tổng build</option>
               <option value="bpm">Tốc độ</option>
@@ -358,7 +364,7 @@
             <button type="button" class="btn-mini" data-laction="SUPPLY_" aria-pressed="false">Khác</button>
           </div>
           <div class="sub-toolbar">
-            <input type="text" id="logSearchInput" class="search-input" placeholder="Lọc tên, khu (R1C1), nội dung..." aria-label="Lọc nhật ký" />
+            <input type="text" id="logSearchInput" class="search-input" placeholder="Lọc tên, khu (R1C1), nội dung..." aria-label="Lọc nhật ký" autocomplete="off" />
           </div>
           <div class="list-box" id="logsList"></div>
         </div>
@@ -378,14 +384,14 @@
         <label class="coord-field"><span>Y</span><input type="number" id="wpYInput" min="-64" max="384" required /></label>
         <label class="coord-field"><span>Z</span><input type="number" id="wpZInput" min="-30000000" max="30000000" required /></label>
       </div>
-      <input type="text" id="wpNameInput" aria-label="Tên điểm ghim" placeholder="Tên điểm (VD: Stash Bắc, EChest R2)..." maxlength="48" required />
+      <input type="text" id="wpNameInput" aria-label="Tên điểm ghim" placeholder="Tên điểm (VD: Stash Bắc, EChest R2)..." maxlength="48" autocomplete="off" required />
       <select id="wpKindSelect" aria-label="Loại điểm ghim">
         <option value="stash">Stash (Kho chính)</option>
         <option value="landing">Landing (Bãi đáp Elytra)</option>
         <option value="echest">Ender Chest</option>
         <option value="note">Ghi chú chung</option>
       </select>
-      <input type="text" id="wpNoteInput" aria-label="Ghi chú điểm ghim" placeholder="Ghi chú ngắn (tùy chọn)..." maxlength="160" />
+      <input type="text" id="wpNoteInput" aria-label="Ghi chú điểm ghim" placeholder="Ghi chú ngắn (tùy chọn)..." maxlength="160" autocomplete="off" />
       <div class="wp-modal-actions">
         <button type="submit" class="btn-primary" id="wpSubmitBtn">Lưu điểm ghim</button>
       </div>

@@ -306,7 +306,7 @@ export async function createDb({ dataDir }) {
             const pz = entry[1];
             if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
             const key = (px << 10) | pz;
-            const builtSeq = entry.length >= 3 && entry[2] != null && entry[2] !== '' && Number.isFinite(Number(entry[2]))
+            const builtSeq = entry.length >= 3 && entry[2] != null && entry[2] !== '' && typeof entry[2] !== 'boolean' && Number.isFinite(Number(entry[2]))
               ? Number(entry[2])
               : null;
             const builtAt = entry.length >= 4 && entry[3] ? String(entry[3]) : null;
@@ -348,7 +348,7 @@ export async function createDb({ dataDir }) {
                assignee = $3,
                updated_at = $4
            WHERE id = $5`,
-          [Math.max(0, Number(r.placed_blocks) || 0), r.status, r.assignee || '', r.updated_at, r.id]
+          [Math.round(Math.max(0, Number(r.placed_blocks) || 0)), r.status, r.assignee || '', r.updated_at, r.id]
         ), 3);
       },
       async insertActivityLog(entry) {
@@ -518,6 +518,7 @@ export async function createDb({ dataDir }) {
 
   sqlite.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS regions (
@@ -656,6 +657,115 @@ export async function createDb({ dataDir }) {
     }
   }
 
+  const stmts = {
+    listBuiltCellsOrdered: sqlite.prepare(
+      `SELECT cell_key, px, pz, built_seq, built_at, builder
+       FROM built_cells
+       ORDER BY CASE WHEN built_seq IS NULL THEN 1 ELSE 0 END ASC, built_seq ASC, rowid ASC`
+    ),
+    insertBuiltCell: sqlite.prepare(
+      'INSERT OR IGNORE INTO built_cells (cell_key, px, pz, built_seq, built_at, builder) VALUES (?, ?, ?, ?, ?, ?)'
+    ),
+    upsertMemberHeartbeat: sqlite.prepare(
+      `INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
+       VALUES (?, 'Builder', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET
+         status = excluded.status,
+         current_region = CASE WHEN excluded.current_region != '' THEN excluded.current_region ELSE members.current_region END,
+         pos_x = COALESCE(excluded.pos_x, members.pos_x),
+         pos_y = COALESCE(excluded.pos_y, members.pos_y),
+         pos_z = COALESCE(excluded.pos_z, members.pos_z),
+         detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE members.detail END,
+         telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
+         total_built = MAX(members.total_built, excluded.total_built),
+         last_seen = excluded.last_seen
+       RETURNING id`
+    ),
+    syncRegionSnapshot: sqlite.prepare(
+      `UPDATE regions
+       SET placed_blocks = MIN(total_blocks, ?),
+           status = ?,
+           assignee = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ),
+    insertActivityLog: sqlite.prepare(
+      `INSERT INTO activity_logs (actor, action, region_id, detail, created_at)
+       VALUES (?, ?, ?, ?, ?) RETURNING id`
+    ),
+    insertSnapshot: sqlite.prepare(
+      `INSERT INTO progress_snapshots (ts, bpm, online, building, refilling, placed)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ),
+    getSnapshotsSince: sqlite.prepare(
+      `SELECT ts, bpm, online, building, refilling, placed
+       FROM (
+         SELECT ts, bpm, online, building, refilling, placed
+         FROM progress_snapshots
+         WHERE ts >= ?
+         ORDER BY ts DESC
+         LIMIT ?
+       ) sub
+       ORDER BY ts ASC`
+    ),
+    pruneSnapshots: sqlite.prepare('DELETE FROM progress_snapshots WHERE ts < ?'),
+    listWaypoints: sqlite.prepare('SELECT * FROM waypoints ORDER BY id ASC LIMIT 200'),
+    insertWaypoint: sqlite.prepare(
+      `INSERT INTO waypoints (name, kind, x, y, z, note, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING *`
+    ),
+    updateWaypoint: sqlite.prepare(
+      `UPDATE waypoints
+       SET name = ?, kind = ?, x = ?, y = ?, z = ?, note = ?
+       WHERE id = ?
+       RETURNING *`
+    ),
+    deleteWaypoint: sqlite.prepare('DELETE FROM waypoints WHERE id = ? RETURNING *'),
+    listMapTiles: sqlite.prepare(
+      'SELECT tile_key, tx, tz, data, block_count, updated_at FROM map_tiles ORDER BY tile_key ASC'
+    ),
+    upsertMapTile: sqlite.prepare(
+      `INSERT INTO map_tiles (tile_key, tx, tz, data, block_count, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tile_key) DO UPDATE SET
+         data = excluded.data,
+         block_count = excluded.block_count,
+         updated_at = excluded.updated_at`
+    ),
+    listMapSnapshotsMeta: sqlite.prepare(
+      `SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
+       FROM (
+         SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
+         FROM map_snapshots
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?
+       ) sub
+       ORDER BY created_at ASC, id ASC`
+    ),
+    getMapSnapshotById: sqlite.prepare(
+      'SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data FROM map_snapshots WHERE id = ?'
+    ),
+    insertMapSnapshot: sqlite.prepare(
+      `INSERT INTO map_snapshots (label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent`
+    ),
+    deleteMapSnapshot: sqlite.prepare(
+      'DELETE FROM map_snapshots WHERE id = ? RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent'
+    ),
+    pruneAutoMapSnapshots: sqlite.prepare(
+      `DELETE FROM map_snapshots
+       WHERE kind = 'auto'
+         AND id NOT IN (
+           SELECT id FROM map_snapshots
+           WHERE kind = 'auto'
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?
+         )`
+    ),
+  };
+
   return {
     mode: 'sqlite',
     async all(sql, params = []) {
@@ -668,29 +778,22 @@ export async function createDb({ dataDir }) {
       return sqlite.prepare(sql).run(...params);
     },
     async listBuiltCellsOrdered() {
-      return sqlite.prepare(
-        `SELECT cell_key, px, pz, built_seq, built_at, builder
-         FROM built_cells
-         ORDER BY CASE WHEN built_seq IS NULL THEN 1 ELSE 0 END ASC, built_seq ASC, rowid ASC`
-      ).all();
+      return stmts.listBuiltCellsOrdered.all();
     },
     async insertBuiltCells(entries) {
       if (!entries.length) return;
-      const stmt = sqlite.prepare(
-        'INSERT OR IGNORE INTO built_cells (cell_key, px, pz, built_seq, built_at, builder) VALUES (?, ?, ?, ?, ?, ?)'
-      );
       sqlite.exec('BEGIN');
       try {
         for (const entry of entries) {
           const px = entry[0];
           const pz = entry[1];
           if (!Number.isInteger(px) || !Number.isInteger(pz) || px < 0 || px >= 704 || pz < 0 || pz >= 464) continue;
-          const builtSeq = entry.length >= 3 && entry[2] != null && entry[2] !== '' && Number.isFinite(Number(entry[2]))
+          const builtSeq = entry.length >= 3 && entry[2] != null && entry[2] !== '' && typeof entry[2] !== 'boolean' && Number.isFinite(Number(entry[2]))
             ? Number(entry[2])
             : null;
           const builtAt = entry.length >= 4 && entry[3] ? String(entry[3]) : null;
           const builder = entry.length >= 5 && entry[4] ? String(entry[4]).slice(0, 64) : '';
-          stmt.run((px << 10) | pz, px, pz, builtSeq, builtAt, builder);
+          stmts.insertBuiltCell.run((px << 10) | pz, px, pz, builtSeq, builtAt, builder);
         }
         sqlite.exec('COMMIT');
       } catch (err) {
@@ -699,109 +802,47 @@ export async function createDb({ dataDir }) {
       }
     },
     async upsertMemberHeartbeat(m) {
-      const row = sqlite.prepare(
-        `INSERT INTO members (name, role, status, current_region, pos_x, pos_y, pos_z, detail, telemetry, total_built, last_seen)
-         VALUES (?, 'Builder', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET
-           status = excluded.status,
-           current_region = CASE WHEN excluded.current_region != '' THEN excluded.current_region ELSE members.current_region END,
-           pos_x = COALESCE(excluded.pos_x, members.pos_x),
-           pos_y = COALESCE(excluded.pos_y, members.pos_y),
-           pos_z = COALESCE(excluded.pos_z, members.pos_z),
-           detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE members.detail END,
-           telemetry = CASE WHEN excluded.telemetry != '{}' THEN excluded.telemetry ELSE members.telemetry END,
-           total_built = MAX(members.total_built, excluded.total_built),
-           last_seen = excluded.last_seen
-         RETURNING id`
-      ).get(m.name, m.status, m.current_region, m.pos_x, m.pos_y, m.pos_z, m.detail, m.telemetryJson, m.total_built, m.last_seen);
+      const row = stmts.upsertMemberHeartbeat.get(
+        m.name, m.status, m.current_region, m.pos_x, m.pos_y, m.pos_z, m.detail, m.telemetryJson, m.total_built, m.last_seen
+      );
       return row?.id ?? m.id;
     },
     async syncRegionSnapshot(r) {
-      sqlite.prepare(
-        `UPDATE regions
-         SET placed_blocks = MIN(total_blocks, ?),
-             status = ?,
-             assignee = ?,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(Math.max(0, Number(r.placed_blocks) || 0), r.status, r.assignee || '', r.updated_at, r.id);
+      stmts.syncRegionSnapshot.run(Math.round(Math.max(0, Number(r.placed_blocks) || 0)), r.status, r.assignee || '', r.updated_at, r.id);
     },
     async insertActivityLog(entry) {
-      const row = sqlite.prepare(
-        `INSERT INTO activity_logs (actor, action, region_id, detail, created_at)
-         VALUES (?, ?, ?, ?, ?) RETURNING id`
-      ).get(entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at);
+      const row = stmts.insertActivityLog.get(entry.actor, entry.action, entry.region_id, entry.detail, entry.created_at);
       return Number(row?.id || Date.now());
     },
     async insertSnapshot(s) {
-      sqlite.prepare(
-        `INSERT INTO progress_snapshots (ts, bpm, online, building, refilling, placed)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(s.ts, s.bpm, s.online, s.building, s.refilling, s.placed);
+      stmts.insertSnapshot.run(s.ts, s.bpm, s.online, s.building, s.refilling, s.placed);
     },
     async getSnapshotsSince(sinceIso, limit = 1500) {
-      return sqlite.prepare(
-        `SELECT ts, bpm, online, building, refilling, placed
-         FROM (
-           SELECT ts, bpm, online, building, refilling, placed
-           FROM progress_snapshots
-           WHERE ts >= ?
-           ORDER BY ts DESC
-           LIMIT ?
-         ) sub
-         ORDER BY ts ASC`
-      ).all(sinceIso, limit);
+      return stmts.getSnapshotsSince.all(sinceIso, limit);
     },
     async pruneSnapshots(beforeIso) {
-      sqlite.prepare('DELETE FROM progress_snapshots WHERE ts < ?').run(beforeIso);
+      stmts.pruneSnapshots.run(beforeIso);
     },
     async listWaypoints() {
-      return sqlite.prepare('SELECT * FROM waypoints ORDER BY id ASC LIMIT 200').all();
+      return stmts.listWaypoints.all();
     },
     async insertWaypoint(wp) {
-      return sqlite.prepare(
-        `INSERT INTO waypoints (name, kind, x, y, z, note, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         RETURNING *`
-      ).get(wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, wp.created_by, wp.created_at);
+      return stmts.insertWaypoint.get(wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, wp.created_by, wp.created_at);
     },
     async updateWaypoint(id, wp) {
-      return sqlite.prepare(
-        `UPDATE waypoints
-         SET name = ?, kind = ?, x = ?, y = ?, z = ?, note = ?
-         WHERE id = ?
-         RETURNING *`
-      ).get(wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, id) || null;
+      return stmts.updateWaypoint.get(wp.name, wp.kind, wp.x, wp.y, wp.z, wp.note, id) || null;
     },
     async deleteWaypoint(id) {
-      return sqlite.prepare('DELETE FROM waypoints WHERE id = ? RETURNING *').get(id) || null;
+      return stmts.deleteWaypoint.get(id) || null;
     },
     async listMapTiles() {
-      return sqlite.prepare(
-        'SELECT tile_key, tx, tz, data, block_count, updated_at FROM map_tiles ORDER BY tile_key ASC'
-      ).all();
+      return stmts.listMapTiles.all();
     },
     async upsertMapTile(t) {
-      sqlite.prepare(
-        `INSERT INTO map_tiles (tile_key, tx, tz, data, block_count, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(tile_key) DO UPDATE SET
-           data = excluded.data,
-           block_count = excluded.block_count,
-           updated_at = excluded.updated_at`
-      ).run(t.tile_key, t.tx, t.tz, t.data, t.block_count, t.updated_at);
+      stmts.upsertMapTile.run(t.tile_key, t.tx, t.tz, t.data, t.block_count, t.updated_at);
     },
     async listMapSnapshotsMeta(limit = 80) {
-      return sqlite.prepare(
-        `SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
-         FROM (
-           SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent
-           FROM map_snapshots
-           ORDER BY created_at DESC, id DESC
-           LIMIT ?
-         ) sub
-         ORDER BY created_at ASC, id ASC`
-      ).all(limit).map((r) => ({
+      return stmts.listMapSnapshotsMeta.all(limit).map((r) => ({
         id: Number(r.id),
         label: r.label || '',
         kind: r.kind || 'auto',
@@ -812,16 +853,12 @@ export async function createDb({ dataDir }) {
       }));
     },
     async getMapSnapshotById(id) {
-      return sqlite.prepare(
-        'SELECT id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data FROM map_snapshots WHERE id = ?'
-      ).get(id) || null;
+      return stmts.getMapSnapshotById.get(id) || null;
     },
     async insertMapSnapshot(snap) {
-      const r = sqlite.prepare(
-        `INSERT INTO map_snapshots (label, kind, created_at, total_blocks_1x1, placed_blocks, percent, overview_data)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent`
-      ).get(snap.label || '', snap.kind || 'auto', snap.created_at, snap.total_blocks_1x1 || 0, snap.placed_blocks || 0, snap.percent || 0, snap.overview_data);
+      const r = stmts.insertMapSnapshot.get(
+        snap.label || '', snap.kind || 'auto', snap.created_at, snap.total_blocks_1x1 || 0, snap.placed_blocks || 0, snap.percent || 0, snap.overview_data
+      );
       return {
         id: Number(r.id),
         label: r.label || '',
@@ -833,9 +870,7 @@ export async function createDb({ dataDir }) {
       };
     },
     async deleteMapSnapshot(id) {
-      const r = sqlite.prepare(
-        'DELETE FROM map_snapshots WHERE id = ? RETURNING id, label, kind, created_at, total_blocks_1x1, placed_blocks, percent'
-      ).get(id);
+      const r = stmts.deleteMapSnapshot.get(id);
       if (!r) return null;
       return {
         id: Number(r.id),
@@ -848,16 +883,7 @@ export async function createDb({ dataDir }) {
       };
     },
     async pruneAutoMapSnapshots(maxKeep = 48) {
-      sqlite.prepare(
-        `DELETE FROM map_snapshots
-         WHERE kind = 'auto'
-           AND id NOT IN (
-             SELECT id FROM map_snapshots
-             WHERE kind = 'auto'
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?
-           )`
-      ).run(maxKeep);
+      stmts.pruneAutoMapSnapshots.run(maxKeep);
     },
     async close() {
       sqlite.close();

@@ -151,19 +151,20 @@ const MAX_NEARBY_PLAYERS_PER_HB = 24;
 const nearbyStrangersMap = new Map(); // lowerName -> { name, x, y, z, dist, region_id, spotted_by, last_seen, last_seen_ms }
 const strangerLogCooldowns = new Map(); // lowerName -> lastLoggedMs
 
-function isKnownTeamMemberName(rawName) {
-  const lower = String(rawName || '').trim().toLowerCase();
-  if (!lower) return false;
+function getKnownMemberNamesLower() {
+  const set = new Set();
   for (const key of membersMap.keys()) {
-    if (String(key).toLowerCase() === lower) return true;
+    set.add(String(key).toLowerCase());
   }
-  return false;
+  return set;
 }
 
 function getActiveStrangers(nowMs = Date.now()) {
+  if (nearbyStrangersMap.size === 0) return [];
+  const knownLower = getKnownMemberNamesLower();
   const list = [];
   for (const [k, s] of nearbyStrangersMap.entries()) {
-    if (!s || (nowMs - s.last_seen_ms) > STRANGER_TTL_MS || isKnownTeamMemberName(s.name)) {
+    if (!s || (nowMs - s.last_seen_ms) > STRANGER_TTL_MS || knownLower.has(String(s.name || '').trim().toLowerCase())) {
       nearbyStrangersMap.delete(k);
       continue;
     }
@@ -417,15 +418,30 @@ function cacheSnapshotBlob(id, gzBuf) {
   }
 }
 
+let overviewGzipPromise = null;
+let overviewGzipPromiseVer = -1;
+
 async function ensureOverviewGzipAsync() {
   const buf = rebuildWorldOverviewIfNeeded();
   if (overviewGzipCache) return overviewGzipCache;
   const ver = overviewVersion;
-  const gz = await gzipAsync(buf, { level: TILE_GZIP_LEVEL });
-  if (overviewVersion === ver && dirtyOverviewTiles.size === 0) {
-    overviewGzipCache = gz;
+  if (overviewGzipPromise && overviewGzipPromiseVer === ver) {
+    return overviewGzipPromise;
   }
-  return gz;
+  const p = gzipAsync(buf, { level: TILE_GZIP_LEVEL }).then((gz) => {
+    if (overviewVersion === ver && dirtyOverviewTiles.size === 0) {
+      overviewGzipCache = gz;
+    }
+    return gz;
+  }).finally(() => {
+    if (overviewGzipPromise === p) {
+      overviewGzipPromise = null;
+      overviewGzipPromiseVer = -1;
+    }
+  });
+  overviewGzipPromise = p;
+  overviewGzipPromiseVer = ver;
+  return p;
 }
 
 async function captureMapSnapshot({ kind = 'auto', label = '' } = {}) {
@@ -818,12 +834,19 @@ const TELEMETRY_NUM_KEYS = new Set([
 ]);
 const TELEMETRY_STR_KEYS = new Set(['state_text', 'refillState', 'target']);
 
+function parseFiniteNum(v) {
+  if (v === undefined || v === null || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 function sanitizeTelemetry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out = {};
   for (const [k, v] of Object.entries(raw)) {
     if (TELEMETRY_NUM_KEYS.has(k)) {
-      if (v !== null && v !== undefined && Number.isFinite(Number(v))) out[k] = Number(v);
+      const n = parseFiniteNum(v);
+      if (n !== null) out[k] = n;
     } else if (TELEMETRY_STR_KEYS.has(k)) {
       if (v !== null && v !== undefined) out[k] = String(v).slice(0, 120);
     }
@@ -1109,17 +1132,9 @@ function buildReplayResponse(builderFilter = '', onlyTimed = false) {
 
   if (!targetBuilder && !onlyTimed) {
     for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
-      const ts = builtTimelineFlat[i + 2];
-      const bIdx = builtTimelineFlat[i + 3];
-      if (ts > 0) {
-        filteredTimedCount++;
-        if (timedStartIdx === -1) timedStartIdx = i / 4;
-        const bName = bIdx > 0 ? builderDict[bIdx] : '';
-        if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
-      } else {
-        filteredLegacyCount++;
-        const bName = bIdx > 0 ? builderDict[bIdx] : '';
-        if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
+      if (builtTimelineFlat[i + 2] > 0) {
+        timedStartIdx = i / 4;
+        break;
       }
     }
     return {
@@ -1127,12 +1142,12 @@ function buildReplayResponse(builderFilter = '', onlyTimed = false) {
       total_all: totalAll,
       timed_count: timelineTimedCount,
       legacy_count: timelineLegacyCount,
-      filtered_timed_count: filteredTimedCount,
-      filtered_legacy_count: filteredLegacyCount,
+      filtered_timed_count: timelineTimedCount,
+      filtered_legacy_count: timelineLegacyCount,
       timed_start_idx: timedStartIdx,
       builders: builderDict,
       builder_counts: builderCounts,
-      filtered_builder_counts: filteredBuilderCounts,
+      filtered_builder_counts: { ...builderCounts },
       first_ts: timelineFirstTs || null,
       last_ts: timelineLastTs || null,
       source_note: sourceNote,
@@ -1141,20 +1156,18 @@ function buildReplayResponse(builderFilter = '', onlyTimed = false) {
     };
   }
 
-  // Always compute filtered_builder_counts matching onlyTimed so dropdown counts stay exact
-  for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
-    const ts = builtTimelineFlat[i + 2];
-    if (onlyTimed && ts <= 0) continue;
-    const bIdx = builtTimelineFlat[i + 3];
-    const bName = bIdx > 0 ? builderDict[bIdx] : '';
-    if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
-  }
-
   const matchIdx = targetBuilder
     ? builderDict.findIndex((b, idx) => idx > 0 && b.toLowerCase() === targetBuilder)
     : -1;
   const wantLegacy = targetBuilder === '__legacy__';
   if ((targetBuilder && !wantLegacy && matchIdx === -1) || (wantLegacy && onlyTimed)) {
+    for (let i = 0; i + 3 < builtTimelineFlat.length; i += 4) {
+      const ts = builtTimelineFlat[i + 2];
+      if (onlyTimed && ts <= 0) continue;
+      const bIdx = builtTimelineFlat[i + 3];
+      const bName = bIdx > 0 ? builderDict[bIdx] : '';
+      if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
+    }
     return {
       total: 0,
       total_all: totalAll,
@@ -1182,6 +1195,8 @@ function buildReplayResponse(builderFilter = '', onlyTimed = false) {
     const ts = builtTimelineFlat[i + 2];
     const bIdx = builtTimelineFlat[i + 3];
     if (onlyTimed && ts <= 0) continue;
+    const bName = bIdx > 0 ? builderDict[bIdx] : '';
+    if (bName) filteredBuilderCounts[bName] = (filteredBuilderCounts[bName] || 0) + 1;
     if (wantLegacy && bIdx !== 0) continue;
     if (!wantLegacy && targetBuilder && bIdx !== matchIdx) continue;
     const frameIdx = frames.length / 4;
@@ -2166,6 +2181,11 @@ function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
       req.resume();
       return reject(err);
     }
+    const declaredLen = parseFiniteNum(req.headers['content-length']);
+    if (declaredLen !== null && declaredLen > MAX_RAW_BODY_BYTES) {
+      req.pause();
+      return reject(new Error('Body too large'));
+    }
     const isGzip = contentEncoding === 'gzip' || contentEncoding === 'x-gzip';
     const chunks = [];
     let totalBytes = 0;
@@ -2215,7 +2235,12 @@ function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
       const raw = rawBuf.toString('utf8');
       if (!raw.trim()) return resolve({});
       try {
-        resolve(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          const objErr = new SyntaxError('JSON body must be an object');
+          return reject(objErr);
+        }
+        resolve(parsed);
       } catch (e) {
         reject(e);
       }
@@ -2291,23 +2316,44 @@ function getStaticEntry(fullPath, ext, stat) {
 }
 
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f1320"/><path d="M4 16s5-8 12-8 12 8 12 8-5 8-12 8S4 16 4 16z" fill="#1e1b4b" stroke="#c084fc" stroke-width="2"/><circle cx="16" cy="16" r="4.5" fill="#a855f7"/><circle cx="16" cy="16" r="2" fill="#f5d0fe"/></svg>`;
+const FAVICON_BUF = Buffer.from(FAVICON_SVG, 'utf8');
+const FAVICON_ETAG = `W/"fav-${createHash('sha1').update(FAVICON_BUF).digest('hex').slice(0, 12)}"`;
+
+for (const name of ['index.html', 'styles.css', 'app.js']) {
+  const full = path.join(PUBLIC_DIR, name);
+  try {
+    const st = fs.statSync(full);
+    if (st.isFile()) {
+      getStaticEntry(full, path.extname(full).toLowerCase(), st);
+    }
+  } catch {}
+}
 
 function serveStatic(req, res, pathname) {
+  const isHead = req.method === 'HEAD';
   if (pathname === '/favicon.ico' || pathname === '/favicon.svg') {
-    const buf = Buffer.from(FAVICON_SVG, 'utf8');
+    if (etagMatches(req.headers['if-none-match'], FAVICON_ETAG)) {
+      res.writeHead(304, {
+        ...SECURITY_HEADERS,
+        ETag: FAVICON_ETAG,
+        'Cache-Control': 'public, max-age=604800',
+      });
+      return res.end();
+    }
     res.writeHead(200, {
       ...SECURITY_HEADERS,
       'Content-Type': 'image/svg+xml; charset=utf-8',
-      'Content-Length': buf.length,
+      'Content-Length': FAVICON_BUF.length,
+      ETag: FAVICON_ETAG,
       'Cache-Control': 'public, max-age=604800',
     });
-    return res.end(buf);
+    return isHead ? res.end() : res.end(FAVICON_BUF);
   }
   const relPath = pathname === '/' ? '/index.html' : pathname;
   const decoded = safeDecodeSegment(relPath);
   if (decoded === null || decoded.includes('\0')) {
     res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end('Bad request');
+    return res.end(isHead ? undefined : 'Bad request');
   }
   const safePath = path.normalize(decoded).replace(/^(\.\.[/\\])+/, '');
   const fullPath = path.resolve(PUBLIC_DIR, '.' + (safePath.startsWith(path.sep) || safePath.startsWith('/') ? safePath : path.sep + safePath));
@@ -2321,11 +2367,21 @@ function serveStatic(req, res, pathname) {
   }
   if (!stat || stat.isDirectory()) {
     res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not found');
-    return;
+    return res.end(isHead ? undefined : 'Not found');
   }
   const ext = path.extname(fullPath).toLowerCase();
-  const entry = getStaticEntry(fullPath, ext, stat);
+  let entry;
+  try {
+    entry = getStaticEntry(fullPath, ext, stat);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end(isHead ? undefined : 'Not found');
+    }
+    console.error('Static read error:', fullPath, err?.message || err);
+    res.writeHead(500, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end(isHead ? undefined : 'Internal server error');
+  }
   if (etagMatches(req.headers['if-none-match'], entry.etag)) {
     const h = {
       ...SECURITY_HEADERS,
@@ -2347,7 +2403,7 @@ function serveStatic(req, res, pathname) {
       ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
     });
-    return res.end(entry.br);
+    return isHead ? res.end() : res.end(entry.br);
   }
   if (acceptEnc.includes('gzip') && entry.gz) {
     res.writeHead(200, {
@@ -2359,7 +2415,7 @@ function serveStatic(req, res, pathname) {
       ETag: entry.etag,
       'Cache-Control': entry.cacheControl,
     });
-    return res.end(entry.gz);
+    return isHead ? res.end() : res.end(entry.gz);
   }
   res.writeHead(200, {
     ...SECURITY_HEADERS,
@@ -2368,11 +2424,12 @@ function serveStatic(req, res, pathname) {
     ETag: entry.etag,
     'Cache-Control': entry.cacheControl,
   });
-  res.end(entry.body);
+  return isHead ? res.end() : res.end(entry.body);
 }
 
 let lastDbPingAt = 0;
 let lastDbPingOk = true;
+let healthDbPingPromise = null;
 
 const server = http.createServer(async (req, res) => {
   let url;
@@ -2403,17 +2460,24 @@ const server = http.createServer(async (req, res) => {
     const needDbPing = (now - lastDbPingAt >= retryDelay) || (forceDb && (now - lastDbPingAt >= HEALTH_DB_FORCE_THROTTLE_MS));
     let dbOk = lastDbPingOk;
     if (needDbPing) {
-      try {
-        await db.get('SELECT 1 AS ok');
-        lastDbPingAt = now;
-        lastDbPingOk = true;
-        dbOk = true;
-      } catch (e) {
-        lastDbPingAt = now;
-        lastDbPingOk = false;
-        dbOk = false;
-        console.error('Health DB ping error:', e?.message || e);
+      if (!healthDbPingPromise) {
+        healthDbPingPromise = db.get('SELECT 1 AS ok')
+          .then(() => {
+            lastDbPingAt = Date.now();
+            lastDbPingOk = true;
+            return true;
+          })
+          .catch((e) => {
+            lastDbPingAt = Date.now();
+            lastDbPingOk = false;
+            console.error('Health DB ping error:', e?.message || e);
+            return false;
+          })
+          .finally(() => {
+            healthDbPingPromise = null;
+          });
       }
+      dbOk = await healthDbPingPromise;
     }
     const payload = Buffer.from(JSON.stringify({
       ok: dbOk,
@@ -2447,8 +2511,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/' && method === 'HEAD') {
-    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': 0 });
-    return res.end();
+    return serveStatic(req, res, pathname);
   }
 
   try {
@@ -2484,15 +2547,17 @@ const server = http.createServer(async (req, res) => {
             // Already up-to-date
           } else if (sseReplayBuffer.length > 0 && sinceId >= sseReplayBuffer[0].id - 1 && sinceId < sseEventId) {
             for (const entry of sseReplayBuffer) {
+              if (res.destroyed || res.writableEnded) return;
               if (entry.id > sinceId) {
                 res.write(entry.frame);
               }
             }
-          } else {
+          } else if (!res.destroyed && !res.writableEnded) {
             res.write(`data: ${JSON.stringify({ type: 'resync', boot_id: SERVER_BOOT_ID, ts: nowIso(), event_id: sseEventId, cells_version: cellsVersion })}\n\n`);
           }
         }
       }
+      if (res.destroyed || res.writableEnded) return;
       sseClients.add(res);
       const cleanup = () => sseClients.delete(res);
       req.on('close', cleanup);
@@ -2511,6 +2576,7 @@ const server = http.createServer(async (req, res) => {
           !cachedBootstrapFullResp
           || cachedBootstrapFullResp.version !== cellsVersion
           || cachedBootstrapFullResp.stateRev !== stateRevision
+          || cachedBootstrapFullResp.eventId !== sseEventId
           || (nowMs - cachedBootstrapFullResp.cachedAt) > 2000
         ) {
           const headObj = {
@@ -2524,6 +2590,7 @@ const server = http.createServer(async (req, res) => {
           const raw = Buffer.from(`${headJson.slice(0, -1)},"cells_flat":${getFlatBuiltCellsJson()}}`, 'utf8');
           cachedBootstrapFullResp = await encodeBufferCachedAsync(raw, {
             stateRev: stateRevision,
+            eventId: sseEventId,
             cachedAt: nowMs,
           });
         }
@@ -2543,6 +2610,7 @@ const server = http.createServer(async (req, res) => {
         !cachedStateResp
         || cachedStateResp.version !== cellsVersion
         || cachedStateResp.stateRev !== stateRevision
+        || cachedStateResp.eventId !== sseEventId
         || (nowMs - cachedStateResp.cachedAt) > 2000
       ) {
         cachedStateResp = await encodeJsonCachedAsync({
@@ -2550,7 +2618,7 @@ const server = http.createServer(async (req, res) => {
           boot_id: SERVER_BOOT_ID,
           event_id: sseEventId,
           cells_version: cellsVersion,
-        }, { stateRev: stateRevision, cachedAt: nowMs });
+        }, { stateRev: stateRevision, eventId: sseEventId, cachedAt: nowMs });
       }
       return sendPreencoded(res, 200, cachedStateResp, req);
     }
@@ -2619,12 +2687,12 @@ const server = http.createServer(async (req, res) => {
       const kind = validKinds.has(String(body.kind || '').toLowerCase())
         ? String(body.kind).toLowerCase()
         : 'note';
-      const x = Number(body.x);
-      const y = body.y !== undefined ? Number(body.y) : 319;
-      const z = Number(body.z);
+      const x = parseFiniteNum(body.x);
+      const y = body.y !== undefined ? parseFiniteNum(body.y) : 319;
+      const z = parseFiniteNum(body.z);
       const note = String(body.note || '').trim().slice(0, 160);
       const createdBy = String(body.created_by || 'Manager').trim().slice(0, 48);
-      if (!name || !Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(y)) {
+      if (!name || x === null || z === null || y === null) {
         return sendJson(res, 400, { error: 'Name and valid X/Z coordinates are required' }, req);
       }
       if (waypointsCache.length >= 200) {
@@ -2669,11 +2737,11 @@ const server = http.createServer(async (req, res) => {
       const kind = body.kind !== undefined
         ? (validKinds.has(String(body.kind || '').toLowerCase()) ? String(body.kind).toLowerCase() : existing.kind)
         : existing.kind;
-      const x = body.x !== undefined ? Number(body.x) : existing.x;
-      const y = body.y !== undefined ? Number(body.y) : existing.y;
-      const z = body.z !== undefined ? Number(body.z) : existing.z;
+      const x = body.x !== undefined ? parseFiniteNum(body.x) : existing.x;
+      const y = body.y !== undefined ? parseFiniteNum(body.y) : existing.y;
+      const z = body.z !== undefined ? parseFiniteNum(body.z) : existing.z;
       const note = body.note !== undefined ? String(body.note || '').trim().slice(0, 160) : existing.note;
-      if (!name || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      if (!name || x === null || y === null || z === null) {
         return sendJson(res, 400, { error: 'Name and valid X/Y/Z coordinates are required' }, req);
       }
       const rx = Math.round(x);
@@ -2707,8 +2775,11 @@ const server = http.createServer(async (req, res) => {
       const id = Number(pathname.slice('/api/waypoints/'.length));
       if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Invalid waypoint id' }, req);
       const deleted = await db.deleteWaypoint(id);
+      const prevLen = waypointsCache.length;
       waypointsCache = waypointsCache.filter((w) => w.id !== id);
-      stateRevision++;
+      if (deleted || waypointsCache.length !== prevLen) {
+        stateRevision++;
+      }
       if (deleted) {
         await addLog('Manager', 'WAYPOINT_DEL', '', `Gỡ ghim ${deleted.name}`);
         broadcastSync('waypoint', { waypoints: waypointsCache });
@@ -3121,11 +3192,9 @@ const server = http.createServer(async (req, res) => {
       const nextStatus = validStatuses.has(body.status) ? body.status : existing.status;
       const nextAssignee = body.assignee !== undefined ? String(body.assignee).trim().slice(0, 64) : existing.assignee;
       let nextPlaced = existing.placed_blocks;
-      if (body.placed_blocks !== undefined && body.placed_blocks !== null && body.placed_blocks !== '') {
-        const parsedPlaced = Number(body.placed_blocks);
-        if (Number.isFinite(parsedPlaced)) {
-          nextPlaced = Math.max(0, Math.min(existing.total_blocks, Math.round(parsedPlaced)));
-        }
+      const parsedPlaced = parseFiniteNum(body.placed_blocks);
+      if (parsedPlaced !== null) {
+        nextPlaced = Math.max(0, Math.min(existing.total_blocks, Math.round(parsedPlaced)));
       } else if (nextStatus === 'done' && existing.placed_blocks === 0) {
         nextPlaced = existing.total_blocks;
       } else if (nextStatus === 'todo' && existing.placed_blocks > 0 && (existing.placed_blocks >= existing.total_blocks || !hasBuiltCellsInRegion(existing))) {
@@ -3191,6 +3260,7 @@ const server = http.createServer(async (req, res) => {
 
       const fresh = await db.get('SELECT * FROM members WHERE name = ?', [name]);
       if (fresh) {
+        const prevMem = membersMap.get(name);
         membersMap.set(name, {
           id: Number(fresh.id),
           name: fresh.name,
@@ -3202,7 +3272,7 @@ const server = http.createServer(async (req, res) => {
           pos_z: fresh.pos_z != null ? Number(fresh.pos_z) : null,
           detail: fresh.detail || '',
           telemetry: safeParseTelemetry(fresh.telemetry),
-          total_built: Number(fresh.total_built || 0),
+          total_built: Math.max(Number(fresh.total_built || 0), prevMem?.total_built || 0),
           last_seen: fresh.last_seen,
         });
       }
@@ -3330,18 +3400,24 @@ const server = http.createServer(async (req, res) => {
       if (!name) return sendJson(res, 400, { error: 'Bot/player name required' }, req);
 
       const sessionId = String(body.session_id || '').trim().slice(0, 64);
-      const seq = Number.isInteger(Number(body.seq)) ? Number(body.seq) : 0;
-      const x = body.x !== undefined && Number.isFinite(Number(body.x)) ? Math.round(Number(body.x)) : null;
-      const y = body.y !== undefined && Number.isFinite(Number(body.y)) ? Math.round(Number(body.y)) : null;
-      const z = body.z !== undefined && Number.isFinite(Number(body.z)) ? Math.round(Number(body.z)) : null;
+      const rawSeq = parseFiniteNum(body.seq);
+      const seq = rawSeq !== null && Number.isInteger(rawSeq) ? rawSeq : 0;
+      const rawX = parseFiniteNum(body.x);
+      const rawY = parseFiniteNum(body.y);
+      const rawZ = parseFiniteNum(body.z);
+      const x = rawX !== null ? Math.round(rawX) : null;
+      const y = rawY !== null ? Math.round(rawY) : null;
+      const z = rawZ !== null ? Math.round(rawZ) : null;
 
       let posRegionId = String(body.region_id || '').trim().toUpperCase().slice(0, 16);
       if (!posRegionId && x !== null && z !== null) {
         posRegionId = detectRegionFast(x, z);
       }
 
-      const pxPlaced = body.placed_x !== undefined && Number.isFinite(Number(body.placed_x)) ? Math.round(Number(body.placed_x)) : null;
-      const pzPlaced = body.placed_z !== undefined && Number.isFinite(Number(body.placed_z)) ? Math.round(Number(body.placed_z)) : null;
+      const rawPlacedX = parseFiniteNum(body.placed_x);
+      const rawPlacedZ = parseFiniteNum(body.placed_z);
+      const pxPlaced = rawPlacedX !== null ? Math.round(rawPlacedX) : null;
+      const pzPlaced = rawPlacedZ !== null ? Math.round(rawPlacedZ) : null;
       const placedRegionId = (pxPlaced !== null && pzPlaced !== null)
         ? (detectRegionFast(pxPlaced, pzPlaced) || posRegionId)
         : posRegionId;
@@ -3350,12 +3426,12 @@ const server = http.createServer(async (req, res) => {
       const rawStatus = String(body.status || 'building').trim().toLowerCase();
       const botStatus = validBotStatuses.has(rawStatus) ? rawStatus : 'online';
       const detail = String(body.detail || '').trim().slice(0, 240);
-      const rawDelta = Math.max(0, Math.min(50000, Math.floor(Number(body.placed_delta) || 0)));
+      const rawDelta = Math.max(0, Math.min(50000, Math.floor(parseFiniteNum(body.placed_delta) || 0)));
       const telemetryObj = sanitizeTelemetry(body.telemetry);
       const rawSessionPlaced = body.session_placed !== undefined
-        ? Number(body.session_placed)
-        : (telemetryObj && telemetryObj.session_placed !== undefined ? Number(telemetryObj.session_placed) : NaN);
-      const hasSessionPlaced = Boolean(sessionId) && Number.isFinite(rawSessionPlaced) && rawSessionPlaced >= 0;
+        ? parseFiniteNum(body.session_placed)
+        : (telemetryObj && telemetryObj.session_placed !== undefined ? parseFiniteNum(telemetryObj.session_placed) : null);
+      const hasSessionPlaced = Boolean(sessionId) && rawSessionPlaced !== null && rawSessionPlaced >= 0;
       const sessionPlacedVal = hasSessionPlaced ? Math.floor(rawSessionPlaced) : null;
 
       const staleSeq = isStaleSeq(sessionId, seq);
@@ -3426,9 +3502,9 @@ const server = http.createServer(async (req, res) => {
         for (let ci = 0; ci < cellLimit; ci++) {
           const pair = body.cells[ci];
           if (!Array.isArray(pair) || pair.length < 2) continue;
-          const px = Number(pair[0]);
-          const pz = Number(pair[1]);
-          if (Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < MAP_IMG_W && pz >= 0 && pz < MAP_IMG_H) {
+          const px = parseFiniteNum(pair[0]);
+          const pz = parseFiniteNum(pair[1]);
+          if (px !== null && pz !== null && Number.isInteger(px) && Number.isInteger(pz) && px >= 0 && px < MAP_IMG_W && pz >= 0 && pz < MAP_IMG_H) {
             const pt = recordBuiltCell(px, pz, name, ts);
             if (pt) {
               newPairs.push(pt);
@@ -3445,10 +3521,10 @@ const server = http.createServer(async (req, res) => {
           for (let bi = 0; bi < body.blocks.length && applied < MAX_HEARTBEAT_BLOCKS; bi++) {
             const entry = body.blocks[bi];
             if (!Array.isArray(entry) || entry.length < 3) continue;
-            const wx = Number(entry[0]);
-            const wz = Number(entry[1]);
-            const code = Number(entry[2]);
-            if (!Number.isInteger(wx) || !Number.isInteger(wz) || !Number.isInteger(code) || code < 0 || code > 255) continue;
+            const wx = parseFiniteNum(entry[0]);
+            const wz = parseFiniteNum(entry[1]);
+            const code = parseFiniteNum(entry[2]);
+            if (wx === null || wz === null || code === null || !Number.isInteger(wx) || !Number.isInteger(wz) || !Number.isInteger(code) || code < 0 || code > 255) continue;
             applied++;
             const ch = setMapTileBlock(wx, wz, code, ts);
             if (ch) {
@@ -3466,10 +3542,10 @@ const server = http.createServer(async (req, res) => {
           }
         } else {
           for (let bi = 0; bi + 2 < body.blocks.length && applied < MAX_HEARTBEAT_BLOCKS; bi += 3) {
-            const wx = Number(body.blocks[bi]);
-            const wz = Number(body.blocks[bi + 1]);
-            const code = Number(body.blocks[bi + 2]);
-            if (!Number.isInteger(wx) || !Number.isInteger(wz) || !Number.isInteger(code) || code < 0 || code > 255) continue;
+            const wx = parseFiniteNum(body.blocks[bi]);
+            const wz = parseFiniteNum(body.blocks[bi + 1]);
+            const code = parseFiniteNum(body.blocks[bi + 2]);
+            if (wx === null || wz === null || code === null || !Number.isInteger(wx) || !Number.isInteger(wz) || !Number.isInteger(code) || code < 0 || code > 255) continue;
             applied++;
             const ch = setMapTileBlock(wx, wz, code, ts);
             if (ch) {
@@ -3592,12 +3668,9 @@ const server = http.createServer(async (req, res) => {
       if (regionToUpdate) {
         const reg = regionsMap.get(regionToUpdate);
         if (reg) {
-          const hasValidPlacedBlocks = body.placed_blocks !== undefined
-            && body.placed_blocks !== null
-            && body.placed_blocks !== ''
-            && Number.isFinite(Number(body.placed_blocks));
-          if (hasValidPlacedBlocks) {
-            reg.placed_blocks = Math.min(reg.total_blocks, Math.max(0, Math.round(Number(body.placed_blocks))));
+          const parsedRegPlaced = parseFiniteNum(body.placed_blocks);
+          if (parsedRegPlaced !== null) {
+            reg.placed_blocks = Math.min(reg.total_blocks, Math.max(0, Math.round(parsedRegPlaced)));
           } else if (delta > 0) {
             reg.placed_blocks = Math.min(reg.total_blocks, reg.placed_blocks + delta);
           }
@@ -3637,6 +3710,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!staleSeq && botStatus !== 'offline' && Array.isArray(body.nearby_players)) {
         const nowMs = Date.now();
+        const knownLower = getKnownMemberNamesLower();
         const seenByBot = new Set();
         const maxN = Math.min(MAX_NEARBY_PLAYERS_PER_HB, body.nearby_players.length);
         for (let i = 0; i < maxN; i++) {
@@ -3645,12 +3719,16 @@ const server = http.createServer(async (req, res) => {
           const pName = String(p.name || '').trim().slice(0, 64);
           if (!pName) continue;
           const key = pName.toLowerCase();
-          if (key === selfLower || isKnownTeamMemberName(pName)) continue;
-          const px = Number.isFinite(Number(p.x)) ? Math.round(Number(p.x)) : null;
-          const py = Number.isFinite(Number(p.y)) ? Math.round(Number(p.y)) : 319;
-          const pz = Number.isFinite(Number(p.z)) ? Math.round(Number(p.z)) : null;
-          if (px === null || pz === null) continue;
-          const dist = p.dist !== undefined && Number.isFinite(Number(p.dist)) ? Math.max(0, Math.round(Number(p.dist))) : null;
+          if (key === selfLower || knownLower.has(key)) continue;
+          const rawPx = parseFiniteNum(p.x);
+          const rawPy = parseFiniteNum(p.y);
+          const rawPz = parseFiniteNum(p.z);
+          if (rawPx === null || rawPz === null) continue;
+          const px = Math.round(rawPx);
+          const py = rawPy !== null ? Math.round(rawPy) : 319;
+          const pz = Math.round(rawPz);
+          const rawDist = parseFiniteNum(p.dist);
+          const dist = rawDist !== null ? Math.max(0, Math.round(rawDist)) : null;
           const pRegion = detectRegionFast(px, pz);
           seenByBot.add(key);
           nearbyStrangersMap.set(key, {
@@ -3709,52 +3787,53 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const peers = [];
+      const activeRegion = regionToUpdate || posRegionId || '';
       const peerNowMs = Date.now();
+      const peers = [];
+      const activeReg = botStatus !== 'offline' && activeRegion ? regionsMap.get(activeRegion) : null;
+      const canComputeTeamwork = Boolean(
+        activeReg
+        && name
+        && Number.isFinite(activeReg.min_x)
+        && Number.isFinite(activeReg.max_x)
+        && Number.isFinite(activeReg.min_z)
+        && Number.isFinite(activeReg.max_z)
+      );
+      const groupSet = canComputeTeamwork ? new Set([selfLower]) : null;
       for (const m of membersMap.values()) {
-        if (!m || !m.name || m.name.toLowerCase() === selfLower) continue;
-        if (m.status === 'offline') continue;
-        if (m.pos_x == null || m.pos_z == null) continue;
+        if (!m || !m.name || m.status === 'offline') continue;
         const lsMs = m.last_seen ? Date.parse(m.last_seen) : 0;
         if (!lsMs || (peerNowMs - lsMs) > 45000) continue;
-        const t = m.telemetry && typeof m.telemetry.target === 'string' ? m.telemetry.target : null;
-        peers.push({
-          n: m.name,
-          x: m.pos_x,
-          y: m.pos_y ?? 319,
-          z: m.pos_z,
-          s: m.status || 'building',
-          r: m.current_region || '',
-          t,
-        });
-        if (peers.length >= 16) break;
+        const mLower = m.name.toLowerCase();
+        if (groupSet && (m.current_region || '') === activeRegion) {
+          groupSet.add(mLower);
+        }
+        if (mLower !== selfLower && peers.length < 16 && m.pos_x != null && m.pos_z != null) {
+          const t = m.telemetry && typeof m.telemetry.target === 'string' ? m.telemetry.target : null;
+          peers.push({
+            n: m.name,
+            x: m.pos_x,
+            y: m.pos_y ?? 319,
+            z: m.pos_z,
+            s: m.status || 'building',
+            r: m.current_region || '',
+            t,
+          });
+        }
       }
 
-      const activeRegion = regionToUpdate || posRegionId || '';
-      const teamwork = botStatus === 'offline' ? null : (() => {
-        if (!activeRegion || !name) return null;
-        const reg = regionsMap.get(activeRegion);
-        if (!reg || !Number.isFinite(reg.min_x) || !Number.isFinite(reg.max_x) || !Number.isFinite(reg.min_z) || !Number.isFinite(reg.max_z)) return null;
-        const groupSet = new Set();
-        groupSet.add(selfLower);
-        for (const m of membersMap.values()) {
-          if (!m || !m.name) continue;
-          if (m.status === 'offline') continue;
-          if ((m.current_region || '') !== activeRegion) continue;
-          const lsMs = m.last_seen ? Date.parse(m.last_seen) : 0;
-          if (!lsMs || (peerNowMs - lsMs) > 45000) continue;
-          groupSet.add(m.name.toLowerCase());
-        }
+      let teamwork = null;
+      if (groupSet && groupSet.size >= 2) {
         const group = Array.from(groupSet).sort((a, b) => a.localeCompare(b));
-        if (group.length < 2) return null;
         const idx = group.indexOf(selfLower);
-        if (idx < 0) return null;
-        const count = group.length;
-        const totalW = Math.max(1, reg.max_x - reg.min_x + 1);
-        const sMinX = reg.min_x + Math.floor((totalW * idx) / count);
-        const sMaxX = idx === count - 1 ? reg.max_x : reg.min_x + Math.floor((totalW * (idx + 1)) / count) - 1;
-        return { r: activeRegion, slot: idx + 1, count, min_x: sMinX, max_x: sMaxX, min_z: reg.min_z, max_z: reg.max_z };
-      })();
+        if (idx >= 0) {
+          const count = group.length;
+          const totalW = Math.max(1, activeReg.max_x - activeReg.min_x + 1);
+          const sMinX = activeReg.min_x + Math.floor((totalW * idx) / count);
+          const sMaxX = idx === count - 1 ? activeReg.max_x : activeReg.min_x + Math.floor((totalW * (idx + 1)) / count) - 1;
+          teamwork = { r: activeRegion, slot: idx + 1, count, min_x: sMinX, max_x: sMaxX, min_z: activeReg.min_z, max_z: activeReg.max_z };
+        }
+      }
 
       return sendJson(res, 200, {
         ok: true,
@@ -3767,7 +3846,7 @@ const server = http.createServer(async (req, res) => {
       }, req);
     }
 
-    if (method === 'GET') {
+    if (method === 'GET' || method === 'HEAD') {
       return serveStatic(req, res, pathname);
     }
 
