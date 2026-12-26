@@ -100,6 +100,7 @@ let overviewInFlight = false;
 let overviewFetchPromise = null;
 let overviewRefreshTimer = null;
 let overviewStale = false;
+let lastOverviewFetchAt = 0;
 let overviewCtx = null;
 let overviewImgData = null;
 let overviewImgU32 = null;
@@ -726,7 +727,7 @@ function applyLivePatch(msg) {
     for (const incoming of msg.regions) {
       const idx = byId.get(incoming.id);
       if (idx !== undefined) {
-        state.regions[idx] = incoming;
+        state.regions[idx] = { ...state.regions[idx], ...incoming };
       }
     }
   }
@@ -3557,7 +3558,14 @@ document.addEventListener('visibilitychange', () => {
         overviewRefreshTimer = null;
       }
       if (Object.keys(tileIndex).length === 0) fetchTileIndex();
-      else fetchWorldOverview(0);
+      else {
+        const ovAge = Date.now() - lastOverviewFetchAt;
+        if (!overviewBuf || ovAge >= OVERVIEW_LIVE_THROTTLE_MS) {
+          fetchWorldOverview(0);
+        } else {
+          scheduleOverviewRefresh(Math.max(5000, OVERVIEW_LIVE_THROTTLE_MS - ovAge));
+        }
+      }
     }
   }
   if (usingPolling) {
@@ -3873,6 +3881,7 @@ async function fetchWorldOverview(expectedVersion = 0) {
       }
       overviewBuf = new Uint8Array(arr);
       overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
+      lastOverviewFetchAt = Date.now();
       overviewFailCount = 0;
       fetchedOk = true;
       renderWorldOverviewCanvas(overviewBuf);
@@ -4228,14 +4237,15 @@ function syncVisibleTiles() {
   renderBlockGrid();
   if (!active) {
     if (detail1x1Enabled && !replayActive && !document.hidden && overviewStale) {
-      if (transitionedFromDetail) {
+      const ovAge = Date.now() - lastOverviewFetchAt;
+      if (!overviewBuf || ovAge >= OVERVIEW_LIVE_THROTTLE_MS) {
         if (overviewRefreshTimer) {
           clearTimeout(overviewRefreshTimer);
           overviewRefreshTimer = null;
         }
         fetchWorldOverview(0);
       } else if (!overviewRefreshTimer && !overviewInFlight) {
-        fetchWorldOverview(0);
+        scheduleOverviewRefresh(Math.max(5000, OVERVIEW_LIVE_THROTTLE_MS - ovAge));
       }
     }
     return;

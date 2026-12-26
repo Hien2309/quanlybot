@@ -134,6 +134,7 @@ const dirtyOverviewTiles = new Set();
 const overviewFreqScratch = new Uint8Array(256);
 const overviewTouchedScratch = new Uint8Array(OVERVIEW_SCALE * OVERVIEW_SCALE);
 let overviewGzipCache = null;
+let overviewBrCache = null;
 let overviewVersion = 0;
 const AUTO_SNAPSHOT_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const AUTO_SNAPSHOT_MIN_DELTA_BLOCKS = 2048;
@@ -372,6 +373,7 @@ async function hydrateMemoryFromDb() {
     }
   }
   overviewGzipCache = null;
+  overviewBrCache = null;
   overviewVersion = totalBlocks1x1 > 0 ? 1 : 0;
 
   waypointsCache = wpRows.map((w) => ({
@@ -446,6 +448,34 @@ async function ensureOverviewGzipAsync() {
   });
   overviewGzipPromise = p;
   overviewGzipPromiseVer = ver;
+  return p;
+}
+
+let overviewBrPromise = null;
+let overviewBrPromiseVer = -1;
+
+async function ensureOverviewBrotliAsync() {
+  const buf = rebuildWorldOverviewIfNeeded();
+  if (overviewBrCache) return overviewBrCache;
+  const ver = overviewVersion;
+  if (overviewBrPromise && overviewBrPromiseVer === ver) {
+    return overviewBrPromise;
+  }
+  const p = brotliCompressAsync(buf, {
+    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
+  }).then((br) => {
+    if (overviewVersion === ver && dirtyOverviewTiles.size === 0) {
+      overviewBrCache = br;
+    }
+    return br;
+  }).finally(() => {
+    if (overviewBrPromise === p) {
+      overviewBrPromise = null;
+      overviewBrPromiseVer = -1;
+    }
+  });
+  overviewBrPromise = p;
+  overviewBrPromiseVer = ver;
   return p;
 }
 
@@ -1356,6 +1386,7 @@ function setMapTileBlock(wx, wz, rawCode, ts = nowIso()) {
   dirtyTiles.add(tileKey);
   dirtyOverviewTiles.add(tileKey);
   overviewGzipCache = null;
+  overviewBrCache = null;
   overviewVersion++;
   return { tx, tz, version: tile.version, wx, wz, code: c };
 }
@@ -1421,6 +1452,7 @@ function applyMapSurfaceChunk(cx, cz, raw256, ts = nowIso(), changedTileVersions
   dirtyTiles.add(tileKey);
   dirtyOverviewTiles.add(tileKey);
   overviewGzipCache = null;
+  overviewBrCache = null;
   overviewVersion++;
   const keyStr = `${tx},${tz}`;
   if (changedTileVersions) {
@@ -1508,6 +1540,7 @@ function rebuildWorldOverviewIfNeeded() {
   }
   dirtyOverviewTiles.clear();
   overviewGzipCache = null;
+  overviewBrCache = null;
   return overviewBuf;
 }
 
@@ -1930,7 +1963,14 @@ function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = nul
       const regions = [];
       for (const id of pendingPatchRegions) {
         const r = regionsMap.get(id);
-        if (r) regions.push(r);
+        if (r) {
+          regions.push({
+            id: r.id,
+            placed_blocks: r.placed_blocks,
+            status: r.status,
+            updated_at: r.updated_at,
+          });
+        }
       }
       pendingPatchRegions.clear();
 
@@ -2092,7 +2132,7 @@ function etagMatches(headerVal, etag) {
 
 async function encodeBufferCachedAsync(raw, meta = {}) {
   const compressible = raw.length > 512;
-  const brQuality = 4;
+  const brQuality = 6;
   const gzLevel = 4;
   const [br, gz] = compressible
     ? await Promise.all([
@@ -3022,6 +3062,14 @@ const server = http.createServer(async (req, res) => {
         'X-Overview-Version': String(verAtStart),
         'Cache-Control': 'no-cache',
       }, 'Accept-Encoding');
+      if (acceptEnc.includes('br')) {
+        const br = overviewBrCache || await ensureOverviewBrotliAsync();
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
+        headers['Content-Encoding'] = 'br';
+        headers['Content-Length'] = br.length;
+        res.writeHead(200, headers);
+        return res.end(br);
+      }
       if (acceptEnc.includes('gzip')) {
         const gz = overviewGzipCache || await ensureOverviewGzipAsync();
         if (res.destroyed || res.writableEnded || res.headersSent) return;
