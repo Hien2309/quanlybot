@@ -2451,8 +2451,8 @@ function serveStatic(req, res, pathname, hasVersionQuery = false) {
     res.writeHead(500, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(isHead ? undefined : 'Internal server error');
   }
-  const effCacheControl = (hasVersionQuery && (ext === '.js' || ext === '.css'))
-    ? 'public, max-age=86400, stale-while-revalidate=604800'
+  const effCacheControl = (ext === '.js' || ext === '.css')
+    ? 'public, no-cache'
     : entry.cacheControl;
   if (etagMatches(req.headers['if-none-match'], entry.etag)) {
     const h = {
