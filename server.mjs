@@ -726,7 +726,6 @@ function computeSummary() {
     const egaps = t.egaps !== undefined ? Number(t.egaps) : (t.egap !== undefined ? Number(t.egap) : NaN);
     if ((Number.isFinite(totems) && totems === 0)
       || (Number.isFinite(echests) && echests === 0)
-      || (t.shulkers !== undefined && sh <= 1)
       || (t.fireworks !== undefined && fw < 16)
       || (Number.isFinite(egaps) && egaps <= 2)
       || (Number.isFinite(ely) && ely >= 0 && ely <= 20)

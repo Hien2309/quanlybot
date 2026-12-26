@@ -1110,7 +1110,6 @@ function hasBotWarning(m) {
   if (t.totems !== undefined && Number(t.totems) === 0) return true;
   if (t.echests !== undefined && Number(t.echests) === 0) return true;
   if (t.elytra !== undefined && t.elytra >= 0 && t.elytra <= 20) return true;
-  if (t.shulkers !== undefined && t.shulkers <= 1) return true;
   if (t.fireworks !== undefined && t.fireworks < 16) return true;
   if (t.egaps !== undefined && t.egaps <= 2) return true;
   if (t.ping !== undefined && Number(t.ping) >= 400) return true;
@@ -1879,9 +1878,6 @@ function renderAlerts() {
     }
     if (t.elytra !== undefined && t.elytra >= 0 && t.elytra <= 20) {
       alerts.push({ bot: m.name, critical: t.elytra <= 10, sigKey: `${m.name}:elytra:${t.elytra <= 10 ? 'crit' : 'warn'}`, label: `${m.name}: Elytra ${t.elytra}%` });
-    }
-    if (t.shulkers !== undefined && t.shulkers <= 1) {
-      alerts.push({ bot: m.name, critical: false, sigKey: `${m.name}:shulkers`, label: `${m.name}: còn ${t.shulkers} Shulker` });
     }
     if (t.fireworks !== undefined && t.fireworks < 16) {
       alerts.push({ bot: m.name, critical: false, sigKey: `${m.name}:fireworks`, label: `${m.name}: thiếu pháo (${t.fireworks})` });
@@ -2840,7 +2836,7 @@ function renderMembers() {
       }
       if (t.obs !== undefined) chips.push(`<span class="stat-chip obs-text">Obs ${fmt(t.obs)}</span>`);
       if (t.cry !== undefined) chips.push(`<span class="stat-chip cry-text">Cry ${fmt(t.cry)}</span>`);
-      if (t.shulkers !== undefined) chips.push(`<span class="stat-chip${t.shulkers <= 1 ? ' warn' : ''}">Box ${t.shulkers}</span>`);
+      if (t.shulkers !== undefined) chips.push(`<span class="stat-chip">Box ${t.shulkers}</span>`);
       if (t.fireworks !== undefined) chips.push(`<span class="stat-chip${t.fireworks < 32 ? ' warn' : ''}">FW ${t.fireworks}</span>`);
       if (t.egaps !== undefined) chips.push(`<span class="stat-chip${t.egaps < 4 ? ' warn' : ''}">Egap ${t.egaps}</span>`);
       if (t.elytra !== undefined && t.elytra >= 0) {
