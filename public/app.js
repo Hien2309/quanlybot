@@ -14,10 +14,11 @@ const MAX_MAP_ZOOM = 32;
 const DETAIL_ZOOM_THRESHOLD = 2.2;
 const TILE_CACHE_MAX = 64;
 const TILE_BATCH_MAX = 16;
-const OVERVIEW_LIVE_THROTTLE_MS = 30000;
+const OVERVIEW_LIVE_THROTTLE_MS = 300000;
 const BOT_ONLINE_MS = 45000;
 const BOT_DELAYED_MS = 15000;
-const SSE_WATCHDOG_MS = 38000;
+const SSE_WATCHDOG_MS = 68000;
+const HIDDEN_SSE_DISCONNECT_MS = 15000;
 const SSE_MAX_FAILS_BEFORE_POLL = 3;
 const POLL_VISIBLE_MS = 5000;
 const POLL_HIDDEN_MS = 15000;
@@ -118,6 +119,8 @@ let lastDoneCount = -1;
 let pendingDeleteId = null;
 let pendingDeleteTimer = null;
 let eventSource = null;
+let hiddenSseTimer = null;
+let ssePausedForHidden = false;
 let hadSseDisconnect = false;
 let lastEventId = 0;
 let lastCellsVersion = 0;
@@ -741,7 +744,14 @@ function applyLivePatch(msg) {
   if (Array.isArray(msg.strangers)) {
     state.strangers = msg.strangers;
   }
-  if (Array.isArray(msg.logs)) {
+  if (Array.isArray(msg.logs_delta) && msg.logs_delta.length > 0) {
+    const existingIds = new Set(state.logs.map((l) => l && l.id));
+    const added = msg.logs_delta.filter((l) => l && !existingIds.has(l.id));
+    if (added.length > 0) {
+      state.logs = [...added, ...state.logs].slice(0, 200);
+      if (activeTab === 'logs') scheduleRender('logs');
+    }
+  } else if (Array.isArray(msg.logs)) {
     state.logs = msg.logs;
     if (activeTab === 'logs') scheduleRender('logs');
   }
@@ -3520,7 +3530,23 @@ window.addEventListener('online', () => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden || isOffline) return;
+  if (document.hidden) {
+    if (!hiddenSseTimer && eventSource && !usingPolling) {
+      hiddenSseTimer = setTimeout(() => {
+        hiddenSseTimer = null;
+        if (!document.hidden || !eventSource || usingPolling) return;
+        try { eventSource.close(); } catch {}
+        eventSource = null;
+        ssePausedForHidden = true;
+      }, HIDDEN_SSE_DISCONNECT_MS);
+    }
+    return;
+  }
+  if (hiddenSseTimer) {
+    clearTimeout(hiddenSseTimer);
+    hiddenSseTimer = null;
+  }
+  if (isOffline) return;
   scheduleRender('live');
   if (detail1x1Enabled && !replayActive) {
     if (mapZoom >= DETAIL_ZOOM_THRESHOLD) {
@@ -3537,6 +3563,11 @@ document.addEventListener('visibilitychange', () => {
   if (usingPolling) {
     if (pollingTimer) clearTimeout(pollingTimer);
     runPollCycle();
+    return;
+  }
+  if (ssePausedForHidden) {
+    ssePausedForHidden = false;
+    connectSSE(false);
     return;
   }
   const staleMs = lastSseActivityAt > 0 ? Date.now() - lastSseActivityAt : Infinity;
@@ -4078,6 +4109,7 @@ function applyLiveBlocksFlat(flat, tileVersions) {
   }
   const now = Date.now();
   const dirtyTiles = new Map();
+  let ovDirty = null;
   for (let i = 0; i + 2 < flat.length; i += 3) {
     const wx = Number(flat[i]);
     const wz = Number(flat[i + 1]);
@@ -4094,7 +4126,31 @@ function applyLiveBlocksFlat(flat, tileVersions) {
       tileIndex[key] = { v: 1, n: 1 };
     }
     const entry = tileCache.get(key);
-    if (!entry) continue;
+    if (!entry) {
+      if (overviewBuf && code > 0) {
+        const cid = code >>> 2;
+        if (cid === 62 || cid === 63) {
+          const ox = rx >> 2;
+          const oz = rz >> 2;
+          const ovIdx = oz * OVERVIEW_W + ox;
+          if (overviewBuf[ovIdx] !== code) {
+            overviewBuf[ovIdx] = code;
+            const surf = ensureOverviewSurface();
+            if (surf) {
+              surf.u32[ovIdx] = MAP_PALETTE_U32[code];
+              if (!ovDirty) ovDirty = { minX: ox, minZ: oz, maxX: ox, maxZ: oz };
+              else {
+                if (ox < ovDirty.minX) ovDirty.minX = ox;
+                if (oz < ovDirty.minZ) ovDirty.minZ = oz;
+                if (ox > ovDirty.maxX) ovDirty.maxX = ox;
+                if (oz > ovDirty.maxZ) ovDirty.maxZ = oz;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
     const lx = rx & 255;
     const lz = rz & 255;
     const idx = (lz << 8) | lx;
@@ -4114,6 +4170,12 @@ function applyLiveBlocksFlat(flat, tileVersions) {
       if (lz < dirty.minZ) dirty.minZ = lz;
       if (lx > dirty.maxX) dirty.maxX = lx;
       if (lz > dirty.maxZ) dirty.maxZ = lz;
+    }
+  }
+  if (ovDirty) {
+    const surf = ensureOverviewSurface();
+    if (surf) {
+      surf.ctx.putImageData(surf.imgData, 0, 0, ovDirty.minX, ovDirty.minZ, ovDirty.maxX - ovDirty.minX + 1, ovDirty.maxZ - ovDirty.minZ + 1);
     }
   }
   if (dirtyTiles.size > 0) {

@@ -31,6 +31,7 @@ const OVERVIEW_SCALE = 4;
 const OVERVIEW_W = MAP_W / OVERVIEW_SCALE; // 1408
 const OVERVIEW_H = MAP_H / OVERVIEW_SCALE; // 928
 const MAX_HEARTBEAT_BLOCKS = 6000;
+const MAX_SSE_PATCH_BLOCKS = 120;
 const MAX_HEARTBEAT_CHUNKS = 96;
 const MAX_RAW_BODY_BYTES = 1024 * 1024;
 const MAX_DECOMPRESSED_BODY_BYTES = 2 * 1024 * 1024;
@@ -41,14 +42,15 @@ const FAST_FLUSH_DELAY_MS = 1200;
 const TILE_FLUSH_MIN_INTERVAL_MS = 3500;
 const LEGACY_CODE_TO_R8 = new Uint8Array([0, 253, 250, 45]);
 const BOT_ONLINE_WINDOW_MS = 45000;
-const SSE_PING_INTERVAL_MS = 15000;
+const SSE_PING_INTERVAL_MS = 30000;
+const SSE_PATCH_COALESCE_MS = 800;
 const SSE_REPLAY_MAX_EVENTS = 180;
 const SSE_REPLAY_MAX_BYTES = 512 * 1024;
 const MAX_SSE_CLIENTS = 64;
 const MAX_HEARTBEAT_CELLS = 3000;
 const CELLS_LOG_MAX = 8000;
 const BODY_READ_TIMEOUT_MS = 15000;
-const SPEED_SAMPLE_INTERVAL_MS = 10000;
+const SPEED_SAMPLE_INTERVAL_MS = 30000;
 const SPEED_HISTORY_MAX = 60;
 const SNAPSHOT_INTERVAL_MS = 60000;
 const SNAPSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -205,6 +207,8 @@ let cachedDailyDayCountsVersion = -1;
 let cachedDailyDayCountsLegacy = -1;
 let cachedDailyDayCountsTimed = -1;
 let lastBroadcastSummaryKey = '';
+let lastBroadcastLogId = 0;
+let lastSpeedBroadcastActive = false;
 const replayEncodedCache = new Map();
 const REPLAY_CACHE_MAX = 12;
 let stateRevision = 0;
@@ -275,6 +279,7 @@ async function hydrateMemoryFromDb() {
 
   suppliesCache = suppliesRows;
   logsCache = logsRows;
+  lastBroadcastLogId = logsRows.reduce((mx, l) => Math.max(mx, Number(l?.id) || 0), 0);
 
   builtCellMap.clear();
   builtTimelineFlat.length = 0;
@@ -1018,14 +1023,18 @@ function recordSpeedSample() {
   }
   stateRevision++;
   checkDiscordFleetAlerts();
-  const summaryKey = JSON.stringify(s);
-  const includeSummary = summaryKey !== lastBroadcastSummaryKey;
-  if (includeSummary) lastBroadcastSummaryKey = summaryKey;
-  pushSseEvent({
-    type: 'speed',
-    sample,
-    ...(includeSummary ? { summary: s } : {}),
-  });
+  const isActiveSpeed = s.onlineBots > 0 || s.totalBpm > 0;
+  if (sseClients.size > 0 && (isActiveSpeed || lastSpeedBroadcastActive)) {
+    const summaryKey = JSON.stringify(s);
+    const includeSummary = summaryKey !== lastBroadcastSummaryKey;
+    if (includeSummary) lastBroadcastSummaryKey = summaryKey;
+    pushSseEvent({
+      type: 'speed',
+      sample,
+      ...(includeSummary ? { summary: s } : {}),
+    });
+  }
+  lastSpeedBroadcastActive = isActiveSpeed;
 }
 
 function getNormalizedMembers(nowMs = Date.now()) {
@@ -1898,8 +1907,8 @@ function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = nul
       pendingPatchCellsFlat.push(px, pz);
     }
   }
-  if (newBlocksFlat && newBlocksFlat.length > 0 && pendingPatchBlocksFlat.length < MAX_HEARTBEAT_BLOCKS * 3) {
-    for (let i = 0; i + 2 < newBlocksFlat.length && pendingPatchBlocksFlat.length < MAX_HEARTBEAT_BLOCKS * 3; i += 3) {
+  if (newBlocksFlat && newBlocksFlat.length > 0 && pendingPatchBlocksFlat.length < MAX_SSE_PATCH_BLOCKS * 3) {
+    for (let i = 0; i + 2 < newBlocksFlat.length && pendingPatchBlocksFlat.length < MAX_SSE_PATCH_BLOCKS * 3; i += 3) {
       pendingPatchBlocksFlat.push(newBlocksFlat[i], newBlocksFlat[i + 1], newBlocksFlat[i + 2]);
     }
   }
@@ -1939,20 +1948,41 @@ function queueHeartbeatPatch(memberName, regionId, newPairs, newBlocksFlat = nul
       pendingPatchLogs = false;
 
       const patchSummary = computeSummary();
-      lastBroadcastSummaryKey = JSON.stringify(patchSummary);
+      const patchSummaryKey = JSON.stringify(patchSummary);
+      const includeSummary = patchSummaryKey !== lastBroadcastSummaryKey;
+      if (includeSummary) lastBroadcastSummaryKey = patchSummaryKey;
+
+      let logsDelta = null;
+      if (sendLogs && logsCache.length > 0) {
+        const fresh = [];
+        let maxId = lastBroadcastLogId;
+        for (const l of logsCache) {
+          const lid = Number(l?.id) || 0;
+          if (lid > lastBroadcastLogId) {
+            fresh.push(l);
+            if (lid > maxId) maxId = lid;
+            if (fresh.length >= 10) break;
+          }
+        }
+        if (fresh.length > 0) {
+          lastBroadcastLogId = maxId;
+          logsDelta = fresh;
+        }
+      }
+
       pushSseEvent({
         type: 'patch',
         ts: nowIso(),
         members,
         regions,
-        summary: patchSummary,
+        ...(includeSummary ? { summary: patchSummary } : {}),
         ...(cellsFlat.length > 0 ? { cells_flat: cellsFlat } : {}),
         ...(blocksFlat.length > 0 ? { blocks_flat: blocksFlat } : {}),
         ...(tileVersionsObj ? { tile_versions: tileVersionsObj } : {}),
         ...(sendStrangers ? { strangers: getActiveStrangers() } : {}),
-        ...(sendLogs ? { logs: logsCache.slice(0, 50) } : {}),
+        ...(logsDelta ? { logs_delta: logsDelta } : {}),
       });
-    }, 100);
+    }, SSE_PATCH_COALESCE_MS);
   }
 }
 
@@ -2296,7 +2326,7 @@ function getStaticEntry(fullPath, ext, stat) {
   const compressible = COMPRESSIBLE_EXTS.has(ext) && body.length > 512;
   const gz = compressible ? gzipSync(body, { level: 6 }) : null;
   const br = compressible
-    ? brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 } })
+    ? brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 9 } })
     : null;
   const cacheControl = (ext === '.png' || ext === '.jpg' || ext === '.svg')
     ? 'public, max-age=604800, stale-while-revalidate=2592000'
@@ -2329,7 +2359,7 @@ for (const name of ['index.html', 'styles.css', 'app.js']) {
   } catch {}
 }
 
-function serveStatic(req, res, pathname) {
+function serveStatic(req, res, pathname, hasVersionQuery = false) {
   const isHead = req.method === 'HEAD';
   if (pathname === '/favicon.ico' || pathname === '/favicon.svg') {
     if (etagMatches(req.headers['if-none-match'], FAVICON_ETAG)) {
@@ -2382,11 +2412,14 @@ function serveStatic(req, res, pathname) {
     res.writeHead(500, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(isHead ? undefined : 'Internal server error');
   }
+  const effCacheControl = (hasVersionQuery && (ext === '.js' || ext === '.css'))
+    ? 'public, max-age=86400, stale-while-revalidate=604800'
+    : entry.cacheControl;
   if (etagMatches(req.headers['if-none-match'], entry.etag)) {
     const h = {
       ...SECURITY_HEADERS,
       ETag: entry.etag,
-      'Cache-Control': entry.cacheControl,
+      'Cache-Control': effCacheControl,
     };
     if (entry.br || entry.gz) h.Vary = 'Accept-Encoding';
     res.writeHead(304, h);
@@ -2401,7 +2434,7 @@ function serveStatic(req, res, pathname) {
       'Content-Length': entry.br.length,
       Vary: 'Accept-Encoding',
       ETag: entry.etag,
-      'Cache-Control': entry.cacheControl,
+      'Cache-Control': effCacheControl,
     });
     return isHead ? res.end() : res.end(entry.br);
   }
@@ -2413,7 +2446,7 @@ function serveStatic(req, res, pathname) {
       'Content-Length': entry.gz.length,
       Vary: 'Accept-Encoding',
       ETag: entry.etag,
-      'Cache-Control': entry.cacheControl,
+      'Cache-Control': effCacheControl,
     });
     return isHead ? res.end() : res.end(entry.gz);
   }
@@ -2422,7 +2455,7 @@ function serveStatic(req, res, pathname) {
     'Content-Type': entry.mime,
     'Content-Length': entry.body.length,
     ETag: entry.etag,
-    'Cache-Control': entry.cacheControl,
+    'Cache-Control': effCacheControl,
   });
   return isHead ? res.end() : res.end(entry.body);
 }
@@ -2542,7 +2575,7 @@ const server = http.createServer(async (req, res) => {
         : (url.searchParams.get('since') || '').trim();
       if (sinceRaw !== '') {
         const sinceId = Number(sinceRaw);
-        if (Number.isInteger(sinceId) && sinceId > 0) {
+        if (Number.isInteger(sinceId) && sinceId >= 0) {
           if (sinceId === sseEventId) {
             // Already up-to-date
           } else if (sseReplayBuffer.length > 0 && sinceId >= sseReplayBuffer[0].id - 1 && sinceId < sseEventId) {
@@ -3847,7 +3880,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' || method === 'HEAD') {
-      return serveStatic(req, res, pathname);
+      return serveStatic(req, res, pathname, url.searchParams.has('v'));
     }
 
     return sendJson(res, 404, { error: 'Endpoint not found' }, req);
