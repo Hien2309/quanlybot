@@ -26,6 +26,9 @@ const SSE_PROBE_MS = 25000;
 const SPEED_HISTORY_MAX = 60;
 const PREFS_KEY = 'eye_logo_prefs_v2';
 const STATE_CACHE_KEY = 'eye_logo_state_v1';
+const OVERVIEW_IDB_NAME = 'eoa_map_cache_v1';
+const OVERVIEW_IDB_STORE = 'kv';
+const OVERVIEW_IDB_KEY = 'world_overview';
 
 const STATUS_LABEL = {
   todo: 'Chưa làm',
@@ -96,6 +99,9 @@ let tileSyncTimer = null;
 let totalBlocks1x1 = 0;
 let overviewBuf = null;
 let overviewVersion = 0;
+let overviewHydratedFromIdb = false;
+let overviewIdbPromise = null;
+let overviewHydratePromise = null;
 let overviewInFlight = false;
 let overviewFetchPromise = null;
 let overviewRefreshTimer = null;
@@ -104,6 +110,8 @@ let lastOverviewFetchAt = 0;
 let overviewCtx = null;
 let overviewImgData = null;
 let overviewImgU32 = null;
+let lastOverviewShown = null;
+let lastTilesLayerActive = null;
 let wasDetailZoom = false;
 const overviewFreqScratch = new Uint8Array(256);
 const overviewTouchedScratch = new Uint8Array(16);
@@ -240,6 +248,13 @@ let histCtx = null;
 let lastTrailSig = '';
 let trailCtx = null;
 let lastAlertStripHidden = null;
+let lastFleetStripHidden = null;
+let lastInspHidden = null;
+let lastHistoryFetchAt = 0;
+let botSearchTimer = null;
+let logSearchTimer = null;
+let teamSectorsCacheSig = '';
+let teamSectorsCacheVal = null;
 let stageRectDirty = true;
 let stageBordersDirty = true;
 let cachedStageRect = { left: 0, top: 0, width: 0, height: 0 };
@@ -565,7 +580,9 @@ function trackEventMeta(msg, allowReset = false, applyCellsVersion = false) {
       tileIndex = {};
       for (const ent of tileCache.values()) ent.version = 0;
       overviewVersion = 0;
+      overviewHydratedFromIdb = false;
       overviewStale = true;
+      clearOverviewIdb();
       scheduleReload(120, true);
       setTimeout(() => { fetchTileIndex(); }, 200);
       return;
@@ -946,7 +963,7 @@ function renderLivePatch() {
   renderMarkers();
   renderWaypoints();
   renderInspector();
-  el('cntMembers').textContent = state.members.length;
+  setTextIfChanged('cntMembers', String(state.members.length));
   if (activeTab === 'team') renderMembers();
   else if (activeTab === 'analytics') scheduleAnalyticsRender();
   else if (activeTab === 'regions') renderRegionsBreakdown();
@@ -961,7 +978,7 @@ function renderAll() {
   renderMarkers();
   renderWaypoints();
   renderInspector();
-  el('cntMembers').textContent = state.members.length;
+  setTextIfChanged('cntMembers', String(state.members.length));
   if (activeTab === 'team') renderMembers();
   else if (activeTab === 'analytics') renderAnalytics();
   else if (activeTab === 'regions') renderRegionsBreakdown();
@@ -1071,7 +1088,11 @@ function renderWaypoints() {
   const layer = el('waypointsLayer');
   if (!layer) return;
   const list = Array.isArray(state.waypoints) ? state.waypoints : [];
-  const sig = JSON.stringify(list.map((w) => [w.id, w.name, w.kind, w.x, w.y, w.z, w.note]));
+  let sig = '';
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i];
+    sig += `${w.id}:${w.name}:${w.kind}:${w.x}:${w.y}:${w.z}:${w.note || ''}|`;
+  }
   if (sig === lastWaypointsSig) return;
   lastWaypointsSig = sig;
   layer.innerHTML = '';
@@ -1143,7 +1164,11 @@ function renderWaypointsList() {
   const list = wpKindFilter === 'all' ? all : all.filter((w) => (w.kind || 'note') === wpKindFilter);
   if (cnt) cnt.textContent = String(all.length);
   if (!box) return;
-  const sig = JSON.stringify([wpKindFilter, wpPendingDeleteId, list.map((w) => [w.id, w.name, w.kind, w.x, w.y, w.z, w.note])]);
+  let sig = `${wpKindFilter}|${wpPendingDeleteId ?? ''}|`;
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i];
+    sig += `${w.id}:${w.name}:${w.kind}:${w.x}:${w.y}:${w.z}:${w.note || ''}|`;
+  }
   if (sig === lastWpListSig) return;
   lastWpListSig = sig;
   if (list.length === 0) {
@@ -1222,6 +1247,8 @@ function closeWaypointModal(restoreFocus = true) {
 function openWaypointModal(wp = null, coord = null) {
   const modal = el('waypointModal');
   if (!modal) return;
+  el('exportMenu')?.classList.add('hidden');
+  el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
   if (modal.classList.contains('hidden')) {
     lastFocusedBeforeWpModal = document.activeElement;
   }
@@ -1295,12 +1322,18 @@ function renderMeasureOverlay() {
   badge.textContent = `Cách ${fmt(dist)} block (Nether ~${fmt(netherDist)}) • ΔX:${dx} ΔZ:${dz} • Elytra ~${elytraSec}s`;
 }
 
-async function fetchHistory(range = historyRange) {
+async function fetchHistory(range = historyRange, force = false) {
   historyRange = range;
+  const now = Date.now();
+  if (!force && historySamplesRange === range && lastHistoryFetchAt > 0 && (now - lastHistoryFetchAt) < 15000) {
+    if (activeTab === 'analytics') renderHistoryChart();
+    return;
+  }
   const seq = ++historyFetchSeq;
   try {
     const data = await api(`/api/history?range=${encodeURIComponent(range)}`);
     if (seq !== historyFetchSeq) return;
+    lastHistoryFetchAt = Date.now();
     historySamples = Array.isArray(data.samples) ? data.samples : [];
     historySamplesRange = data.range || range;
     historyStats = data.stats || null;
@@ -1968,11 +2001,15 @@ function playBeep(kind = 'warn') {
 }
 
 function computeClientTeamSectors() {
-  const byBot = new Map();
-  const regions = [];
+  const nowMs = Date.now();
+  let sig = `${state.regions.length}`;
   const groups = new Map();
-  for (const m of state.members) {
-    if (!m || !m.name || !isBotOnline(m) || !m.current_region) continue;
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
+    if (!m || !m.name || !m.current_region || m.status === 'offline' || !m.last_seen) continue;
+    const ts = Date.parse(m.last_seen);
+    if (Number.isNaN(ts) || (nowMs - ts) >= BOT_ONLINE_MS) continue;
+    sig += `|${m.name}:${m.current_region}`;
     let list = groups.get(m.current_region);
     if (!list) {
       list = [];
@@ -1980,6 +2017,11 @@ function computeClientTeamSectors() {
     }
     list.push(m);
   }
+  if (teamSectorsCacheVal && sig === teamSectorsCacheSig) {
+    return teamSectorsCacheVal;
+  }
+  const byBot = new Map();
+  const regions = [];
   for (const [regionId, list] of groups.entries()) {
     if (list.length < 2) continue;
     const reg = state.regions.find((x) => x.id === regionId);
@@ -2001,7 +2043,9 @@ function computeClientTeamSectors() {
     }
     regions.push({ reg, slices });
   }
-  return { byBot, regions };
+  teamSectorsCacheSig = sig;
+  teamSectorsCacheVal = { byBot, regions };
+  return teamSectorsCacheVal;
 }
 
 function renderTrailCanvas() {
@@ -2009,27 +2053,32 @@ function renderTrailCanvas() {
   if (!canvas || trailHidden) return;
   const w = canvas.width;
   const h = canvas.height;
+  const nowMs = Date.now();
   const teamSectors = computeClientTeamSectors();
-  const sigParts = [];
+  let trailSig = '';
   for (let i = 0; i < teamSectors.regions.length; i++) {
     const item = teamSectors.regions[i];
-    sigParts.push(`S:${item.reg.id}:${item.slices.length}`);
+    trailSig += `S:${item.reg.id}:${item.slices.length}|`;
   }
   const liveNames = new Set();
-  for (const m of state.members) {
+  const drawItems = [];
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
     liveNames.add(m.name);
     if (m.pos_x == null || m.pos_z == null) continue;
-    const online = isBotOnline(m);
+    const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    const online = m.status !== 'offline' && !Number.isNaN(ts) && (nowMs - ts) < BOT_ONLINE_MS;
     const tele = getTele(m);
-    sigParts.push(`${m.name}:${online ? 1 : 0}:${m.current_region || ''}:${m.pos_x},${m.pos_z}:${online && tele.target ? tele.target : ''}`);
+    const target = online && tele.target ? tele.target : '';
+    trailSig += `${m.name}:${online ? 1 : 0}:${m.current_region || ''}:${m.pos_x},${m.pos_z}:${target}|`;
+    drawItems.push({ m, online, target });
   }
   for (const name of botTrails.keys()) {
     if (!liveNames.has(name)) {
       botTrails.delete(name);
-      sigParts.push(`D:${name}`);
+      trailSig += `D:${name}|`;
     }
   }
-  const trailSig = sigParts.join('|');
   if (trailSig === lastTrailSig) return;
   lastTrailSig = trailSig;
 
@@ -2038,26 +2087,26 @@ function renderTrailCanvas() {
   ctx.clearRect(0, 0, w, h);
 
   if (teamSectors.regions.length > 0) {
-    ctx.save();
     ctx.setLineDash([5, 4]);
     ctx.strokeStyle = 'rgba(167, 139, 250, 0.55)';
     ctx.lineWidth = 1.2;
-    for (const { reg, slices } of teamSectors.regions) {
+    ctx.beginPath();
+    for (let r = 0; r < teamSectors.regions.length; r++) {
+      const { reg, slices } = teamSectors.regions[r];
       const rz0 = ((reg.min_z - MAP_MIN_Z) / MAP_H) * h;
       const rz1 = ((reg.max_z - MAP_MIN_Z) / MAP_H) * h;
       for (let i = 1; i < slices.length; i++) {
         const sx = ((slices[i].min_x - MAP_MIN_X) / MAP_W) * w;
-        ctx.beginPath();
         ctx.moveTo(sx, rz0);
         ctx.lineTo(sx, rz1);
-        ctx.stroke();
       }
     }
-    ctx.restore();
+    ctx.stroke();
+    ctx.setLineDash([]);
   }
 
-  for (const m of state.members) {
-    if (m.pos_x == null || m.pos_z == null) continue;
+  for (let d = 0; d < drawItems.length; d++) {
+    const { m, online, target } = drawItems[d];
     const px = ((m.pos_x - MAP_MIN_X) / MAP_W) * w;
     const pz = ((m.pos_z - MAP_MIN_Z) / MAP_H) * h;
     let pts = botTrails.get(m.name);
@@ -2071,7 +2120,6 @@ function renderTrailCanvas() {
       if (pts.length > 28) pts.shift();
     }
     if (pts.length >= 2) {
-      ctx.save();
       ctx.beginPath();
       ctx.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < pts.length; i++) {
@@ -2082,19 +2130,16 @@ function renderTrailCanvas() {
           ctx.lineTo(pts[i][0], pts[i][1]);
         }
       }
-      ctx.strokeStyle = isBotOnline(m) ? 'rgba(34, 211, 238, 0.72)' : 'rgba(148, 163, 184, 0.28)';
+      ctx.strokeStyle = online ? 'rgba(34, 211, 238, 0.72)' : 'rgba(148, 163, 184, 0.28)';
       ctx.lineWidth = 1.6;
       ctx.stroke();
-      ctx.restore();
     }
-    const tele = getTele(m);
-    if (isBotOnline(m) && tele.target) {
-      const parts = String(tele.target).split(',').map(Number);
+    if (target) {
+      const parts = String(target).split(',').map(Number);
       if (parts.length >= 3 && Number.isFinite(parts[0]) && Number.isFinite(parts[2])) {
         const tx = ((parts[0] - MAP_MIN_X) / MAP_W) * w;
         const tz = ((parts[2] - MAP_MIN_Z) / MAP_H) * h;
         if (Math.hypot(tx - px, tz - pz) > 1.2) {
-          ctx.save();
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
           ctx.moveTo(px, pz);
@@ -2107,7 +2152,6 @@ function renderTrailCanvas() {
           ctx.arc(tx, tz, 2.2, 0, Math.PI * 2);
           ctx.fillStyle = 'rgba(250, 204, 21, 0.95)';
           ctx.fill();
-          ctx.restore();
         }
       }
     }
@@ -2313,10 +2357,14 @@ function renderBuiltCanvas() {
 function renderGrid() {
   const container = el('gridOverlay');
   if (!container) return;
+  const nowMs = Date.now();
   const activeIds = new Set();
   const botsByRegion = new Map();
-  for (const m of state.members) {
-    if (!m.current_region || !isBotOnline(m)) continue;
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
+    if (!m.current_region || m.status === 'offline' || !m.last_seen) continue;
+    const ts = Date.parse(m.last_seen);
+    if (Number.isNaN(ts) || (nowMs - ts) >= BOT_ONLINE_MS) continue;
     let arr = botsByRegion.get(m.current_region);
     if (!arr) {
       arr = [];
@@ -2325,7 +2373,8 @@ function renderGrid() {
     arr.push(m.name);
   }
 
-  for (const r of state.regions) {
+  for (let i = 0; i < state.regions.length; i++) {
+    const r = state.regions[i];
     activeIds.add(r.id);
     const activeBots = botsByRegion.get(r.id);
     const hasBots = activeBots && activeBots.length > 0;
@@ -2372,26 +2421,44 @@ function renderGrid() {
         idEl: node.querySelector('.cell-id'),
         pctEl: node.querySelector('.cell-pct'),
         asgEl: node.querySelector('.cell-assignee'),
+        cls: '',
+        ariaPressed: null,
+        ariaLabel: '',
+        idText: '',
+        pctText: '',
+        asgText: '',
       };
       gridNodeMap.set(r.id, rec);
       container.appendChild(node);
     }
-    if (rec.node.className !== nextClass) rec.node.className = nextClass;
+    if (rec.cls !== nextClass) {
+      rec.cls = nextClass;
+      rec.node.className = nextClass;
+    }
     const isSel = r.id === selectedId;
     if (rec.ariaPressed !== isSel) {
       rec.ariaPressed = isSel;
       rec.node.setAttribute('aria-pressed', String(isSel));
     }
-    const cellAria = `Khu ${r.id}, ${STATUS_LABEL[r.status] || r.status}, ${pct}%${hasBots ? `, bot: ${activeBots.join(', ')}` : ''}`;
+    const asgStr = hasBots ? activeBots.join(', ') : '';
+    const cellAria = `Khu ${r.id}, ${STATUS_LABEL[r.status] || r.status}, ${pct}%${hasBots ? `, bot: ${asgStr}` : ''}`;
     if (rec.ariaLabel !== cellAria) {
       rec.ariaLabel = cellAria;
       rec.node.setAttribute('aria-label', cellAria);
     }
-    if (rec.idEl.textContent !== r.id) rec.idEl.textContent = r.id;
+    if (rec.idText !== r.id) {
+      rec.idText = r.id;
+      rec.idEl.textContent = r.id;
+    }
     const pctStr = `${pct}%`;
-    if (rec.pctEl.textContent !== pctStr) rec.pctEl.textContent = pctStr;
-    const asgStr = hasBots ? activeBots.join(', ') : '';
-    if (rec.asgEl.textContent !== asgStr) rec.asgEl.textContent = asgStr;
+    if (rec.pctText !== pctStr) {
+      rec.pctText = pctStr;
+      rec.pctEl.textContent = pctStr;
+    }
+    if (rec.asgText !== asgStr) {
+      rec.asgText = asgStr;
+      rec.asgEl.textContent = asgStr;
+    }
   }
 
   for (const [id, rec] of gridNodeMap.entries()) {
@@ -2402,31 +2469,54 @@ function renderGrid() {
   }
 }
 
+const LABEL_DY_CANDIDATES = [0, -20, 20, -40, 40, -60, 60, -80, 80, -100, 100];
+const labelDyUsedScratch = [];
+
 function layoutBotLabels() {
+  const nowMs = Date.now();
   const items = [];
-  for (const m of state.members) {
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
     const dot = markerNodeMap.get(m.name);
     if (!dot) continue;
     const meta = markerMetaMap.get(dot);
     const x = meta ? meta.leftPct : parseFloat(dot.style.left);
     const y = meta ? meta.topPct : parseFloat(dot.style.top);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    items.push({ name: m.name, dot, meta, x, y, online: isBotOnline(m) });
+    const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    const online = m.status !== 'offline' && !Number.isNaN(ts) && (nowMs - ts) < BOT_ONLINE_MS;
+    items.push({ name: m.name, dot, meta, x, y, online });
   }
+  if (items.length === 0) return;
   items.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
   const threshX = 6.5 / Math.max(1, mapZoom);
   const threshY = 4.2 / Math.max(1, mapZoom);
   const placed = [];
-  const candidates = [0, -20, 20, -40, 40, -60, 60, -80, 80, -100, 100];
-  for (const it of items) {
-    let chosenDy = 0;
-    const near = placed.filter((p) => Math.abs(p.x - it.x) < threshX && Math.abs(p.y - it.y) < threshY);
-    if (near.length > 0) {
-      const usedDy = new Set(near.map((p) => p.dy));
-      for (const c of candidates) {
-        if (!usedDy.has(c)) { chosenDy = c; break; }
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    let nearCount = 0;
+    labelDyUsedScratch.length = 0;
+    for (let j = 0; j < placed.length; j++) {
+      const p = placed[j];
+      if (Math.abs(p.x - it.x) < threshX && Math.abs(p.y - it.y) < threshY) {
+        nearCount++;
+        labelDyUsedScratch.push(p.dy);
       }
-      if (usedDy.has(chosenDy)) chosenDy = (near.length % 2 === 0 ? 1 : -1) * Math.ceil(near.length / 2) * 20;
+    }
+    let chosenDy = 0;
+    if (nearCount > 0) {
+      let found = false;
+      for (let c = 0; c < LABEL_DY_CANDIDATES.length; c++) {
+        const cand = LABEL_DY_CANDIDATES[c];
+        if (labelDyUsedScratch.indexOf(cand) === -1) {
+          chosenDy = cand;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        chosenDy = (nearCount % 2 === 0 ? 1 : -1) * Math.ceil(nearCount / 2) * 20;
+      }
     }
     if (!it.meta || it.meta.dy !== chosenDy) {
       if (it.meta) it.meta.dy = chosenDy;
@@ -2439,17 +2529,21 @@ function layoutBotLabels() {
 function renderMarkers() {
   const layer = el('markersLayer');
   if (!layer) return;
+  const nowMs = Date.now();
   const { byBot: teamSectors } = computeClientTeamSectors();
   const seenNames = new Set();
+  let markerLayoutDirty = false;
 
-  for (const m of state.members) {
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
     if (m.pos_x == null || m.pos_z == null) continue;
     const leftPct = ((m.pos_x - MAP_MIN_X) / MAP_W) * 100;
     const topPct = ((m.pos_z - MAP_MIN_Z) / MAP_H) * 100;
     if (leftPct < 0 || leftPct > 100 || topPct < 0 || topPct > 100) continue;
     seenNames.add(m.name);
 
-    const online = isBotOnline(m);
+    const ts = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    const online = m.status !== 'offline' && !Number.isNaN(ts) && (nowMs - ts) < BOT_ONLINE_MS;
     const stateCls = !online ? ' offline' : (m.status === 'refilling' ? ' refilling' : '');
     const edgeCls = `${leftPct > 72 ? ' label-left' : ''}${topPct > 86 ? ' label-top' : ''}`;
     const nextClass = `bot-marker${stateCls}${edgeCls}${m.name === focusedBotName ? ' pulse-focus' : ''}`;
@@ -2482,44 +2576,61 @@ function renderMarkers() {
         }
       });
       markerNodeMap.set(m.name, dot);
-      markerMetaMap.set(dot, { leftPct: NaN, topPct: NaN, leftStr: '', topStr: '', ariaLabel: '', dy: null });
+      markerMetaMap.set(dot, { leftPct: NaN, topPct: NaN, leftStr: '', topStr: '', cls: '', title: '', label: '', ariaLabel: '', online: null, dy: null });
       layer.appendChild(dot);
+      markerLayoutDirty = true;
     }
     const meta = markerMetaMap.get(dot);
-    if (dot.className !== nextClass) dot.className = nextClass;
+    if (meta.cls !== nextClass) {
+      meta.cls = nextClass;
+      dot.className = nextClass;
+    }
+    if (meta.online !== online) {
+      meta.online = online;
+      markerLayoutDirty = true;
+    }
     const leftStr = `${leftPct}%`;
     const topStr = `${topPct}%`;
     if (meta.leftStr !== leftStr) {
       meta.leftStr = leftStr;
       meta.leftPct = leftPct;
       dot.style.left = leftStr;
+      markerLayoutDirty = true;
     }
     if (meta.topStr !== topStr) {
       meta.topStr = topStr;
       meta.topPct = topPct;
       dot.style.top = topStr;
+      markerLayoutDirty = true;
     }
-    if (dot.title !== titleStr) dot.title = titleStr;
+    if (meta.title !== titleStr) {
+      meta.title = titleStr;
+      dot.title = titleStr;
+    }
     if (meta.ariaLabel !== titleStr) {
       meta.ariaLabel = titleStr;
       dot.setAttribute('aria-label', titleStr);
     }
-    const label = dot.firstElementChild;
-    if (label && label.textContent !== labelStr) label.textContent = labelStr;
+    if (meta.label !== labelStr) {
+      meta.label = labelStr;
+      const label = dot.firstElementChild;
+      if (label) label.textContent = labelStr;
+    }
   }
 
   for (const [name, dot] of markerNodeMap.entries()) {
     if (!seenNames.has(name)) {
       dot.remove();
       markerNodeMap.delete(name);
+      markerLayoutDirty = true;
     }
   }
-  layoutBotLabels();
+  if (markerLayoutDirty) layoutBotLabels();
 
   const seenStrangers = new Set();
   const strangers = Array.isArray(state.strangers) ? state.strangers : [];
-  const nowMs = Date.now();
-  for (const s of strangers) {
+  for (let i = 0; i < strangers.length; i++) {
+    const s = strangers[i];
     if (!s || !s.name || s.x == null || s.z == null) continue;
     const sts = s.last_seen ? Date.parse(s.last_seen) : NaN;
     if (!Number.isNaN(sts) && (nowMs - sts) > 50000) continue;
@@ -2556,15 +2667,18 @@ function renderMarkers() {
         }
       });
       strangerNodeMap.set(skey, dot);
-      strangerMetaMap.set(dot, { leftStr: '', topStr: '', ariaLabel: '' });
+      strangerMetaMap.set(dot, { leftStr: '', topStr: '', cls: '', title: '', label: '', ariaLabel: '', sname: '', sx: '', sy: '', sz: '' });
       layer.appendChild(dot);
     }
     const smeta = strangerMetaMap.get(dot);
-    dot.dataset.sname = s.name;
-    dot.dataset.sx = String(s.x);
-    dot.dataset.sy = String(s.y ?? 319);
-    dot.dataset.sz = String(s.z);
-    if (dot.className !== nextClass) dot.className = nextClass;
+    const sx = String(s.x);
+    const sy = String(s.y ?? 319);
+    const sz = String(s.z);
+    if (smeta.sname !== s.name) { smeta.sname = s.name; dot.dataset.sname = s.name; }
+    if (smeta.sx !== sx) { smeta.sx = sx; dot.dataset.sx = sx; }
+    if (smeta.sy !== sy) { smeta.sy = sy; dot.dataset.sy = sy; }
+    if (smeta.sz !== sz) { smeta.sz = sz; dot.dataset.sz = sz; }
+    if (smeta.cls !== nextClass) { smeta.cls = nextClass; dot.className = nextClass; }
     const leftStr = `${leftPct}%`;
     const topStr = `${topPct}%`;
     if (smeta.leftStr !== leftStr) {
@@ -2575,13 +2689,16 @@ function renderMarkers() {
       smeta.topStr = topStr;
       dot.style.top = topStr;
     }
-    if (dot.title !== titleStr) dot.title = titleStr;
+    if (smeta.title !== titleStr) { smeta.title = titleStr; dot.title = titleStr; }
     if (smeta.ariaLabel !== titleStr) {
       smeta.ariaLabel = titleStr;
       dot.setAttribute('aria-label', titleStr);
     }
-    const lbl = dot.firstElementChild;
-    if (lbl && lbl.textContent !== labelStr) lbl.textContent = labelStr;
+    if (smeta.label !== labelStr) {
+      smeta.label = labelStr;
+      const lbl = dot.firstElementChild;
+      if (lbl) lbl.textContent = labelStr;
+    }
   }
   for (const [skey, dot] of strangerNodeMap.entries()) {
     if (!seenStrangers.has(skey)) {
@@ -2595,36 +2712,59 @@ function renderInspector() {
   const r = state.regions.find((x) => x.id === selectedId);
   if (!r) {
     lastInspSig = '';
-    el('inspTitle').textContent = 'Chọn 1 khu vực';
+    setTextIfChanged('inspTitle', 'Chọn 1 khu vực');
     const badge = el('inspStatusBadge');
     if (badge) {
-      badge.textContent = '-';
-      badge.className = 'status-pill';
+      if (badge.textContent !== '-') badge.textContent = '-';
+      if (badge.className !== 'status-pill') badge.className = 'status-pill';
     }
-    el('inspBody').classList.add('hidden');
-    el('copyCoordBtn')?.classList.add('hidden');
-    el('copyNetherBtn')?.classList.add('hidden');
-    el('jumpRegionBtn')?.classList.add('hidden');
+    if (lastInspHidden !== true) {
+      lastInspHidden = true;
+      el('inspBody')?.classList.add('hidden');
+      el('copyCoordBtn')?.classList.add('hidden');
+      el('copyNetherBtn')?.classList.add('hidden');
+      el('jumpRegionBtn')?.classList.add('hidden');
+    }
     return;
   }
 
-  el('inspBody').classList.remove('hidden');
-  el('copyCoordBtn')?.classList.remove('hidden');
-  el('copyNetherBtn')?.classList.remove('hidden');
-  el('jumpRegionBtn')?.classList.remove('hidden');
+  if (lastInspHidden !== false) {
+    lastInspHidden = false;
+    el('inspBody')?.classList.remove('hidden');
+    el('copyCoordBtn')?.classList.remove('hidden');
+    el('copyNetherBtn')?.classList.remove('hidden');
+    el('jumpRegionBtn')?.classList.remove('hidden');
+  }
   const titleText = `Khu vực ${r.id} (${r.width}×${r.height})`;
-  if (el('inspTitle').textContent !== titleText) el('inspTitle').textContent = titleText;
+  setTextIfChanged('inspTitle', titleText);
 
   const badge = el('inspStatusBadge');
-  badge.textContent = STATUS_LABEL[r.status] || r.status;
-  badge.className = `status-pill ${r.status}`;
+  if (badge) {
+    const badgeText = STATUS_LABEL[r.status] || r.status;
+    const badgeCls = `status-pill ${r.status}`;
+    if (badge.textContent !== badgeText) badge.textContent = badgeText;
+    if (badge.className !== badgeCls) badge.className = badgeCls;
+  }
 
-  const regionOnlineBots = state.members.filter((m) => m.current_region === r.id && isBotOnline(m));
-  const regionBpm = Math.round(regionOnlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0));
-  const activeBots = regionOnlineBots.map((m) => esc(m.name));
+  const nowMs = Date.now();
+  const regionOnlineBots = [];
+  let regionBpmRaw = 0;
+  const activeBots = [];
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
+    if (m.current_region !== r.id || m.status === 'offline' || !m.last_seen) continue;
+    const ts = Date.parse(m.last_seen);
+    if (Number.isNaN(ts) || (nowMs - ts) >= BOT_ONLINE_MS) continue;
+    regionOnlineBots.push(m);
+    regionBpmRaw += getTele(m).bpm;
+    activeBots.push(esc(m.name));
+  }
+  const regionBpm = Math.round(regionBpmRaw);
   const regionLogs = (state.logs || []).filter((l) => l.region_id === r.id).slice(0, 3);
   const updatedLabel = formatLastSeen(r.updated_at);
-  const sig = JSON.stringify([r.id, r.status, r.placed_blocks, r.total_blocks, r.assignee, updatedLabel, r.note, activeBots, regionBpm, regionLogs.map((l) => [l.id, l.created_at])]);
+  let logKey = '';
+  for (let i = 0; i < regionLogs.length; i++) logKey += `${regionLogs[i].id}:${regionLogs[i].created_at},`;
+  const sig = `${r.id}|${r.status}|${r.placed_blocks}|${r.total_blocks}|${r.assignee || ''}|${updatedLabel}|${r.note || ''}|${activeBots.join(',')}|${regionBpm}|${logKey}`;
   if (sig !== lastInspSig) {
     lastInspSig = sig;
     el('inspCoords').innerHTML = `
@@ -2697,37 +2837,44 @@ function renderInspector() {
   if (noteInp && document.activeElement !== noteInp) noteInp.value = r.note || '';
 }
 
-function renderFleetStrip() {
+function renderFleetStrip(onlineList = null) {
   const strip = el('fleetStrip');
   if (!strip) return;
-  const online = state.members.filter(isBotOnline);
+  const online = onlineList || state.members.filter(isBotOnline);
   if (online.length === 0) {
-    strip.classList.add('hidden');
+    if (lastFleetStripHidden !== true) {
+      lastFleetStripHidden = true;
+      strip.classList.add('hidden');
+    }
     return;
   }
-  const building = online.filter((m) => m.status === 'building').length;
-  const refilling = online.filter((m) => m.status === 'refilling').length;
+  let building = 0;
+  let refilling = 0;
   let obs = 0;
   let cry = 0;
   let shulkers = 0;
   let fw = 0;
-  for (const m of online) {
+  for (let i = 0; i < online.length; i++) {
+    const m = online[i];
+    if (m.status === 'building') building++;
+    else if (m.status === 'refilling') refilling++;
     const t = getTele(m);
     obs += Number(t.obs || 0);
     cry += Number(t.cry || 0);
     shulkers += Number(t.shulkers || 0);
     fw += Number(t.fireworks || 0);
   }
-  strip.classList.remove('hidden');
-  const html = [
-    `<span class="fleet-chip online">Online: ${online.length}/${state.members.length}</span>`,
-    `<span class="fleet-chip">Build: ${building}</span>`,
-    refilling > 0 ? `<span class="fleet-chip refill">Refill: ${refilling}</span>` : '',
-    `<span class="fleet-chip obs-text">Obs túi: ${fmt(obs)}</span>`,
-    `<span class="fleet-chip cry-text">Cry túi: ${fmt(cry)}</span>`,
-    `<span class="fleet-chip">Box: ${fmt(shulkers)}</span>`,
-    `<span class="fleet-chip">FW: ${fmt(fw)}</span>`,
-  ].filter(Boolean).join('');
+  if (lastFleetStripHidden !== false) {
+    lastFleetStripHidden = false;
+    strip.classList.remove('hidden');
+  }
+  const html = `<span class="fleet-chip online">Online: ${online.length}/${state.members.length}</span>`
+    + `<span class="fleet-chip">Build: ${building}</span>`
+    + (refilling > 0 ? `<span class="fleet-chip refill">Refill: ${refilling}</span>` : '')
+    + `<span class="fleet-chip obs-text">Obs túi: ${fmt(obs)}</span>`
+    + `<span class="fleet-chip cry-text">Cry túi: ${fmt(cry)}</span>`
+    + `<span class="fleet-chip">Box: ${fmt(shulkers)}</span>`
+    + `<span class="fleet-chip">FW: ${fmt(fw)}</span>`;
   if (html !== lastFleetStripHtml) {
     lastFleetStripHtml = html;
     strip.innerHTML = html;
@@ -2735,40 +2882,48 @@ function renderFleetStrip() {
 }
 
 function renderMembers() {
-  el('cntMembers').textContent = state.members.length;
-  renderFleetStrip();
+  setTextIfChanged('cntMembers', String(state.members.length));
+  const nowMs = Date.now();
+  const onlineList = [];
+  const enriched = [];
+  const q = botSearchQuery ? botSearchQuery.toLowerCase() : '';
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
+    const lastTs = m.last_seen ? Date.parse(m.last_seen) : NaN;
+    const online = m.status !== 'offline' && !Number.isNaN(lastTs) && (nowMs - lastTs) < BOT_ONLINE_MS;
+    if (online) onlineList.push(m);
+    if (onlineOnlyFilter && !online) continue;
+    if (botStatusFilter === 'online' && !online) continue;
+    if (botStatusFilter === 'building' && (!online || m.status !== 'building')) continue;
+    if (botStatusFilter === 'refilling' && (!online || m.status !== 'refilling')) continue;
+    if (botStatusFilter === 'warn' && !hasBotWarning(m)) continue;
+    if (q) {
+      const matchName = (m.name || '').toLowerCase().includes(q);
+      const matchReg = (m.current_region || '').toLowerCase().includes(q);
+      if (!matchName && !matchReg) continue;
+    }
+    enriched.push({ m, online, lastTs, tele: getTele(m) });
+  }
+  renderFleetStrip(onlineList);
   const list = el('membersList');
   if (!list) return;
 
-  const sorted = [...state.members]
-    .filter((m) => {
-      if (onlineOnlyFilter && !isBotOnline(m)) return false;
-      if (botStatusFilter === 'online' && !isBotOnline(m)) return false;
-      if (botStatusFilter === 'building' && (!isBotOnline(m) || m.status !== 'building')) return false;
-      if (botStatusFilter === 'refilling' && (!isBotOnline(m) || m.status !== 'refilling')) return false;
-      if (botStatusFilter === 'warn' && !hasBotWarning(m)) return false;
-      if (!botSearchQuery) return true;
-      const q = botSearchQuery.toLowerCase();
-      return (m.name || '').toLowerCase().includes(q) || (m.current_region || '').toLowerCase().includes(q);
-    })
-    .sort((a, b) => {
-      const oa = isBotOnline(a) ? 1 : 0;
-      const ob = isBotOnline(b) ? 1 : 0;
-      if (ob !== oa) return ob - oa;
-      if (botSortMode === 'bpm') {
-        const diff = getTele(b).bpm - getTele(a).bpm;
-        if (diff !== 0) return diff;
-      } else if (botSortMode === 'name') {
-        return a.name.localeCompare(b.name);
-      } else if (botSortMode === 'hp') {
-        const ha = getTele(a).hp ?? 99;
-        const hb = getTele(b).hp ?? 99;
-        if (ha !== hb) return ha - hb;
-      }
-      return (b.total_built || 0) - (a.total_built || 0);
-    });
+  enriched.sort((a, b) => {
+    if (b.online !== a.online) return b.online ? 1 : -1;
+    if (botSortMode === 'bpm') {
+      const diff = b.tele.bpm - a.tele.bpm;
+      if (diff !== 0) return diff;
+    } else if (botSortMode === 'name') {
+      return a.m.name.localeCompare(b.m.name);
+    } else if (botSortMode === 'hp') {
+      const ha = a.tele.hp ?? 99;
+      const hb = b.tele.hp ?? 99;
+      if (ha !== hb) return ha - hb;
+    }
+    return (b.m.total_built || 0) - (a.m.total_built || 0);
+  });
 
-  if (sorted.length === 0) {
+  if (enriched.length === 0) {
     for (const [name, node] of memberNodeMap.entries()) {
       node.remove();
       memberNodeMap.delete(name);
@@ -2785,10 +2940,10 @@ function renderMembers() {
 
   const { byBot: teamSectors } = computeClientTeamSectors();
   const keptNames = new Set();
-  sorted.forEach((m, idx) => {
+  const delaySecThreshold = Math.floor(BOT_DELAYED_MS / 1000);
+  for (let idx = 0; idx < enriched.length; idx++) {
+    const { m, online, lastTs, tele: t } = enriched[idx];
     keptNames.add(m.name);
-    const t = getTele(m);
-    const online = isBotOnline(m);
     const sec = teamSectors.get(m.name);
     const secSig = sec ? `${sec.slot}/${sec.count}` : '';
     const posText = m.pos_x != null ? `X:${m.pos_x} Y:${m.pos_y ?? 319} Z:${m.pos_z}` : 'Chưa có tọa độ';
@@ -2797,10 +2952,10 @@ function renderMembers() {
     const isFollowing = followBotEnabled && isFocused;
     const statusLabel = !online ? 'Offline' : (t.state_text || BOT_STATUS_LABEL[m.status] || m.status);
     const seenLabel = formatLastSeen(m.last_seen);
-    const lastTs = m.last_seen ? Date.parse(m.last_seen) : NaN;
-    const staleSec = Number.isNaN(lastTs) ? 0 : Math.max(0, Math.floor((Date.now() - lastTs) / 1000));
-    const delayedBucket = (online && staleSec >= Math.floor(BOT_DELAYED_MS / 1000)) ? Math.floor(staleSec / 5) : 0;
-    const sig = JSON.stringify([idx, m.id, online, delayedBucket, statusLabel, posText, m.current_region, secSig, m.total_built, seenLabel, t, isConfirmingDel, isFocused, isFollowing]);
+    const staleSec = Number.isNaN(lastTs) ? 0 : Math.max(0, Math.floor((nowMs - lastTs) / 1000));
+    const delayedBucket = (online && staleSec >= delaySecThreshold) ? Math.floor(staleSec / 5) : 0;
+    const warnFlag = online && hasBotWarning(m) ? 1 : 0;
+    const sig = `${idx}|${m.id}|${online ? 1 : 0}|${warnFlag}|${delayedBucket}|${m.status}|${statusLabel}|${posText}|${m.current_region || ''}|${secSig}|${m.total_built || 0}|${seenLabel}|${isConfirmingDel ? 1 : 0}|${isFocused ? 1 : 0}|${isFollowing ? 1 : 0}|${t.bpm}|${t.session_placed ?? ''}|${t.obs ?? ''}|${t.cry ?? ''}|${t.shulkers ?? ''}|${t.fireworks ?? ''}|${t.egaps ?? ''}|${t.totems ?? ''}|${t.echests ?? ''}|${t.hp ?? ''}|${t.food ?? ''}|${t.ping ?? ''}|${t.elytra ?? ''}|${t.target ?? ''}`;
 
     let card = memberNodeMap.get(m.name);
     if (!card) {
@@ -2850,7 +3005,7 @@ function renderMembers() {
       if (online && m.status === 'building' && t.bpm === 0) {
         chips.push(`<span class="stat-chip warn">Đứng yên</span>`);
       }
-      if (online && staleSec >= Math.floor(BOT_DELAYED_MS / 1000)) {
+      if (online && staleSec >= delaySecThreshold) {
         chips.push(`<span class="stat-chip warn" title="Bot tạm trễ nhịp cập nhật, vẫn giữ online tới 45s">Trễ ${staleSec}s</span>`);
       }
       const invLoose = Number(t.obs || 0) + Number(t.cry || 0);
@@ -2860,7 +3015,7 @@ function renderMembers() {
 
       const rankCls = idx === 0 ? ' top1' : (idx === 1 ? ' top2' : (idx === 2 ? ' top3' : ''));
       const pillCls = !online ? 'todo' : (m.status === 'building' ? 'in_progress' : (m.status === 'refilling' ? 'review' : 'done'));
-      const stateCls = !online ? ' is-offline' : (hasBotWarning(m) ? ' is-warn' : (m.status === 'refilling' ? ' is-refilling' : (m.status === 'building' ? ' is-building' : '')));
+      const stateCls = !online ? ' is-offline' : (warnFlag ? ' is-warn' : (m.status === 'refilling' ? ' is-refilling' : (m.status === 'building' ? ' is-building' : '')));
       card.className = `bot-card${stateCls}${isFocused ? ' focused' : ''}`;
       card.innerHTML = `
         <div class="bot-head">
@@ -2886,7 +3041,7 @@ function renderMembers() {
     if (list.children[idx] !== card) {
       list.insertBefore(card, list.children[idx] || null);
     }
-  });
+  }
 
   for (const [name, node] of memberNodeMap.entries()) {
     if (!keptNames.has(name)) {
@@ -2902,7 +3057,10 @@ function renderRegionsBreakdown() {
   if (!list) return;
   const filtered = state.regions.filter((r) => regionStatusFilter === 'all' || r.status === regionStatusFilter);
   const countLbl = el('regionsCountLabel');
-  if (countLbl) countLbl.textContent = `${filtered.length} / ${state.regions.length} khu vực`;
+  if (countLbl) {
+    const nextLbl = `${filtered.length} / ${state.regions.length} khu vực`;
+    if (countLbl.textContent !== nextLbl) countLbl.textContent = nextLbl;
+  }
 
   const sorted = [...filtered].sort((a, b) => {
     const pa = a.total_blocks > 0 ? a.placed_blocks / a.total_blocks : 0;
@@ -2928,8 +3086,27 @@ function renderRegionsBreakdown() {
   const emptyEl = list.querySelector('.empty-state');
   if (emptyEl) emptyEl.remove();
 
+  const nowMs = Date.now();
+  const botsByRegion = new Map();
+  const bpmByRegion = new Map();
+  for (let i = 0; i < state.members.length; i++) {
+    const m = state.members[i];
+    if (!m.current_region || m.status === 'offline' || !m.last_seen) continue;
+    const ts = Date.parse(m.last_seen);
+    if (Number.isNaN(ts) || (nowMs - ts) >= BOT_ONLINE_MS) continue;
+    let names = botsByRegion.get(m.current_region);
+    if (!names) {
+      names = [];
+      botsByRegion.set(m.current_region, names);
+      bpmByRegion.set(m.current_region, 0);
+    }
+    names.push(m.name);
+    bpmByRegion.set(m.current_region, bpmByRegion.get(m.current_region) + getTele(m).bpm);
+  }
+
   const kept = new Set();
-  sorted.forEach((r, idx) => {
+  for (let idx = 0; idx < sorted.length; idx++) {
+    const r = sorted[idx];
     kept.add(r.id);
     const pct = r.total_blocks > 0 ? ((r.placed_blocks / r.total_blocks) * 100).toFixed(1) : '0.0';
     const rem = Math.max(0, r.total_blocks - r.placed_blocks);
@@ -2937,12 +3114,12 @@ function renderRegionsBreakdown() {
     const remRatio = r.total_blocks > 0 ? rem / r.total_blocks : 0;
     const obsBoxRem = Math.ceil((r.obsidian * remRatio) / 1728);
     const cryBoxRem = Math.ceil((r.crying_obsidian * remRatio) / 1728);
-    const activeBots = state.members.filter((m) => m.current_region === r.id && isBotOnline(m));
-    const regBpm = Math.round(activeBots.reduce((acc, m) => acc + getTele(m).bpm, 0));
+    const activeNames = botsByRegion.get(r.id) || [];
+    const regBpm = Math.round(bpmByRegion.get(r.id) || 0);
     const etaTxt = regBpm > 0 && rem > 0 ? ` • ETA ${formatDurationMinutes(rem / regBpm)}` : '';
     const updatedLabel = formatLastSeen(r.updated_at);
     const isSel = r.id === selectedId;
-    const sig = JSON.stringify([idx, r.status, r.placed_blocks, r.total_blocks, r.assignee, updatedLabel, activeBots.map((m) => m.name), regBpm, isSel]);
+    const sig = `${idx}|${r.status}|${r.placed_blocks}|${r.total_blocks}|${r.assignee || ''}|${updatedLabel}|${activeNames.join(',')}|${regBpm}|${isSel ? 1 : 0}`;
 
     let row = regionRowMap.get(r.id);
     if (!row) {
@@ -2977,7 +3154,7 @@ function renderRegionsBreakdown() {
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>
         <div class="region-meta-row mono">
           <span>Còn ${fmt(remBoxes)} box (<span class="obs-text">${obsBoxRem}O</span>/<span class="cry-text">${cryBoxRem}C</span>)${etaTxt}</span>
-          <span>${activeBots.length > 0 ? `<span class="region-bot-dot"></span>${esc(activeBots.map((b) => b.name).join(', '))}` : esc(r.assignee || updatedLabel)}</span>
+          <span>${activeNames.length > 0 ? `<span class="region-bot-dot"></span>${esc(activeNames.join(', '))}` : esc(r.assignee || updatedLabel)}</span>
         </div>
       `;
       regionRowSigMap.set(r.id, sig);
@@ -2985,7 +3162,7 @@ function renderRegionsBreakdown() {
     if (list.children[idx] !== row) {
       list.insertBefore(row, list.children[idx] || null);
     }
-  });
+  }
 
   for (const [id, node] of regionRowMap.entries()) {
     if (!kept.has(id)) {
@@ -3119,7 +3296,11 @@ document.addEventListener('click', async (e) => {
   pendingDeleteId = null;
   clearTimeout(pendingDeleteTimer);
   try {
+    const deletedMember = state.members.find((m) => Number(m.id) === memberId);
     await api(`/api/members/${memberId}`, { method: 'DELETE' });
+    if (deletedMember && detailBotName === deletedMember.name) {
+      closeBotDetailModal(false);
+    }
     showToast('Đã xóa bot khỏi danh sách.');
     await loadState(false);
   } catch (err) {
@@ -3149,7 +3330,7 @@ function activateTab(tabName) {
     histCssH = 0;
     lastHistCanvasSig = '';
     renderAnalytics();
-    fetchHistory(historyRange);
+    fetchHistory(historyRange, false);
   }
   else if (activeTab === 'regions') renderRegionsBreakdown();
   else if (activeTab === 'logs') renderLogs();
@@ -3837,6 +4018,126 @@ function renderDecodedTileCanvas(tx, tz, buf, version) {
   return entry;
 }
 
+function openOverviewIdb() {
+  if (overviewIdbPromise) return overviewIdbPromise;
+  overviewIdbPromise = new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') {
+        resolve(null);
+        return;
+      }
+      const req = indexedDB.open(OVERVIEW_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(OVERVIEW_IDB_STORE)) {
+            db.createObjectStore(OVERVIEW_IDB_STORE);
+          }
+        } catch {}
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db) {
+          resolve(null);
+          return;
+        }
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          overviewIdbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return overviewIdbPromise;
+}
+
+function saveOverviewToIdb(version, buf, savedAt) {
+  if (!buf || buf.length !== OVERVIEW_W * OVERVIEW_H || !Number.isFinite(version) || version <= 0) return;
+  const snapshot = buf.slice();
+  openOverviewIdb().then((db) => {
+    if (!db) return;
+    try {
+      const tx = db.transaction(OVERVIEW_IDB_STORE, 'readwrite');
+      tx.objectStore(OVERVIEW_IDB_STORE).put(
+        { version: Number(version), buf: snapshot, savedAt: Number(savedAt) || Date.now() },
+        OVERVIEW_IDB_KEY
+      );
+    } catch {}
+  }).catch(() => {});
+}
+
+function clearOverviewIdb() {
+  openOverviewIdb().then((db) => {
+    if (!db) return;
+    try {
+      const tx = db.transaction(OVERVIEW_IDB_STORE, 'readwrite');
+      tx.objectStore(OVERVIEW_IDB_STORE).delete(OVERVIEW_IDB_KEY);
+    } catch {}
+  }).catch(() => {});
+}
+
+function hydrateOverviewFromIdb() {
+  if (overviewHydratePromise) return overviewHydratePromise;
+  overviewHydratePromise = new Promise((resolve) => {
+    openOverviewIdb().then((db) => {
+      if (!db) {
+        resolve(false);
+        return;
+      }
+      try {
+        const tx = db.transaction(OVERVIEW_IDB_STORE, 'readonly');
+        const req = tx.objectStore(OVERVIEW_IDB_STORE).get(OVERVIEW_IDB_KEY);
+        req.onsuccess = () => {
+          try {
+            const rec = req.result;
+            if (!rec || !rec.buf) {
+              resolve(false);
+              return;
+            }
+            let bytes = null;
+            if (rec.buf instanceof Uint8Array) {
+              bytes = rec.buf;
+            } else if (rec.buf instanceof ArrayBuffer) {
+              bytes = new Uint8Array(rec.buf);
+            } else if (ArrayBuffer.isView(rec.buf) && rec.buf.buffer) {
+              bytes = new Uint8Array(rec.buf.buffer, rec.buf.byteOffset, rec.buf.byteLength);
+            }
+            const ver = Number(rec.version || 0);
+            if (!bytes || bytes.byteLength !== OVERVIEW_W * OVERVIEW_H || !Number.isInteger(ver) || ver <= 0) {
+              resolve(false);
+              return;
+            }
+            if (overviewBuf && !overviewHydratedFromIdb) {
+              resolve(true);
+              return;
+            }
+            overviewBuf = bytes;
+            overviewVersion = ver;
+            overviewHydratedFromIdb = true;
+            overviewStale = false;
+            lastOverviewFetchAt = Number(rec.savedAt) || Date.now();
+            renderWorldOverviewCanvas(overviewBuf);
+            syncVisibleTiles();
+            resolve(true);
+          } catch {
+            resolve(false);
+          }
+        };
+        req.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    }).catch(() => resolve(false));
+  });
+  return overviewHydratePromise;
+}
+
 function renderWorldOverviewCanvas(buf) {
   if (!buf || buf.length !== OVERVIEW_W * OVERVIEW_H) return;
   const surf = ensureOverviewSurface();
@@ -3851,7 +4152,7 @@ function renderWorldOverviewCanvas(buf) {
 
 async function fetchWorldOverview(expectedVersion = 0) {
   if (overviewFetchPromise) return overviewFetchPromise;
-  if (expectedVersion > 0 && overviewBuf && overviewVersion >= expectedVersion && !overviewStale) return;
+  if (expectedVersion > 0 && overviewBuf && !overviewHydratedFromIdb && overviewVersion >= expectedVersion && !overviewStale) return;
   overviewInFlight = true;
   overviewStale = false;
   let fetchedOk = false;
@@ -3861,8 +4162,10 @@ async function fetchWorldOverview(expectedVersion = 0) {
       if (resp.status === 204 || resp.status === 404) {
         overviewBuf = null;
         overviewVersion = 0;
+        overviewHydratedFromIdb = false;
         overviewStale = false;
         overviewFailCount = 0;
+        clearOverviewIdb();
         syncVisibleTiles();
         return;
       }
@@ -3877,9 +4180,11 @@ async function fetchWorldOverview(expectedVersion = 0) {
       }
       overviewBuf = new Uint8Array(arr);
       overviewVersion = Number(resp.headers.get('x-overview-version')) || expectedVersion || (overviewVersion + 1);
+      overviewHydratedFromIdb = false;
       lastOverviewFetchAt = Date.now();
       overviewFailCount = 0;
       fetchedOk = true;
+      saveOverviewToIdb(overviewVersion, overviewBuf, lastOverviewFetchAt);
       renderWorldOverviewCanvas(overviewBuf);
       syncVisibleTiles();
     } catch {
@@ -4058,13 +4363,29 @@ async function fetchTileIndex() {
   if (tileIndexFetchPromise) return tileIndexFetchPromise;
   tileIndexFetchPromise = (async () => {
     try {
-      const data = await api('/api/tiles/index', { timeoutMs: 8000 });
+      const [data] = await Promise.all([
+        api('/api/tiles/index', { timeoutMs: 8000 }),
+        overviewHydratePromise
+          ? Promise.race([overviewHydratePromise, new Promise((r) => setTimeout(r, 250))])
+          : Promise.resolve(false),
+      ]);
       if (data && data.tiles && typeof data.tiles === 'object') {
         tileIndex = data.tiles;
         totalBlocks1x1 = Number(data.total_blocks_1x1 || 0);
         const ov = Number(data.overview_version || 0);
-        if (totalBlocks1x1 > 0 && (!overviewBuf || ov > overviewVersion)) {
-          if (overviewBuf && (mapZoom >= DETAIL_ZOOM_THRESHOLD || document.hidden)) {
+        if (totalBlocks1x1 <= 0) {
+          if (overviewBuf || overviewVersion > 0) {
+            overviewBuf = null;
+            overviewVersion = 0;
+            overviewHydratedFromIdb = false;
+            overviewStale = false;
+            clearOverviewIdb();
+          }
+        } else if (overviewBuf && overviewHydratedFromIdb && ov === overviewVersion) {
+          overviewHydratedFromIdb = false;
+          overviewStale = false;
+        } else if (!overviewBuf || ov > overviewVersion || (overviewHydratedFromIdb && ov > 0 && ov !== overviewVersion)) {
+          if (overviewBuf && !overviewHydratedFromIdb && (mapZoom >= DETAIL_ZOOM_THRESHOLD || document.hidden)) {
             overviewStale = true;
           } else if (!document.hidden && detail1x1Enabled) {
             fetchWorldOverview(ov);
@@ -4214,14 +4535,11 @@ function scheduleTileSync() {
 }
 
 function syncVisibleTiles() {
-  const overviewCanvas = el('worldOverviewCanvas');
   const overviewShown = detail1x1Enabled && !replayActive && overviewBuf !== null;
-  if (overviewCanvas) {
-    overviewCanvas.classList.toggle('hidden-layer', !overviewShown);
-  }
-  const builtEl = el('builtCanvas');
-  if (builtEl) {
-    builtEl.classList.toggle('world-map-underlay', overviewShown);
+  if (overviewShown !== lastOverviewShown) {
+    lastOverviewShown = overviewShown;
+    el('worldOverviewCanvas')?.classList.toggle('hidden-layer', !overviewShown);
+    el('builtCanvas')?.classList.toggle('world-map-underlay', overviewShown);
   }
   const layer = el('tilesLayer');
   const stage = el('mapStage');
@@ -4229,7 +4547,10 @@ function syncVisibleTiles() {
   const active = detail1x1Enabled && mapZoom >= DETAIL_ZOOM_THRESHOLD && !replayActive;
   const transitionedFromDetail = wasDetailZoom && !active;
   wasDetailZoom = active;
-  layer.classList.toggle('hidden-layer', !active);
+  if (active !== lastTilesLayerActive) {
+    lastTilesLayerActive = active;
+    layer.classList.toggle('hidden-layer', !active);
+  }
   renderBlockGrid();
   if (!active) {
     if (detail1x1Enabled && !replayActive && !document.hidden && overviewStale) {
@@ -4500,6 +4821,7 @@ function setupMapInteractions() {
 
   function zoomAt(nextZoom, clientX, clientY) {
     const rect = getStageContentRect(stage);
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
     const ox = clientX - rect.left;
     const oy = clientY - rect.top;
     const clamped = Math.max(1, Math.min(MAX_MAP_ZOOM, nextZoom));
@@ -5848,6 +6170,8 @@ async function refreshBotDetail(name, fetchHistory = true) {
 function openBotDetail(name) {
   const modal = el('botDetailModal');
   if (!modal) return;
+  el('exportMenu')?.classList.add('hidden');
+  el('exportToggleBtn')?.setAttribute('aria-expanded', 'false');
   if (modal.classList.contains('hidden')) {
     lastFocusedBeforeBotModal = document.activeElement;
   }
@@ -5950,8 +6274,17 @@ document.querySelectorAll('#logActionFilters .btn-mini').forEach((btn) => {
 });
 
 el('logSearchInput')?.addEventListener('input', (e) => {
-  logSearchQuery = (e.target.value || '').trim();
-  renderLogs();
+  const next = (e.target.value || '').trim();
+  clearTimeout(logSearchTimer);
+  if (!next) {
+    logSearchQuery = '';
+    renderLogs();
+    return;
+  }
+  logSearchTimer = setTimeout(() => {
+    logSearchQuery = next;
+    renderLogs();
+  }, 100);
 });
 
 el('jumpRegionBtn')?.addEventListener('click', () => {
@@ -5980,7 +6313,7 @@ document.querySelectorAll('#historyRangePills .btn-mini').forEach((btn) => {
       b.classList.toggle('active', active);
       b.setAttribute('aria-pressed', String(active));
     });
-    fetchHistory(range);
+    fetchHistory(range, historySamplesRange !== range);
   });
 });
 
@@ -6089,8 +6422,17 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
 })();
 
 el('botSearchInput')?.addEventListener('input', (e) => {
-  botSearchQuery = (e.target.value || '').trim();
-  renderMembers();
+  const next = (e.target.value || '').trim();
+  clearTimeout(botSearchTimer);
+  if (!next) {
+    botSearchQuery = '';
+    renderMembers();
+    return;
+  }
+  botSearchTimer = setTimeout(() => {
+    botSearchQuery = next;
+    renderMembers();
+  }, 100);
 });
 
 el('botSortSelect')?.addEventListener('change', (e) => {
@@ -7506,6 +7848,7 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'Escape') {
+    modalBackdropMouseDownTarget = null;
     if (typing) {
       e.target.blur();
       return;
@@ -7622,6 +7965,7 @@ document.querySelectorAll('#historyRangePills .btn-mini').forEach((b) => {
 activateTab(activeTab);
 setupMapInteractions();
 hydrateFromCache();
+hydrateOverviewFromIdb();
 loadState(true).catch(() => {});
 fetchTileIndex();
 connectSSE();

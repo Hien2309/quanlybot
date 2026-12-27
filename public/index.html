@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#07070b" />
   <title>Eye Logo Command — 2y2c.org (44×29)</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -13,6 +14,7 @@
   <link rel="stylesheet" href="/styles.css?v=14" />
 </head>
 <body>
+  <a href="#mapPanel" class="skip-link">Bỏ qua tới bản đồ</a>
   <header class="topbar">
     <div class="brand">
       <div class="brand-emblem" aria-hidden="true">
@@ -26,18 +28,18 @@
 
     <div class="top-actions">
       <div class="export-menu-wrap" id="exportMenuWrap">
-        <button type="button" class="btn-chip" id="exportToggleBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu" title="Tải bản sao lưu tiến độ">Xuất dữ liệu</button>
-        <div class="export-menu hidden" id="exportMenu" role="menu">
-          <a href="/api/export?format=csv" download class="export-item" role="menuitem">Bảng CSV (Excel)</a>
-          <a href="/api/export?format=json" download class="export-item" role="menuitem">Bản sao lưu JSON</a>
+        <button type="button" class="btn-chip" id="exportToggleBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu" title="Tải bản sao lưu tiến độ"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span>Xuất dữ liệu</span><svg class="btn-ico btn-ico-end" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <div class="export-menu hidden" id="exportMenu" role="menu" aria-label="Tùy chọn xuất dữ liệu">
+          <a href="/api/export?format=csv" download class="export-item" role="menuitem"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg><span>Bảng CSV (Excel)</span></a>
+          <a href="/api/export?format=json" download class="export-item" role="menuitem"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5a2 2 0 0 0 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5a2 2 0 0 1 2-2 2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/></svg><span>Bản sao lưu JSON</span></a>
           <div class="export-sep" role="separator"></div>
-          <button type="button" class="export-item" id="exportPng1x1Btn" role="menuitem">Xuất ảnh 1×1 toàn bản đồ (HD)...</button>
-          <button type="button" class="export-item" id="exportPngViewBtn" role="menuitem">Xuất ảnh 1×1 khung đang xem (HD)...</button>
+          <button type="button" class="export-item" id="exportPng1x1Btn" role="menuitem"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg><span>Xuất ảnh 1×1 toàn bản đồ (HD)...</span></button>
+          <button type="button" class="export-item" id="exportPngViewBtn" role="menuitem"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg><span>Xuất ảnh 1×1 khung đang xem (HD)...</span></button>
         </div>
       </div>
       <button type="button" class="btn-chip" id="soundToggleBtn" aria-pressed="false" title="Bật/tắt âm báo khi xong khu hoặc bot gặp sự cố">Âm báo: Tắt</button>
       <button type="button" class="btn-chip" id="tvModeBtn" aria-pressed="false" title="Chế độ giám sát màn hình rộng (ẩn cột phải)">Chế độ TV</button>
-      <div class="live-badge" id="liveBadge" role="button" tabindex="0" aria-live="polite" title="Nhấn để kết nối lại và đồng bộ ngay">
+      <div class="live-badge" id="liveBadge" role="button" tabindex="0" aria-live="polite" aria-label="Trạng thái kết nối trực tiếp — nhấn để kết nối lại và đồng bộ ngay" title="Nhấn để kết nối lại và đồng bộ ngay">
         <span class="pulse" aria-hidden="true"></span>
         <span id="liveText">Đang kết nối...</span>
       </div>
@@ -108,35 +110,36 @@
         <div class="map-controls">
           <div class="toolbar-group" role="group" aria-label="Lớp hiển thị bản đồ">
             <label class="bright-control" title="Độ sáng bản đồ nền">
+              <svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
               <span>Sáng</span>
               <input type="range" id="mapBrightRange" min="0.25" max="1.15" step="0.05" value="0.72" aria-label="Độ sáng bản đồ nền" />
             </label>
-            <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)">Lưới</button>
-            <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" title="Ẩn/hiện nhãn tên bot (phím L)">Tên bot</button>
-            <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" title="Ẩn/hiện vệt di chuyển (phím T)">Vệt bay</button>
-            <button type="button" class="btn-chip active" id="detailToggleBtn" aria-pressed="true" title="Ẩn/hiện bản đồ thế giới 1×1 đã render (phím B)">1×1</button>
+            <button type="button" class="btn-chip active" id="gridToggleBtn" aria-pressed="true" aria-keyshortcuts="g" title="Ẩn/hiện lưới R1C1-R4C4 (phím G)"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/></svg><span>Lưới</span><kbd class="kbd-hint" aria-hidden="true">G</kbd></button>
+            <button type="button" class="btn-chip active" id="labelsToggleBtn" aria-pressed="true" aria-keyshortcuts="l" title="Ẩn/hiện nhãn tên bot (phím L)"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg><span>Tên bot</span><kbd class="kbd-hint" aria-hidden="true">L</kbd></button>
+            <button type="button" class="btn-chip active" id="trailToggleBtn" aria-pressed="true" aria-keyshortcuts="t" title="Ẩn/hiện vệt di chuyển (phím T)"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Vệt bay</span><kbd class="kbd-hint" aria-hidden="true">T</kbd></button>
+            <button type="button" class="btn-chip active" id="detailToggleBtn" aria-pressed="true" aria-keyshortcuts="b" title="Ẩn/hiện bản đồ thế giới 1×1 đã render (phím B)"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>1×1</span><kbd class="kbd-hint" aria-hidden="true">B</kbd></button>
           </div>
           <div class="toolbar-group" role="group" aria-label="Công cụ bản đồ">
-            <button type="button" class="btn-chip" id="replayToggleBtn" aria-pressed="false" title="Xem lại từng ô bot đã build từ đầu đến hiện tại">Replay</button>
-            <button type="button" class="btn-chip" id="measureToggleBtn" aria-pressed="false" title="Đo khoảng cách 2 điểm trên bản đồ (phím M)">Đo</button>
-            <button type="button" class="btn-chip" id="pinToggleBtn" aria-pressed="false" title="Ghim tọa độ Stash/EChest/Landing cho cả đội (phím P)">Ghim</button>
+            <button type="button" class="btn-chip" id="replayToggleBtn" aria-pressed="false" aria-controls="replayBar" title="Xem lại từng ô bot đã build từ đầu đến hiện tại"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/><polyline points="12 7 12 12 15 14"/></svg><span>Replay</span></button>
+            <button type="button" class="btn-chip" id="measureToggleBtn" aria-pressed="false" aria-keyshortcuts="m" title="Đo khoảng cách 2 điểm trên bản đồ (phím M)"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.4 2.4 0 0 1 0-3.4l2.6-2.6a2.4 2.4 0 0 1 3.4 0Z"/><path d="m14.5 12.5 2-2"/><path d="m11.5 9.5 2-2"/><path d="m8.5 6.5 2-2"/><path d="m17.5 15.5 2-2"/></svg><span>Đo</span><kbd class="kbd-hint" aria-hidden="true">M</kbd></button>
+            <button type="button" class="btn-chip" id="pinToggleBtn" aria-pressed="false" aria-keyshortcuts="p" title="Ghim tọa độ Stash/EChest/Landing cho cả đội (phím P)"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span>Ghim</span><kbd class="kbd-hint" aria-hidden="true">P</kbd></button>
             <button type="button" class="btn-chip" id="followBotBtn" aria-pressed="false" title="Tự bám theo bot đang chọn khi di chuyển">Theo dõi</button>
           </div>
           <div class="toolbar-group toolbar-group-view" role="group" aria-label="Thu phóng và toàn màn hình">
             <div class="zoom-group" role="group" aria-label="Thu phóng bản đồ">
-              <button type="button" class="btn-chip" id="zoomOutBtn" aria-label="Thu nhỏ bản đồ" title="Thu nhỏ">−</button>
+              <button type="button" class="btn-chip btn-ico-only" id="zoomOutBtn" aria-label="Thu nhỏ bản đồ" title="Thu nhỏ"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
               <span class="zoom-label mono" id="zoomLabel">1.0×</span>
-              <button type="button" class="btn-chip" id="zoomInBtn" aria-label="Phóng to bản đồ" title="Phóng to">+</button>
-              <button type="button" class="btn-chip" id="zoomResetBtn" title="Đặt lại góc nhìn (phím R)">1:1</button>
+              <button type="button" class="btn-chip btn-ico-only" id="zoomInBtn" aria-label="Phóng to bản đồ" title="Phóng to"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+              <button type="button" class="btn-chip" id="zoomResetBtn" aria-keyshortcuts="r 0" title="Đặt lại góc nhìn (phím R)"><span>1:1</span><kbd class="kbd-hint" aria-hidden="true">R</kbd></button>
             </div>
-            <button type="button" class="btn-chip" id="fullscreenBtn" aria-pressed="false" title="Phóng to toàn màn hình (phím F)">Toàn màn hình</button>
+            <button type="button" class="btn-chip" id="fullscreenBtn" aria-pressed="false" aria-keyshortcuts="f" title="Phóng to toàn màn hình (phím F)">Toàn màn hình</button>
           </div>
         </div>
       </div>
 
       <div class="map-stage" id="mapStage">
         <div class="map-viewport" id="mapViewport">
-          <img src="/logo-preview.png?v=10" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" decoding="async" fetchpriority="high" />
+          <img src="/logo-preview.png?v=10" alt="Logo Con Mắt Preview" class="map-bg" id="mapBgImg" loading="eager" decoding="async" fetchpriority="high" />
           <canvas id="builtCanvas" width="704" height="464" class="built-canvas" aria-hidden="true"></canvas>
           <canvas id="worldOverviewCanvas" width="1408" height="928" class="world-overview-canvas hidden-layer" aria-hidden="true"></canvas>
           <div class="tiles-layer hidden-layer" id="tilesLayer" aria-hidden="true"></div>
@@ -155,8 +158,8 @@
       <div class="replay-bar hidden" id="replayBar" role="region" aria-label="Phát lại tiến độ xây dựng">
         <div class="replay-row replay-row-top">
           <div class="replay-group replay-group-transport" role="group" aria-label="Điều khiển phát lại">
-            <button type="button" class="btn-mini replay-play-btn" id="replayPlayBtn" title="Phát / Tạm dừng (Space)">Phát</button>
-            <button type="button" class="btn-mini" id="replayRestartBtn" aria-label="Xem lại từ đầu" title="Xem lại từ đầu">↺</button>
+            <button type="button" class="btn-mini replay-play-btn" id="replayPlayBtn" aria-keyshortcuts="Space" title="Phát / Tạm dừng (Space)">Phát</button>
+            <button type="button" class="btn-mini btn-ico-only" id="replayRestartBtn" aria-label="Xem lại từ đầu" title="Xem lại từ đầu"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg></button>
             <div class="range-pills replay-window-pills" id="replayWindowPills" role="group" aria-label="Khung thời gian phát lại" title="Chọn khung thời gian phát lại">
               <button type="button" class="btn-mini active" data-rwin="all" aria-pressed="true">Toàn bộ</button>
               <button type="button" class="btn-mini" data-rwin="timed" aria-pressed="false">Có giờ</button>
@@ -166,8 +169,8 @@
             </div>
           </div>
           <div class="replay-group replay-group-utils" role="group" aria-label="Tác vụ phát lại">
-            <button type="button" class="btn-mini replay-refresh-btn" id="replayRefreshBtn" aria-label="Tải lại dữ liệu replay" title="Tải lại dữ liệu replay mới nhất">↻</button>
-            <button type="button" class="btn-mini" id="replayCloseBtn" aria-label="Đóng bảng phát lại" title="Đóng Replay (Esc)">Đóng</button>
+            <button type="button" class="btn-mini btn-ico-only replay-refresh-btn" id="replayRefreshBtn" aria-label="Tải lại dữ liệu replay" title="Tải lại dữ liệu replay mới nhất"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
+            <button type="button" class="btn-mini" id="replayCloseBtn" aria-label="Đóng bảng phát lại" aria-keyshortcuts="Escape" title="Đóng Replay (Esc)"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg><span>Đóng</span><kbd class="kbd-hint" aria-hidden="true">Esc</kbd></button>
           </div>
         </div>
         <div class="replay-row replay-row-filters" role="group" aria-label="Tùy chọn và lọc phát lại">
@@ -216,7 +219,7 @@
         <div class="panel-header">
           <h2 id="inspTitle">Chọn 1 khu vực</h2>
           <div class="header-right">
-            <button type="button" class="btn-chip hidden" id="jumpRegionBtn" title="Phóng to bản đồ tới tâm khu này">Tới khu</button>
+            <button type="button" class="btn-chip hidden" id="jumpRegionBtn" title="Phóng to bản đồ tới tâm khu này"><svg class="btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg><span>Tới khu</span></button>
             <button type="button" class="btn-chip hidden" id="copyNetherBtn" title="Copy tọa độ Nether (÷8)">Nether</button>
             <button type="button" class="btn-chip hidden" id="copyCoordBtn" title="Copy tọa độ tâm X Y Z">Copy</button>
             <span class="status-pill" id="inspStatusBadge">-</span>
@@ -230,7 +233,7 @@
           <div class="info-tile" id="inspProgressBox"></div>
           <div class="warn-box hidden" id="inspNoteBanner"></div>
           <div class="insp-logs hidden" id="inspLogsBox"></div>
-          <form id="regionQuickForm" class="quick-region-form">
+          <form id="regionQuickForm" class="quick-region-form" aria-label="Cập nhật nhanh khu vực">
             <select id="inspStatusSelect" aria-label="Trạng thái khu vực" title="Trạng thái khu vực">
               <option value="todo">Chưa làm</option>
               <option value="in_progress">Đang build</option>
@@ -246,10 +249,10 @@
       <section class="panel tabs-panel">
         <h2 class="sr-only">Bảng điều khiển đội bot và thống kê</h2>
         <div class="tabs-bar" role="tablist" aria-label="Danh mục thông tin">
-          <button type="button" class="tab-btn active" id="tabBtn-team" role="tab" aria-selected="true" aria-controls="tab-team" tabindex="0" data-tab="team">Đội bot (<span id="cntMembers">0</span>)</button>
-          <button type="button" class="tab-btn" id="tabBtn-analytics" role="tab" aria-selected="false" aria-controls="tab-analytics" tabindex="-1" data-tab="analytics">Thống kê</button>
-          <button type="button" class="tab-btn" id="tabBtn-regions" role="tab" aria-selected="false" aria-controls="tab-regions" tabindex="-1" data-tab="regions">16 Khu vực</button>
-          <button type="button" class="tab-btn" id="tabBtn-logs" role="tab" aria-selected="false" aria-controls="tab-logs" tabindex="-1" data-tab="logs">Nhật ký</button>
+          <button type="button" class="tab-btn active" id="tabBtn-team" role="tab" aria-selected="true" aria-controls="tab-team" tabindex="0" data-tab="team"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Đội bot (<span id="cntMembers">0</span>)</span></button>
+          <button type="button" class="tab-btn" id="tabBtn-analytics" role="tab" aria-selected="false" aria-controls="tab-analytics" tabindex="-1" data-tab="analytics"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span>Thống kê</span></button>
+          <button type="button" class="tab-btn" id="tabBtn-regions" role="tab" aria-selected="false" aria-controls="tab-regions" tabindex="-1" data-tab="regions"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg><span>16 Khu vực</span></button>
+          <button type="button" class="tab-btn" id="tabBtn-logs" role="tab" aria-selected="false" aria-controls="tab-logs" tabindex="-1" data-tab="logs"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Nhật ký</span></button>
         </div>
 
         <div class="tab-pane active" id="tab-team" role="tabpanel" aria-labelledby="tabBtn-team">
@@ -393,7 +396,7 @@
       </select>
       <input type="text" id="wpNoteInput" aria-label="Ghi chú điểm ghim" placeholder="Ghi chú ngắn (tùy chọn)..." maxlength="160" autocomplete="off" />
       <div class="wp-modal-actions">
-        <button type="submit" class="btn-primary" id="wpSubmitBtn">Lưu điểm ghim</button>
+        <button type="submit" class="btn-primary" id="wpSubmitBtn"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span>Lưu điểm ghim</span></button>
       </div>
     </form>
   </div>
@@ -424,9 +427,9 @@
         </div>
       </div>
       <div class="bot-modal-actions">
-        <button type="button" class="btn-chip" id="botModalCopyOwBtn">Copy Overworld</button>
-        <button type="button" class="btn-chip" id="botModalCopyNetherBtn">Copy Nether</button>
-        <button type="button" class="btn-primary" id="botModalFollowBtn">Theo dõi trên bản đồ</button>
+        <button type="button" class="btn-chip" id="botModalCopyOwBtn"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>Copy Overworld</span></button>
+        <button type="button" class="btn-chip" id="botModalCopyNetherBtn"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg><span>Copy Nether</span></button>
+        <button type="button" class="btn-primary" id="botModalFollowBtn"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg><span>Theo dõi trên bản đồ</span></button>
       </div>
     </div>
   </div>
@@ -466,7 +469,7 @@
         <div class="item-sub mono" id="exportPngProgressText">Đang chuẩn bị...</div>
       </div>
       <div class="wp-modal-actions">
-        <button type="button" class="btn-primary" id="exportPngStartBtn">Xuất ảnh PNG</button>
+        <button type="button" class="btn-primary" id="exportPngStartBtn"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span>Xuất ảnh PNG</span></button>
       </div>
     </div>
   </div>
