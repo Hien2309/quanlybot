@@ -18,7 +18,7 @@ const OVERVIEW_LIVE_THROTTLE_MS = 300000;
 const BOT_ONLINE_MS = 45000;
 const BOT_DELAYED_MS = 15000;
 const SSE_WATCHDOG_MS = 68000;
-const HIDDEN_SSE_DISCONNECT_MS = 15000;
+const HIDDEN_SSE_DISCONNECT_MS = 180000;
 const SSE_MAX_FAILS_BEFORE_POLL = 3;
 const POLL_VISIBLE_MS = 5000;
 const POLL_HIDDEN_MS = 15000;
@@ -130,6 +130,7 @@ let pendingDeleteTimer = null;
 let eventSource = null;
 let hiddenSseTimer = null;
 let ssePausedForHidden = false;
+let sseResuming = false;
 let hadSseDisconnect = false;
 let lastEventId = 0;
 let lastCellsVersion = 0;
@@ -3799,12 +3800,18 @@ function updateLiveBadge() {
     const lagSec = lastSyncAt > 0 ? Math.max(0, Math.floor((Date.now() - lastSyncAt) / 1000)) : 0;
     nextState = 'warn';
     nextText = lagSec >= 15 ? `Dự phòng • trễ ${lagSec}s` : 'Dự phòng (Polling)';
+  } else if (ssePausedForHidden || sseResuming) {
+    nextState = 'warn';
+    nextText = sseResuming ? 'Đang đồng bộ lại...' : 'Tạm nghỉ nền';
+  } else if (!hadSseDisconnect && eventSource && eventSource.readyState === EventSource.CONNECTING && (Date.now() - sseConnectStartedAt) < 5000) {
+    nextState = 'warn';
+    nextText = 'Đang kết nối...';
   } else if (hadSseDisconnect || !eventSource || eventSource.readyState !== EventSource.OPEN) {
     nextState = 'bad';
     nextText = 'Mất kết nối, đang thử lại...';
   } else {
     const lagSec = lastSseActivityAt > 0 ? Math.max(0, Math.floor((Date.now() - lastSseActivityAt) / 1000)) : 0;
-    if (lagSec >= 15) {
+    if (lagSec >= 40) {
       nextState = 'warn';
       nextText = `Live • trễ ${lagSec}s`;
     } else if (lastApiRttMs >= 600) {
@@ -3972,6 +3979,7 @@ function connectSSE(isProbe = false) {
     stopPollingFallback();
     const needCatchup = hadSseDisconnect || wasFallback || state.regions.length === 0;
     hadSseDisconnect = false;
+    sseResuming = false;
     updateLiveBadge();
     if (needCatchup) {
       if ((lastEventId === 0 || state.regions.length === 0) && !reloadInFlight) {
@@ -4068,6 +4076,7 @@ function connectSSE(isProbe = false) {
     try { es.close(); } catch {}
     eventSource = null;
     hadSseDisconnect = true;
+    sseResuming = false;
     if (!isProbe) {
       sseFailCount++;
     }
@@ -4170,7 +4179,12 @@ document.addEventListener('visibilitychange', () => {
   }
   if (ssePausedForHidden) {
     ssePausedForHidden = false;
+    sseResuming = true;
+    updateLiveBadge();
     connectSSE(false);
+    if (!reloadInFlight) {
+      loadState(false).catch(() => {});
+    }
     return;
   }
   const staleMs = lastSseActivityAt > 0 ? Date.now() - lastSseActivityAt : Infinity;
@@ -4183,6 +4197,8 @@ document.addEventListener('visibilitychange', () => {
     if (!reloadInFlight && (!hasBootstrappedCells || staleMs > 20000)) {
       loadState(true).catch(() => {});
     }
+  } else if (!reloadInFlight && lastSseActivityAt > 0 && staleMs > 15000) {
+    loadState(false).catch(() => {});
   }
 });
 
