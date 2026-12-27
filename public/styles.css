@@ -49,7 +49,15 @@
   --font-sans: 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-spring: linear(0, 0.012, 0.048 2.4%, 0.19 5%, 0.77 14%, 0.99 19%, 1.07 24%, 1.04 33%, 0.99 48%, 1);
+
+  --dur-instant: 110ms;
+  --dur-fast: 180ms;
+  --dur-base: 260ms;
+  --dur-spring: 420ms;
 }
 
 * {
@@ -274,19 +282,15 @@ textarea:focus-visible,
   50% { opacity: 0.48; transform: scale(0.86); }
 }
 
-@keyframes strangerPulse {
-  0%, 100% {
-    box-shadow: 0 0 10px rgba(240, 86, 86, 0.95), 0 0 0 2px rgba(240, 86, 86, 0.48);
-  }
-  50% {
-    box-shadow: 0 0 18px rgba(240, 86, 86, 1), 0 0 0 6px rgba(240, 86, 86, 0.12);
-  }
+@keyframes markerRing {
+  0% { opacity: 0.72; transform: scale(1); }
+  100% { opacity: 0; transform: scale(2.15); }
 }
 
 @keyframes menuReveal {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.98);
+    transform: translateY(-4px) scale(0.97);
   }
   to {
     opacity: 1;
@@ -297,7 +301,7 @@ textarea:focus-visible,
 @keyframes modalEnter {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.982);
+    transform: translateY(10px) scale(0.975);
   }
   to {
     opacity: 1;
@@ -308,7 +312,40 @@ textarea:focus-visible,
 @keyframes toastIn {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tabPaneIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes replayReveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mountRise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
@@ -476,7 +513,7 @@ textarea:focus-visible,
   flex-direction: column;
   gap: 2px;
   transform-origin: top right;
-  animation: menuReveal 0.14s var(--ease-out);
+  animation: menuReveal var(--dur-fast) var(--ease-out);
 }
 
 .export-item {
@@ -677,6 +714,7 @@ textarea:focus-visible,
   gap: 1px;
   background: var(--border);
   border-bottom: 1px solid var(--border);
+  animation: mountRise var(--dur-base) var(--ease-out) both;
 }
 
 .metric-block {
@@ -779,6 +817,11 @@ textarea:focus-visible,
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--ink-chalk);
+  transition: color var(--dur-base) var(--ease-out);
+}
+
+.metric-value.kpi-tick {
+  color: #fff;
 }
 
 .metric-primary .metric-value {
@@ -865,7 +908,7 @@ textarea:focus-visible,
   border-radius: 999px;
   background: linear-gradient(90deg, var(--obs-slate) 0%, var(--amethyst) 70%, var(--amethyst-soft) 100%);
   box-shadow: 0 0 10px rgba(184, 92, 255, 0.35);
-  transition: width 0.28s var(--ease-out);
+  transition: width var(--dur-spring) var(--ease-drawer);
 }
 
 .progress-fill.obs-fill {
@@ -997,6 +1040,7 @@ textarea:focus-visible,
   flex-direction: column;
   gap: 9px;
   box-shadow: var(--specular-strong), var(--shadow-slab);
+  animation: mountRise var(--dur-base) var(--ease-out) 40ms both;
 }
 
 .map-panel:fullscreen {
@@ -1497,11 +1541,16 @@ input[type="range"]:hover::-moz-range-thumb {
   border-radius: 50%;
   background: var(--signal-teal);
   border: 2px solid #fff;
-  box-shadow: 0 0 10px rgba(47, 217, 194, 0.92), 0 1px 4px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 0 10px rgba(47, 217, 194, 0.85), 0 1px 4px rgba(0, 0, 0, 0.65);
   pointer-events: auto;
   cursor: pointer;
   z-index: 4;
-  transition: transform 0.14s var(--ease-out), box-shadow 0.14s ease;
+  transition: left var(--dur-fast) var(--ease-out), top var(--dur-fast) var(--ease-out), transform var(--dur-instant) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.map-stage.is-panning .bot-marker,
+.map-stage.dragging .bot-marker {
+  transition: transform var(--dur-instant) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .bot-marker:hover,
@@ -1518,7 +1567,7 @@ input[type="range"]:hover::-moz-range-thumb {
 .bot-marker.refilling {
   background: var(--amethyst-soft);
   border-color: #fde047;
-  box-shadow: 0 0 11px rgba(184, 92, 255, 0.95), 0 1px 4px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 0 11px rgba(184, 92, 255, 0.9), 0 1px 4px rgba(0, 0, 0, 0.65);
 }
 
 .bot-marker.offline {
@@ -1533,9 +1582,20 @@ input[type="range"]:hover::-moz-range-thumb {
 }
 
 .bot-marker.pulse-focus {
-  transform: translate(-50%, -50%) scale(1.38);
-  box-shadow: 0 0 16px #f472b6, 0 0 0 4px rgba(244, 114, 182, 0.36);
+  transform: translate(-50%, -50%) scale(1.32);
+  box-shadow: 0 0 12px rgba(244, 114, 182, 0.85), 0 0 0 2px rgba(244, 114, 182, 0.42);
   z-index: 8;
+}
+
+.bot-marker.pulse-focus::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2px solid rgba(244, 114, 182, 0.85);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: markerRing 1.3s var(--ease-out) infinite;
 }
 
 .bot-marker span {
@@ -1578,10 +1638,21 @@ input[type="range"]:hover::-moz-range-thumb {
   border-radius: 50%;
   background: var(--danger);
   border: 2px solid #fff;
+  box-shadow: 0 0 10px rgba(240, 86, 86, 0.72), 0 0 0 2px rgba(240, 86, 86, 0.38);
   pointer-events: auto;
   cursor: pointer;
   z-index: 10;
-  animation: strangerPulse 1.35s ease-in-out infinite;
+}
+
+.stranger-marker::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2px solid rgba(240, 86, 86, 0.85);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: markerRing 1.35s var(--ease-out) infinite;
 }
 
 .stranger-marker span {
@@ -1679,6 +1750,7 @@ input[type="range"]:hover::-moz-range-thumb {
   border: 1px solid rgba(184, 92, 255, 0.36);
   border-radius: var(--radius-ctrl);
   box-shadow: inset 0 1px 0 rgba(214, 158, 255, 0.14), 0 6px 20px rgba(0, 0, 0, 0.32);
+  animation: replayReveal 220ms var(--ease-drawer);
 }
 
 .replay-row {
@@ -1948,14 +2020,64 @@ input[type="range"]:hover::-moz-range-thumb {
   gap: 12px;
   background: transparent;
   min-width: 0;
+  animation: mountRise var(--dur-base) var(--ease-out) 80ms both;
 }
 
 .inspector {
+  position: relative;
   background: linear-gradient(180deg, rgba(16, 16, 26, 0.96) 0%, var(--surface-slab) 100%);
   border: 1px solid var(--border);
   border-radius: var(--radius-deck);
   padding: 12px 14px;
   box-shadow: var(--specular-strong), var(--shadow-slab);
+}
+
+/* Pointer-tracked 1px hairline border sheen (desktop fine-pointer only) */
+@media (hover: hover) and (pointer: fine) {
+  .metric-block,
+  .inspector {
+    --sheen-color: rgba(184, 92, 255, 0.5);
+  }
+
+  .metric-speed,
+  [data-sheen="teal"] {
+    --sheen-color: rgba(46, 224, 200, 0.45);
+  }
+
+  .metric-regions,
+  .metric-obs,
+  [data-sheen="slate"] {
+    --sheen-color: rgba(139, 151, 240, 0.42);
+  }
+
+  .metric-primary,
+  .metric-cry,
+  [data-sheen="amethyst"] {
+    --sheen-color: rgba(184, 92, 255, 0.52);
+  }
+
+  .metric-block::after,
+  .inspector::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: 2;
+    opacity: 0;
+    background: radial-gradient(220px circle at var(--mx, -999px) var(--my, -999px), var(--sheen-color), transparent 65%);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+
+  .metric-block:hover::after,
+  .inspector:hover::after {
+    opacity: 1;
+  }
 }
 
 .tabs-panel {
@@ -2075,11 +2197,15 @@ button {
   padding: 6px 11px;
   font-size: 12px;
   font-weight: 600;
-  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.1s ease, box-shadow 0.12s ease;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-instant) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 
-button:active:not(:disabled) {
-  transform: translateY(1px);
+button:active:not(:disabled),
+.btn-chip:active:not(:disabled),
+.btn-mini:active:not(:disabled),
+.btn-primary:active:not(:disabled),
+.filter-pill:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 button:disabled,
@@ -2246,6 +2372,7 @@ textarea:disabled {
 /* ==================== UNDERLINE TABS & LISTS ==================== */
 
 .tabs-bar {
+  position: relative;
   display: flex;
   gap: 2px;
   border-bottom: 1px solid var(--border);
@@ -2266,15 +2393,14 @@ textarea:disabled {
   background: transparent;
   color: var(--ink-stone);
   border: none;
-  border-bottom: 2px solid transparent;
   border-radius: 5px 5px 0 0;
   padding: 7px 11px 8px;
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
-  margin-bottom: -1px;
   position: relative;
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), transform var(--dur-instant) var(--ease-out);
 }
 
 .tab-btn:hover:not(:disabled) {
@@ -2284,9 +2410,27 @@ textarea:disabled {
 
 .tab-btn.active {
   color: var(--ink-chalk);
-  border-bottom-color: var(--amethyst);
-  background: linear-gradient(180deg, rgba(184, 92, 255, 0.09) 0%, transparent 100%);
-  box-shadow: 0 2px 10px -4px rgba(184, 92, 255, 0.55);
+  background: linear-gradient(180deg, rgba(184, 92, 255, 0.08) 0%, transparent 100%);
+}
+
+.tab-indicator {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: 100px;
+  border-radius: 2px 2px 0 0;
+  background: linear-gradient(90deg, var(--amethyst), var(--amethyst-soft));
+  box-shadow: 0 0 8px rgba(184, 92, 255, 0.42);
+  transform-origin: left center;
+  transform: translate3d(var(--ind-x, 0px), 0, 0) scaleX(var(--ind-sx, 0));
+  pointer-events: none;
+  will-change: transform;
+  transition: transform var(--dur-base) var(--ease-in-out), opacity var(--dur-fast) var(--ease-out);
+}
+
+.tab-indicator.no-anim {
+  transition: none;
 }
 
 .tab-pane {
@@ -2295,6 +2439,7 @@ textarea:disabled {
 
 .tab-pane.active {
   display: block;
+  animation: tabPaneIn var(--dur-fast) var(--ease-out);
 }
 
 .team-filter-row {
@@ -2639,7 +2784,7 @@ body.tv-mode .map-panel.has-replay .map-stage {
   flex-direction: column;
   gap: 10px;
   box-shadow: var(--specular-strong), var(--shadow-modal);
-  animation: modalEnter 0.16s var(--ease-out);
+  animation: modalEnter 220ms var(--ease-drawer);
 }
 
 .wp-modal > .panel-header {
@@ -3227,7 +3372,7 @@ body.tv-mode .map-panel.has-replay .map-stage {
   font-size: 12px;
   font-weight: 600;
   box-shadow: var(--shadow-popover);
-  animation: toastIn 0.16s var(--ease-out);
+  animation: toastIn var(--dur-fast) var(--ease-out);
 }
 
 /* ==================== RESPONSIVE ==================== */
@@ -3556,5 +3701,15 @@ body.tv-mode .map-panel.has-replay .map-stage {
     scroll-behavior: auto !important;
     transition: none !important;
     animation: none !important;
+  }
+
+  .metric-block::after,
+  .inspector::after {
+    opacity: 0 !important;
+  }
+
+  .stranger-marker::after,
+  .bot-marker.pulse-focus::after {
+    display: none !important;
   }
 }

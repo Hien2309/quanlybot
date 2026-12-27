@@ -47,7 +47,7 @@
   </header>
 
   <section class="telemetry-strip" aria-label="Tổng quan tiến độ">
-    <div class="metric-block metric-primary">
+    <div class="metric-block metric-primary" data-sheen="amethyst">
       <div class="metric-head">
         <span class="metric-label">Tiến độ toàn dự án</span>
         <span class="metric-percent mono" id="kpiPercent">0% hoàn thành</span>
@@ -56,7 +56,7 @@
       <div class="progress-track"><div class="progress-fill" id="kpiBar" role="progressbar" aria-label="Tiến độ toàn dự án" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="width:0%"></div></div>
     </div>
 
-    <div class="metric-block metric-speed">
+    <div class="metric-block metric-speed" data-sheen="teal">
       <div class="metric-head">
         <span class="metric-label">Tốc độ đội bot</span>
         <span class="metric-sub" id="kpiEta">Chưa có bot chạy</span>
@@ -70,7 +70,7 @@
       </div>
     </div>
 
-    <div class="metric-block metric-regions">
+    <div class="metric-block metric-regions" data-sheen="slate">
       <div class="metric-head">
         <span class="metric-label">Khu vực lưới 4×4</span>
       </div>
@@ -78,7 +78,7 @@
       <div class="metric-sub" id="kpiRegionsSub">0 khu đang build</div>
     </div>
 
-    <div class="metric-block metric-obs">
+    <div class="metric-block metric-obs" data-sheen="slate">
       <div class="metric-head">
         <span class="metric-label">Obsidian còn lại</span>
       </div>
@@ -86,7 +86,7 @@
       <div class="metric-sub mono" id="kpiObsShulkers">0 Shulker</div>
     </div>
 
-    <div class="metric-block metric-cry">
+    <div class="metric-block metric-cry" data-sheen="amethyst">
       <div class="metric-head">
         <span class="metric-label">Crying Obsidian còn lại</span>
       </div>
@@ -215,7 +215,7 @@
     </section>
 
     <aside class="side-panel" aria-label="Thông tin chi tiết và điều khiển đội bot">
-      <section class="panel inspector" id="inspectorCard" aria-labelledby="inspTitle">
+      <section class="panel inspector" id="inspectorCard" data-sheen="amethyst" aria-labelledby="inspTitle">
         <div class="panel-header">
           <h2 id="inspTitle">Chọn 1 khu vực</h2>
           <div class="header-right">
@@ -253,6 +253,7 @@
           <button type="button" class="tab-btn" id="tabBtn-analytics" role="tab" aria-selected="false" aria-controls="tab-analytics" tabindex="-1" data-tab="analytics"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span>Thống kê</span></button>
           <button type="button" class="tab-btn" id="tabBtn-regions" role="tab" aria-selected="false" aria-controls="tab-regions" tabindex="-1" data-tab="regions"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg><span>16 Khu vực</span></button>
           <button type="button" class="tab-btn" id="tabBtn-logs" role="tab" aria-selected="false" aria-controls="tab-logs" tabindex="-1" data-tab="logs"><svg class="btn-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Nhật ký</span></button>
+          <span class="tab-indicator" id="tabIndicator" aria-hidden="true"></span>
         </div>
 
         <div class="tab-pane active" id="tab-team" role="tabpanel" aria-labelledby="tabBtn-team">

@@ -1674,6 +1674,19 @@ function renderAnalytics() {
   }
 }
 
+const reducedMotionMq = typeof window !== 'undefined' && window.matchMedia
+  ? window.matchMedia('(prefers-reduced-motion: reduce)')
+  : null;
+const finePointerMq = typeof window !== 'undefined' && window.matchMedia
+  ? window.matchMedia('(hover: hover) and (pointer: fine)')
+  : null;
+function prefersReducedMotion() {
+  return Boolean(reducedMotionMq && reducedMotionMq.matches);
+}
+function hasFinePointer() {
+  return Boolean(finePointerMq && finePointerMq.matches);
+}
+
 const lastKpiTexts = Object.create(null);
 function setTextIfChanged(id, value) {
   if (lastKpiTexts[id] === value) return;
@@ -1682,6 +1695,85 @@ function setTextIfChanged(id, value) {
   lastKpiTexts[id] = value;
   node.textContent = value;
 }
+
+const KPI_EASE_OUT_EXPO = (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * t));
+const kpiAnimState = Object.create(null);
+
+function triggerKpiTick(node, st) {
+  if (!node || prefersReducedMotion()) return;
+  clearTimeout(st.tickTimer);
+  node.classList.remove('kpi-tick');
+  requestAnimationFrame(() => {
+    node.classList.add('kpi-tick');
+    st.tickTimer = setTimeout(() => {
+      node.classList.remove('kpi-tick');
+    }, 220);
+  });
+}
+
+function animateNumber(id, target, formatFn, dur = 340, forceKey = null) {
+  const node = el(id);
+  if (!node) return;
+  const numTarget = Number.isFinite(Number(target)) ? Number(target) : 0;
+  let st = kpiAnimState[id];
+  if (!st) {
+    st = { current: numTarget, target: numTarget, rafId: 0, tickTimer: 0, hydrated: false, forceKey: null };
+    kpiAnimState[id] = st;
+  }
+  const nextText = formatFn(numTarget);
+  const keyChanged = forceKey !== null && st.forceKey !== forceKey;
+  if (!st.hydrated || document.hidden || prefersReducedMotion()) {
+    if (st.rafId) {
+      cancelAnimationFrame(st.rafId);
+      st.rafId = 0;
+    }
+    st.hydrated = true;
+    st.current = numTarget;
+    st.target = numTarget;
+    st.forceKey = forceKey;
+    if (lastKpiTexts[id] !== nextText) {
+      lastKpiTexts[id] = nextText;
+      node.textContent = nextText;
+    }
+    return;
+  }
+  if (st.target === numTarget && !keyChanged) return;
+  const delta = numTarget - st.current;
+  st.target = numTarget;
+  st.forceKey = forceKey;
+  if (st.rafId) {
+    cancelAnimationFrame(st.rafId);
+    st.rafId = 0;
+  }
+  if (Math.abs(delta) < 1e-6) {
+    st.current = numTarget;
+    if (lastKpiTexts[id] !== nextText) {
+      lastKpiTexts[id] = nextText;
+      node.textContent = nextText;
+    }
+    return;
+  }
+  const from = st.current;
+  const t0 = performance.now();
+  triggerKpiTick(node, st);
+  const step = (now) => {
+    const p = Math.min(1, (now - t0) / dur);
+    const val = p >= 1 ? numTarget : from + delta * KPI_EASE_OUT_EXPO(p);
+    st.current = val;
+    const text = p >= 1 ? nextText : formatFn(val);
+    if (lastKpiTexts[id] !== text) {
+      lastKpiTexts[id] = text;
+      node.textContent = text;
+    }
+    if (p < 1) {
+      st.rafId = requestAnimationFrame(step);
+    } else {
+      st.rafId = 0;
+    }
+  };
+  st.rafId = requestAnimationFrame(step);
+}
+
 let lastKpiBarWidth = '';
 let lastKpiBarAria = '';
 
@@ -1690,8 +1782,12 @@ function renderSummary() {
   const placed = Number(s.placedBlocks || 0);
   const total = Number(s.totalBlocks || 0);
   const remaining = Math.max(0, total - placed);
-  const pctClamped = Math.min(100, Math.max(0, Number(s.percent || 0)));
-  setTextIfChanged('kpiProgress', `${fmt(placed)} / ${fmt(total)}`);
+  const pctRaw = s.percent ?? 0;
+  const pctNum = Number(pctRaw) || 0;
+  const pctStr = String(pctRaw);
+  const pctDecimals = pctStr.includes('.') ? Math.min(2, pctStr.split('.')[1].length) : 0;
+  const pctClamped = Math.min(100, Math.max(0, pctNum));
+  animateNumber('kpiProgress', placed, (v) => `${fmt(Math.round(v))} / ${fmt(total)}`, 340, total);
   const widthStr = `${pctClamped}%`;
   const ariaStr = String(Math.round(pctClamped));
   if (widthStr !== lastKpiBarWidth || ariaStr !== lastKpiBarAria) {
@@ -1707,12 +1803,12 @@ function renderSummary() {
       }
     }
   }
-  setTextIfChanged('kpiPercent', `${s.percent || 0}% hoàn thành`);
+  animateNumber('kpiPercent', pctNum, (v) => `${v.toFixed(pctDecimals)}% hoàn thành`, 340, pctStr);
 
   const onlineBots = state.members.filter(isBotOnline);
   const totalBpm = onlineBots.reduce((acc, m) => acc + getTele(m).bpm, 0);
   const roundedBpm = Math.round(totalBpm);
-  setTextIfChanged('kpiSpeed', `${fmt(roundedBpm)} b/phút`);
+  animateNumber('kpiSpeed', roundedBpm, (v) => `${fmt(Math.round(v))} b/phút`, 340);
 
   const nextTitle = onlineBots.length > 0
     ? `${s.percent || 0}% • ${onlineBots.length} bot | Eye Logo Command`
@@ -1746,12 +1842,12 @@ function renderSummary() {
 
   const obsRem = s.obsRemaining !== undefined ? Number(s.obsRemaining) : Number(s.totalObs || 0);
   const obsBoxesRem = s.obsShulkersRemaining !== undefined ? Number(s.obsShulkersRemaining) : Number(s.obsShulkersTotal || 0);
-  setTextIfChanged('kpiObs', fmt(obsRem));
+  animateNumber('kpiObs', obsRem, (v) => fmt(Math.round(v)), 340);
   setTextIfChanged('kpiObsShulkers', `~${fmt(obsBoxesRem)} box (tổng ${fmt(s.obsShulkersTotal || Math.ceil(obsRem / 1728))})`);
 
   const cryRem = s.cryRemaining !== undefined ? Number(s.cryRemaining) : Number(s.totalCry || 0);
   const cryBoxesRem = s.cryShulkersRemaining !== undefined ? Number(s.cryShulkersRemaining) : Number(s.cryShulkersTotal || 0);
-  setTextIfChanged('kpiCry', fmt(cryRem));
+  animateNumber('kpiCry', cryRem, (v) => fmt(Math.round(v)), 340);
   setTextIfChanged('kpiCryShulkers', `~${fmt(cryBoxesRem)} box (tổng ${fmt(s.cryShulkersTotal || Math.ceil(cryRem / 1728))})`);
 }
 
@@ -3311,6 +3407,87 @@ document.addEventListener('click', async (e) => {
 
 // ==================== TABS & FILTERS ====================
 
+let tabIndicatorInitialized = false;
+let tabIndicatorRafId = 0;
+
+function updateTabIndicator(instant = false) {
+  const indicator = el('tabIndicator');
+  if (!indicator) return;
+  const bar = indicator.parentElement;
+  const activeBtn = bar ? bar.querySelector('.tab-btn.active') : null;
+  if (!activeBtn) {
+    indicator.style.setProperty('--ind-sx', '0');
+    return;
+  }
+  if (tabIndicatorRafId) cancelAnimationFrame(tabIndicatorRafId);
+  tabIndicatorRafId = requestAnimationFrame(() => {
+    tabIndicatorRafId = 0;
+    const x = activeBtn.offsetLeft;
+    const w = activeBtn.offsetWidth;
+    if (w <= 0) return;
+    const skipAnim = instant || !tabIndicatorInitialized || prefersReducedMotion();
+    if (skipAnim) indicator.classList.add('no-anim');
+    indicator.style.setProperty('--ind-x', `${x}px`);
+    indicator.style.setProperty('--ind-sx', (w / 100).toFixed(4));
+    if (skipAnim) {
+      tabIndicatorInitialized = true;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => indicator.classList.remove('no-anim'));
+      });
+    }
+  });
+}
+
+(function initTabIndicatorObserver() {
+  const indicator = el('tabIndicator');
+  const bar = indicator ? indicator.parentElement : null;
+  if (!bar) return;
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => updateTabIndicator(true));
+    ro.observe(bar);
+  }
+  window.addEventListener('resize', () => updateTabIndicator(true), { passive: true });
+})();
+
+(function initPointerSheen() {
+  if (!hasFinePointer() || prefersReducedMotion()) return;
+  const targets = [];
+  const strip = document.querySelector('.telemetry-strip');
+  if (strip) targets.push({ root: strip, delegate: true });
+  const insp = el('inspectorCard');
+  if (insp) targets.push({ root: insp, delegate: false });
+  if (targets.length === 0) return;
+
+  let pendingEvent = null;
+  let pendingTarget = null;
+  let rafId = 0;
+
+  function flushSheen() {
+    rafId = 0;
+    const ev = pendingEvent;
+    const card = pendingTarget;
+    pendingEvent = null;
+    pendingTarget = null;
+    if (!ev || !card) return;
+    const rect = card.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    card.style.setProperty('--mx', `${Math.round(ev.clientX - rect.left)}px`);
+    card.style.setProperty('--my', `${Math.round(ev.clientY - rect.top)}px`);
+  }
+
+  for (const { root, delegate } of targets) {
+    root.addEventListener('pointermove', (e) => {
+      if (e.pointerType && e.pointerType !== 'mouse') return;
+      if (!hasFinePointer() || prefersReducedMotion()) return;
+      const card = delegate ? e.target.closest('.metric-block') : root;
+      if (!card) return;
+      pendingEvent = e;
+      pendingTarget = card;
+      if (!rafId) rafId = requestAnimationFrame(flushSheen);
+    }, { passive: true });
+  }
+})();
+
 function activateTab(tabName) {
   activeTab = tabName || 'team';
   document.querySelectorAll('.tab-btn').forEach((b) => {
@@ -3323,6 +3500,7 @@ function activateTab(tabName) {
     const isActive = p.id === `tab-${activeTab}`;
     p.classList.toggle('active', isActive);
   });
+  updateTabIndicator(false);
   savePrefs();
   if (activeTab === 'team') renderMembers();
   else if (activeTab === 'analytics') {
@@ -4860,9 +5038,19 @@ function setupMapInteractions() {
     }
   }
 
+  let panReleaseTimer = 0;
+  function pulseMapPanning() {
+    stage.classList.add('is-panning');
+    clearTimeout(panReleaseTimer);
+    panReleaseTimer = setTimeout(() => {
+      if (!dragging && activePointers.size < 2) stage.classList.remove('is-panning');
+    }, 140);
+  }
+
   stage.addEventListener('wheel', (e) => {
     e.preventDefault();
     if (!e.deltaY) return;
+    pulseMapPanning();
     const modeScale = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? 240 : 1);
     const normDelta = Math.max(-180, Math.min(180, e.deltaY * modeScale));
     const factor = Math.exp(-normDelta * 0.0022);
@@ -4872,6 +5060,7 @@ function setupMapInteractions() {
 
   stage.addEventListener('dblclick', (e) => {
     if (e.target.closest('.bot-marker') || e.target.closest('.wp-marker') || e.target.closest('.stranger-marker') || measureMode || pinMode) return;
+    pulseMapPanning();
     const next = mapZoom < 2.5 ? 3.2 : (mapZoom < 9 ? 12 : 1);
     zoomAt(next, e.clientX, e.clientY);
   });
@@ -4926,6 +5115,8 @@ function setupMapInteractions() {
       lastPinchMidY = (p1.y + p2.y) / 2;
       dragging = false;
       stage.classList.remove('dragging');
+      clearTimeout(panReleaseTimer);
+      stage.classList.add('is-panning');
       return;
     }
     if (mapZoom <= 1) return;
@@ -4934,7 +5125,8 @@ function setupMapInteractions() {
     dragStartY = e.clientY;
     panStartX = mapPanX;
     panStartY = mapPanY;
-    stage.classList.add('dragging');
+    clearTimeout(panReleaseTimer);
+    stage.classList.add('dragging', 'is-panning');
   });
 
   window.addEventListener('pointermove', (e) => {
@@ -4982,6 +5174,10 @@ function setupMapInteractions() {
       dragging = false;
       stage.classList.remove('dragging');
     }
+    if (!dragging && activePointers.size < 2) {
+      clearTimeout(panReleaseTimer);
+      stage.classList.remove('is-panning');
+    }
     if (activePointers.size === 0 && mapDragMoved) {
       setTimeout(() => { mapDragMoved = false; }, 0);
     }
@@ -4993,7 +5189,8 @@ function setupMapInteractions() {
     pinchStartDist = 0;
     dragging = false;
     mapDragMoved = false;
-    stage.classList.remove('dragging');
+    clearTimeout(panReleaseTimer);
+    stage.classList.remove('dragging', 'is-panning');
   });
 
   stage.addEventListener('mouseenter', () => invalidateStageRect(false));
@@ -5036,14 +5233,17 @@ function setupMapInteractions() {
   }
 
   zoomInBtn?.addEventListener('click', () => {
+    pulseMapPanning();
     const r = getStageContentRect(stage);
     zoomAt(mapZoom * 1.4, r.left + r.width / 2, r.top + r.height / 2);
   });
   zoomOutBtn?.addEventListener('click', () => {
+    pulseMapPanning();
     const r = getStageContentRect(stage);
     zoomAt(mapZoom / 1.4, r.left + r.width / 2, r.top + r.height / 2);
   });
   el('zoomResetBtn')?.addEventListener('click', () => {
+    pulseMapPanning();
     mapZoom = 1;
     mapPanX = 0;
     mapPanY = 0;
@@ -5053,6 +5253,7 @@ function setupMapInteractions() {
   focusMapOnPos = (wx, wz, targetZoom = 2.6) => {
     const rect = getStageContentRect(stage);
     if (!rect.width || !rect.height) return;
+    pulseMapPanning();
     const u = Math.min(1, Math.max(0, (wx - MAP_MIN_X) / MAP_W));
     const v = Math.min(1, Math.max(0, (wz - MAP_MIN_Z) / MAP_H));
     mapZoom = Math.min(MAX_MAP_ZOOM, Math.max(mapZoom, targetZoom));
