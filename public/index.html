@@ -48,6 +48,7 @@
 
   <section class="telemetry-strip" aria-label="Tổng quan tiến độ">
     <div class="metric-block metric-primary" data-sheen="amethyst">
+      <span class="border-beam" aria-hidden="true"></span>
       <div class="metric-head">
         <span class="metric-label">Tiến độ toàn dự án</span>
         <span class="metric-percent mono" id="kpiPercent">0% hoàn thành</span>
@@ -475,7 +476,7 @@
     </div>
   </div>
 
-  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"><span class="toast-msg" id="toastMsg"></span><span class="toast-bar" id="toastBar" aria-hidden="true"></span></div>
   <script src="/app.js?v=14" defer></script>
 </body>
 </html>

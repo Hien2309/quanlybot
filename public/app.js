@@ -270,6 +270,7 @@ const markerNodeMap = new Map();
 const strangerNodeMap = new Map();
 const memberNodeMap = new Map();
 const memberSigMap = new Map();
+const memberFlipAnims = new WeakMap();
 const regionRowMap = new Map();
 const regionRowSigMap = new Map();
 
@@ -310,13 +311,67 @@ function esc(val) {
 }
 
 let toastTimer = null;
-function showToast(msg) {
+let toastHideTimer = null;
+let toastOpenRaf = 0;
+let toastBarAnim = null;
+function showToast(msg, dur = 2400) {
   const t = el('toast');
   if (!t) return;
-  t.textContent = msg;
-  t.classList.remove('hidden');
+  const safeDur = Math.max(400, Number(dur) || 2400);
+  const msgEl = el('toastMsg');
+  if (msgEl) msgEl.textContent = msg;
+  else t.textContent = msg;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
+  clearTimeout(toastHideTimer);
+  toastHideTimer = null;
+  if (toastOpenRaf) {
+    cancelAnimationFrame(toastOpenRaf);
+    toastOpenRaf = 0;
+  }
+  if (toastBarAnim) {
+    toastBarAnim.cancel();
+    toastBarAnim = null;
+  }
+  const wasOpen = !t.classList.contains('hidden') && t.getAttribute('data-open') === 'true';
+  t.classList.remove('hidden');
+  if (wasOpen) {
+    t.setAttribute('data-open', 'true');
+  } else {
+    t.setAttribute('data-open', 'false');
+    toastOpenRaf = requestAnimationFrame(() => {
+      toastOpenRaf = 0;
+      t.setAttribute('data-open', 'true');
+    });
+  }
+  const bar = el('toastBar');
+  if (bar) {
+    if (!prefersReducedMotion() && !document.hidden && typeof bar.animate === 'function') {
+      bar.style.transform = '';
+      toastBarAnim = bar.animate(
+        [{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }],
+        { duration: safeDur, easing: 'linear', fill: 'forwards' }
+      );
+    } else {
+      bar.style.transform = 'scaleX(0)';
+    }
+  }
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
+    t.setAttribute('data-open', 'false');
+    const exitMs = prefersReducedMotion() ? 0 : 220;
+    if (exitMs === 0) {
+      t.classList.add('hidden');
+      return;
+    }
+    toastHideTimer = setTimeout(() => {
+      toastHideTimer = null;
+      t.classList.add('hidden');
+      if (toastBarAnim) {
+        toastBarAnim.cancel();
+        toastBarAnim = null;
+      }
+    }, exitMs);
+  }, safeDur);
 }
 
 function fmt(n) {
@@ -2144,9 +2199,50 @@ function computeClientTeamSectors() {
   return teamSectorsCacheVal;
 }
 
-function renderTrailCanvas() {
+let trailAnimRafId = 0;
+let trailAnimLastFrame = 0;
+let trailDashOffset = 0;
+let trailHasActiveTarget = false;
+
+function stopTrailAnimLoop() {
+  if (trailAnimRafId) {
+    cancelAnimationFrame(trailAnimRafId);
+    trailAnimRafId = 0;
+  }
+}
+
+function tickTrailAnim(now) {
+  trailAnimRafId = 0;
+  if (!trailHasActiveTarget || trailHidden || document.hidden || prefersReducedMotion()) {
+    return;
+  }
+  if (now - trailAnimLastFrame >= 90) {
+    trailAnimLastFrame = now;
+    trailDashOffset = (trailDashOffset - 1.2) % 18;
+    renderTrailCanvas(true);
+  }
+  if (trailHasActiveTarget && !trailHidden && !document.hidden && !prefersReducedMotion()) {
+    trailAnimRafId = requestAnimationFrame(tickTrailAnim);
+  }
+}
+
+function syncTrailAnimLoop() {
+  if (trailHasActiveTarget && !trailHidden && !document.hidden && !prefersReducedMotion()) {
+    if (!trailAnimRafId) {
+      trailAnimLastFrame = performance.now();
+      trailAnimRafId = requestAnimationFrame(tickTrailAnim);
+    }
+  } else {
+    stopTrailAnimLoop();
+  }
+}
+
+function renderTrailCanvas(forceRedraw = false) {
   const canvas = el('trailCanvas');
-  if (!canvas || trailHidden) return;
+  if (!canvas || trailHidden) {
+    stopTrailAnimLoop();
+    return;
+  }
   const w = canvas.width;
   const h = canvas.height;
   const nowMs = Date.now();
@@ -2175,7 +2271,10 @@ function renderTrailCanvas() {
       trailSig += `D:${name}|`;
     }
   }
-  if (trailSig === lastTrailSig) return;
+  if (!forceRedraw && trailSig === lastTrailSig) {
+    syncTrailAnimLoop();
+    return;
+  }
   lastTrailSig = trailSig;
 
   if (!trailCtx || trailCtx.canvas !== canvas) trailCtx = canvas.getContext('2d');
@@ -2184,6 +2283,7 @@ function renderTrailCanvas() {
 
   if (teamSectors.regions.length > 0) {
     ctx.setLineDash([5, 4]);
+    ctx.lineDashOffset = 0;
     ctx.strokeStyle = 'rgba(167, 139, 250, 0.55)';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -2201,6 +2301,9 @@ function renderTrailCanvas() {
     ctx.setLineDash([]);
   }
 
+  let hasActiveTarget = false;
+  const reduced = prefersReducedMotion();
+  ctx.lineCap = 'round';
   for (let d = 0; d < drawItems.length; d++) {
     const { m, online, target } = drawItems[d];
     const px = ((m.pos_x - MAP_MIN_X) / MAP_W) * w;
@@ -2216,19 +2319,30 @@ function renderTrailCanvas() {
       if (pts.length > 28) pts.shift();
     }
     if (pts.length >= 2) {
-      ctx.beginPath();
-      ctx.moveTo(pts[0][0], pts[0][1]);
+      const segCount = pts.length - 1;
       for (let i = 1; i < pts.length; i++) {
         // Break line on teleports / long cross-map jumps (> 80px ≈ 640 blocks)
-        if (Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]) > 80) {
-          ctx.moveTo(pts[i][0], pts[i][1]);
+        if (Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]) > 80) continue;
+        const frac = segCount > 1 ? (i / segCount) : 1;
+        ctx.beginPath();
+        ctx.moveTo(pts[i - 1][0], pts[i - 1][1]);
+        ctx.lineTo(pts[i][0], pts[i][1]);
+        if (online) {
+          ctx.strokeStyle = `rgba(34, 211, 238, ${(0.08 + 0.70 * frac).toFixed(3)})`;
+          ctx.lineWidth = 0.8 + 1.2 * frac;
         } else {
-          ctx.lineTo(pts[i][0], pts[i][1]);
+          ctx.strokeStyle = `rgba(148, 163, 184, ${(0.04 + 0.24 * frac).toFixed(3)})`;
+          ctx.lineWidth = 0.7 + 0.7 * frac;
         }
+        ctx.stroke();
       }
-      ctx.strokeStyle = online ? 'rgba(34, 211, 238, 0.72)' : 'rgba(148, 163, 184, 0.28)';
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
+    }
+    if (online && pts.length >= 1) {
+      const head = pts[pts.length - 1];
+      ctx.beginPath();
+      ctx.arc(head[0], head[1], 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(103, 232, 249, 0.95)';
+      ctx.fill();
     }
     if (target) {
       const parts = String(target).split(',').map(Number);
@@ -2236,7 +2350,9 @@ function renderTrailCanvas() {
         const tx = ((parts[0] - MAP_MIN_X) / MAP_W) * w;
         const tz = ((parts[2] - MAP_MIN_Z) / MAP_H) * h;
         if (Math.hypot(tx - px, tz - pz) > 1.2) {
-          ctx.setLineDash([4, 3]);
+          hasActiveTarget = true;
+          ctx.setLineDash([5, 4]);
+          ctx.lineDashOffset = reduced ? 0 : trailDashOffset;
           ctx.beginPath();
           ctx.moveTo(px, pz);
           ctx.lineTo(tx, tz);
@@ -2244,6 +2360,12 @@ function renderTrailCanvas() {
           ctx.lineWidth = 1.4;
           ctx.stroke();
           ctx.setLineDash([]);
+          ctx.lineDashOffset = 0;
+          ctx.beginPath();
+          ctx.arc(tx, tz, 4.2, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.48)';
+          ctx.lineWidth = 1.0;
+          ctx.stroke();
           ctx.beginPath();
           ctx.arc(tx, tz, 2.2, 0, Math.PI * 2);
           ctx.fillStyle = 'rgba(250, 204, 21, 0.95)';
@@ -2252,6 +2374,8 @@ function renderTrailCanvas() {
       }
     }
   }
+  trailHasActiveTarget = hasActiveTarget;
+  syncTrailAnimLoop();
 }
 
 let maskCanvas = null;
@@ -3037,6 +3161,32 @@ function renderMembers() {
   const { byBot: teamSectors } = computeClientTeamSectors();
   const keptNames = new Set();
   const delaySecThreshold = Math.floor(BOT_DELAYED_MS / 1000);
+  let flipPrev = null;
+  if (
+    activeTab === 'team'
+    && !document.hidden
+    && !prefersReducedMotion()
+    && enriched.length > 1
+    && enriched.length <= 30
+    && memberNodeMap.size > 0
+    && list.children.length > 0
+  ) {
+    let orderChanged = false;
+    for (let i = 0; i < enriched.length; i++) {
+      const existing = memberNodeMap.get(enriched[i].m.name);
+      if (existing && existing.parentNode === list && list.children[i] !== existing) {
+        orderChanged = true;
+        break;
+      }
+    }
+    if (orderChanged) {
+      flipPrev = new Map();
+      for (let i = 0; i < list.children.length; i++) {
+        const child = list.children[i];
+        flipPrev.set(child, { top: child.getBoundingClientRect().top, idx: i });
+      }
+    }
+  }
   for (let idx = 0; idx < enriched.length; idx++) {
     const { m, online, lastTs, tele: t } = enriched[idx];
     keptNames.add(m.name);
@@ -3144,6 +3294,31 @@ function renderMembers() {
       node.remove();
       memberNodeMap.delete(name);
       memberSigMap.delete(name);
+    }
+  }
+  if (flipPrev) {
+    for (let idx = 0; idx < enriched.length; idx++) {
+      const card = memberNodeMap.get(enriched[idx].m.name);
+      if (!card || typeof card.animate !== 'function') continue;
+      const prev = flipPrev.get(card);
+      if (!prev || prev.idx === idx) continue;
+      const dy = prev.top - card.getBoundingClientRect().top;
+      if (Math.abs(dy) < 2 || Math.abs(dy) > 360) continue;
+      const priorAnim = memberFlipAnims.get(card);
+      if (priorAnim) priorAnim.cancel();
+      const anim = card.animate(
+        [
+          { transform: `translate3d(0, ${dy}px, 0)` },
+          { transform: 'translate3d(0, 0, 0)' },
+        ],
+        { duration: 240, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' }
+      );
+      memberFlipAnims.set(card, anim);
+      anim.finished.then(() => {
+        if (memberFlipAnims.get(card) === anim) memberFlipAnims.delete(card);
+      }).catch(() => {
+        if (memberFlipAnims.get(card) === anim) memberFlipAnims.delete(card);
+      });
     }
   }
 }
@@ -3487,6 +3662,69 @@ function updateTabIndicator(instant = false) {
     }, { passive: true });
   }
 })();
+
+(function initEyeIrisTracking() {
+  const emblem = document.querySelector('.brand-emblem');
+  if (!emblem || !hasFinePointer()) return;
+  let rafId = 0;
+  let lastX = 0;
+  let lastY = 0;
+  const maxOffset = 2.5;
+
+  function resetIris() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    emblem.style.setProperty('--iris-x', '0px');
+    emblem.style.setProperty('--iris-y', '0px');
+  }
+
+  function flushIris() {
+    rafId = 0;
+    if (document.hidden || !hasFinePointer() || prefersReducedMotion()) {
+      resetIris();
+      return;
+    }
+    const rect = emblem.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = lastX - cx;
+    const dy = lastY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.5) {
+      emblem.style.setProperty('--iris-x', '0px');
+      emblem.style.setProperty('--iris-y', '0px');
+      return;
+    }
+    const mag = Math.min(maxOffset, dist / 90 * maxOffset);
+    const ix = (dx / dist) * mag;
+    const iy = (dy / dist) * mag;
+    emblem.style.setProperty('--iris-x', `${ix.toFixed(2)}px`);
+    emblem.style.setProperty('--iris-y', `${iy.toFixed(2)}px`);
+  }
+
+  window.addEventListener('pointermove', (e) => {
+    if (e.pointerType && e.pointerType !== 'mouse') return;
+    if (document.hidden || !hasFinePointer() || prefersReducedMotion()) return;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (!rafId) rafId = requestAnimationFrame(flushIris);
+  }, { passive: true });
+  document.documentElement.addEventListener('pointerleave', resetIris, { passive: true });
+  if (reducedMotionMq && typeof reducedMotionMq.addEventListener === 'function') {
+    reducedMotionMq.addEventListener('change', () => {
+      if (prefersReducedMotion()) resetIris();
+    });
+  }
+})();
+
+if (reducedMotionMq && typeof reducedMotionMq.addEventListener === 'function') {
+  reducedMotionMq.addEventListener('change', () => {
+    syncTrailAnimLoop();
+  });
+}
 
 function activateTab(tabName) {
   activeTab = tabName || 'team';
@@ -3887,6 +4125,7 @@ window.addEventListener('online', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    stopTrailAnimLoop();
     if (!hiddenSseTimer && eventSource && !usingPolling) {
       hiddenSseTimer = setTimeout(() => {
         hiddenSseTimer = null;
@@ -3902,6 +4141,7 @@ document.addEventListener('visibilitychange', () => {
     clearTimeout(hiddenSseTimer);
     hiddenSseTimer = null;
   }
+  syncTrailAnimLoop();
   if (isOffline) return;
   scheduleRender('live');
   if (detail1x1Enabled && !replayActive) {
@@ -6080,10 +6320,31 @@ el('soundToggleBtn')?.addEventListener('click', () => {
   if (soundEnabled) playBeep('done');
 });
 
+function withViewTransition(fn) {
+  if (
+    typeof document === 'undefined'
+    || typeof document.startViewTransition !== 'function'
+    || document.hidden
+    || prefersReducedMotion()
+  ) {
+    fn();
+    return;
+  }
+  try {
+    const vt = document.startViewTransition(() => { fn(); });
+    if (vt && vt.finished && typeof vt.finished.catch === 'function') vt.finished.catch(() => {});
+    if (vt && vt.ready && typeof vt.ready.catch === 'function') vt.ready.catch(() => {});
+  } catch {
+    fn();
+  }
+}
+
 el('tvModeBtn')?.addEventListener('click', () => {
-  tvMode = !tvMode;
-  savePrefs();
-  syncToggleUi();
+  withViewTransition(() => {
+    tvMode = !tvMode;
+    savePrefs();
+    syncToggleUi();
+  });
   requestAnimationFrame(() => {
     reclampMapPan?.();
     renderSpeedSparkline();
@@ -6563,7 +6824,8 @@ el('copyCoordBtn')?.addEventListener('click', async () => {
     trailHidden = !trailHidden;
     savePrefs();
     syncToggleUi();
-    if (!trailHidden) renderTrailCanvas();
+    if (trailHidden) stopTrailAnimLoop();
+    else renderTrailCanvas();
   });
 
   el('detailToggleBtn')?.addEventListener('click', () => {
@@ -8092,9 +8354,11 @@ document.addEventListener('keydown', (e) => {
       return;
     }
     if (tvMode) {
-      tvMode = false;
-      savePrefs();
-      syncToggleUi();
+      withViewTransition(() => {
+        tvMode = false;
+        savePrefs();
+        syncToggleUi();
+      });
       requestAnimationFrame(() => {
         reclampMapPan?.();
         renderSpeedSparkline();
