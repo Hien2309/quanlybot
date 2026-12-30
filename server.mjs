@@ -2545,7 +2545,7 @@ const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"
 const FAVICON_BUF = Buffer.from(FAVICON_SVG, 'utf8');
 const FAVICON_ETAG = `W/"fav-${createHash('sha1').update(FAVICON_BUF).digest('hex').slice(0, 12)}"`;
 
-for (const name of ['index.html', 'logorender.html', 'styles.css', 'app.js']) {
+for (const name of ['index.html', 'logorender.html', 'logorender.js', 'styles.css', 'app.js']) {
   const full = path.join(PUBLIC_DIR, name);
   try {
     const st = fs.statSync(full);
