@@ -13,6 +13,15 @@ const gzipAsync = promisify(gzip);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3080);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const LOGORENDER_FILE = path.join(DATA_DIR, 'logorender.json');
+let logoRenderState = null;
+try {
+  if (fs.existsSync(LOGORENDER_FILE)) {
+    logoRenderState = JSON.parse(fs.readFileSync(LOGORENDER_FILE, 'utf8'));
+  }
+} catch {
+  logoRenderState = null;
+}
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SEED_PATH = path.join(__dirname, 'data', 'regions_seed.json');
 
@@ -2536,7 +2545,7 @@ const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"
 const FAVICON_BUF = Buffer.from(FAVICON_SVG, 'utf8');
 const FAVICON_ETAG = `W/"fav-${createHash('sha1').update(FAVICON_BUF).digest('hex').slice(0, 12)}"`;
 
-for (const name of ['index.html', 'styles.css', 'app.js']) {
+for (const name of ['index.html', 'logorender.html', 'styles.css', 'app.js']) {
   const full = path.join(PUBLIC_DIR, name);
   try {
     const st = fs.statSync(full);
@@ -2566,7 +2575,7 @@ function serveStatic(req, res, pathname, hasVersionQuery = false) {
     });
     return isHead ? res.end() : res.end(FAVICON_BUF);
   }
-  const relPath = pathname === '/' ? '/index.html' : pathname;
+  const relPath = (pathname === '/' ? '/index.html' : (pathname === '/logorender' || pathname === '/logorender/' ? '/logorender.html' : pathname));
   const decoded = safeDecodeSegment(relPath);
   if (decoded === null || decoded.includes('\0')) {
     res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
@@ -3265,6 +3274,51 @@ const server = http.createServer(async (req, res) => {
         }, { etag });
       }
       return sendPreencoded(res, 200, cachedTileIndexResp, req, { ETag: etag, 'Cache-Control': 'no-cache' });
+    }
+
+    if (method === 'GET' && pathname === '/api/logorender') {
+      return sendJson(res, 200, { ok: true, data: logoRenderState, server_time: Date.now() }, req);
+    }
+    if (method === 'POST' && pathname === '/api/logorender') {
+      const body = await readJsonBody(req);
+      const reqNums = ['logo_total_chunks', 'logo_scanned_chunks', 'percent', 'db_size_mb', 'total_chunks'];
+      for (const k of reqNums) {
+        if (typeof body?.[k] !== 'number' || !Number.isFinite(body[k]) || body[k] < 0) {
+          return sendJson(res, 400, { error: `Invalid numeric field: ${k}` }, req);
+        }
+      }
+      if (!Array.isArray(body.regions) || body.regions.length > 32) {
+        return sendJson(res, 400, { error: 'Invalid regions array' }, req);
+      }
+      const gridB64 = typeof body.grid_b64 === 'string' && body.grid_b64.length <= 32768 ? body.grid_b64 : null;
+      const updatedAt = Date.now();
+      logoRenderState = {
+        logo_total_chunks: Math.round(body.logo_total_chunks),
+        logo_scanned_chunks: Math.round(body.logo_scanned_chunks),
+        logo_missing_chunks: Math.max(0, Math.round(body.logo_total_chunks - body.logo_scanned_chunks)),
+        percent: Math.min(100, Math.max(0, Number(body.percent.toFixed(2)))),
+        db_size_mb: Number(body.db_size_mb.toFixed(2)),
+        total_chunks: Math.round(body.total_chunks),
+        rate_chunks_per_min: typeof body.rate_chunks_per_min === 'number' && Number.isFinite(body.rate_chunks_per_min)
+          ? Math.max(0, Number(body.rate_chunks_per_min.toFixed(1))) : 0,
+        eta_minutes: typeof body.eta_minutes === 'number' && Number.isFinite(body.eta_minutes) && body.eta_minutes >= 0
+          ? Number(body.eta_minutes.toFixed(1)) : null,
+        grid_w: typeof body.grid_w === 'number' && Number.isFinite(body.grid_w) ? Math.round(body.grid_w) : 0,
+        grid_h: typeof body.grid_h === 'number' && Number.isFinite(body.grid_h) ? Math.round(body.grid_h) : 0,
+        grid_b64: gridB64,
+        regions: body.regions.slice(0, 16).map((r) => ({
+          id: String(r?.id || '').slice(0, 16),
+          total: Math.max(0, Math.round(Number(r?.total) || 0)),
+          scanned: Math.max(0, Math.round(Number(r?.scanned) || 0)),
+          percent: Math.min(100, Math.max(0, Number((Number(r?.percent) || 0).toFixed(1)))),
+        })),
+        updated_at: updatedAt,
+      };
+      try {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.writeFileSync(LOGORENDER_FILE, JSON.stringify(logoRenderState));
+      } catch {}
+      return sendJson(res, 200, { ok: true, updated_at: updatedAt }, req);
     }
 
     if (method === 'GET' && pathname === '/api/tiles/overview') {
